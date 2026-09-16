@@ -111,39 +111,83 @@ This file provides guidance to AI agents when working with code in this reposito
 
 ## 构建与验证
 
-### 部件级构建
+### 部件级构建与测试（build.sh）
 
-在 OpenHarmony 根目录执行：
+在 OpenHarmony 根目录执行。该方式适用于已知目标产品、需要按产品名或 CPU 架构构建部件的场景：
 
 ```bash
+# 32 位 ARM 产品构建
 ./build.sh --product-name <product_name> --ccache --build-target av_codec
+
+# 64 位 ARM 产品构建
 ./build.sh --product-name <product_name> --ccache --target-cpu arm64 --build-target av_codec
+
+# 编译单个测试用例：与下方 hb 单仓示例使用同一 GN target
+./build.sh --product-name <product_name> --ccache \
+  --build-target //foundation/multimedia/av_codec/test/unittest/video_test/vcodec_framework_test:videoenc_stable_unit_test
+
+# 编译 64 位 ARM 的同一测试用例
+./build.sh --product-name <product_name> --ccache --target-cpu arm64 \
+  --build-target //foundation/multimedia/av_codec/test/unittest/video_test/vcodec_framework_test:videoenc_stable_unit_test
 ```
 
-根目录 `BUILD.gn` 的 `av_codec_packages` 聚合客户端和服务；`bundle.json` 中的 framework/service/test 分组描述部件目标和依赖。
+`<product_name>` 替换为实际产品名，例如 `rk3568`。当任务或产品环境已规定使用 `build.sh` 时，优先采用该方式；编译测试时，`--build-target` 使用 `path:target` 格式。
+
+### 单仓编译与测试
+
+以下 `hb` 命令均在 OpenHarmony 根目录执行，构建变体固定为 `standard`。`-i` 会执行预下载后再编译；已完成依赖预下载时，可改用 `--skip-download` 跳过预下载。
+
+```bash
+# 编译 av_codec 单仓：预下载并编译
+hb build av_codec -i --variant standard
+
+# 编译 av_codec 单仓：跳过预下载直接编译
+hb build av_codec --skip-download --variant standard
+
+# 编译 av_codec 测试用例：预下载并编译测试目标
+hb build av_codec -t --variant standard
+
+# 编译 av_codec 测试用例：跳过预下载直接编译测试目标
+hb build av_codec -t --skip-download --variant standard
+```
+
+### 编译单个测试用例
+
+使用 `--build-target <path>:<target>` 指定单个测试目标；目标格式为 GN 路径加 target 名称。示例：
+
+```bash
+# 预下载并编译 videoenc_stable_unit_test
+hb build av_codec -t \
+  --build-target //foundation/multimedia/av_codec/test/unittest/video_test/vcodec_framework_test:videoenc_stable_unit_test \
+  --variant standard
+
+# 跳过预下载并编译同一测试用例
+hb build av_codec -t --skip-download \
+  --build-target //foundation/multimedia/av_codec/test/unittest/video_test/vcodec_framework_test:videoenc_stable_unit_test \
+  --variant standard
+```
 
 ### 最小验证命令
 
-以下命令均在 OpenHarmony 根目录执行，`<product_name>` 替换为实际产品名：
+按改动范围选择构建或测试目标；以下命令均在 OpenHarmony 根目录执行：
 
 ```bash
-# 部件构建
-./build.sh --product-name <product_name> --ccache --build-target av_codec
+# 部件编译
+hb build av_codec -i --variant standard
 
-# 部件聚合测试（按需选择）
-./build.sh --product-name <product_name> --build-target \
-  //foundation/multimedia/av_codec/test:av_codec_unit_test
-./build.sh --product-name <product_name> --build-target \
-  //foundation/multimedia/av_codec/test:av_codec_module_test
-./build.sh --product-name <product_name> --build-target \
-  //foundation/multimedia/av_codec/test:av_codec_fuzz_test
-./build.sh --product-name <product_name> --build-target \
-  //foundation/multimedia/av_codec/test:http_source_unit_test
-./build.sh --product-name <product_name> --build-target \
-  //foundation/multimedia/av_codec/test:http_source_fuzz_test
+# 聚合测试编译
+hb build av_codec -t --variant standard
+
+# HTTP Source 专项测试编译
+hb build av_codec -t \
+  --build-target //foundation/multimedia/av_codec/test:http_source_unit_test \
+  --variant standard
+hb build av_codec -t \
+  --build-target //foundation/multimedia/av_codec/test:http_source_fuzz_test \
+  --variant standard
 ```
 
-如果产品构建环境不支持单独聚合测试目标，先使用 `--build-target av_codec` 完成编译，再按产品测试工具运行目标；不得把未执行的测试描述为通过。
+已完成预下载时，在以上命令中加入 `--skip-download`；不得把未执行的构建或测试描述为通过。
 
 ### 主要构建目标
 
