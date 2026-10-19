@@ -276,6 +276,8 @@ void GetAvcCapProf(std::vector<CapabilityData> &capaArray)
         capsData.profileLevelsMap.insert(std::make_pair(static_cast<int32_t>(AVC_PROFILE_BASELINE), levels));
         capsData.featuresMap.insert(std::make_pair(
             static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER), Format()));
+        capsData.featuresMap.insert(std::make_pair(
+            static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME), Format()));
     }
 }
 

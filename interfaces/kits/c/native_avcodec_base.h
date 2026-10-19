@@ -1526,6 +1526,17 @@ extern const char *OH_MD_KEY_AUDIO_ENCODER_ENABLE_SAMPLE_FORMAT_CONVERT;
 extern const char *OH_MD_KEY_VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER;
 
 /**
+ * @brief Key to enable the decoder to decode I-frame only,
+ * value type is int32_t (0 or 1): 1 is enabled, 0 disabled.
+ *
+ * This is an optional key that applies only to video decoder and is only used in configure.
+ * By default, this feature is disabled (0).
+ *
+ * @since 26.0.0
+ */
+extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
+
+/**
  * @brief Key for querying the number of pending frames in the video encoder.
  *
  * It is used in {@link OH_VideoEncoder_GetInputDescription}.

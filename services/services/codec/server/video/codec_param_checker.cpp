@@ -105,6 +105,7 @@ int32_t MatrixCoefficientsChecker(CapabilityData &capData, Format &format, Codec
 int32_t LTRFrameCountChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t ScalingModeChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t OutputInDecodingOrderChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
+int32_t OnlyIFrameChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t PostProcessingChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t BFrameParamChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t TransformTypeChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
@@ -165,6 +166,7 @@ const ParamCheckerListType VIDEO_DECODER_CONFIGURE_CHECKER_LIST = {
     PostProcessingChecker,
     TransformTypeChecker,
     OutputInDecodingOrderChecker,
+    OnlyIFrameChecker,
     CodecDmaTagChecker,
 };
 
@@ -819,6 +821,27 @@ int32_t OutputInDecodingOrderChecker(CapabilityData &capData, Format &format, Co
         AVCODEC_LOGW("Not support AVCapabilityFeature::VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER");
         return AVCS_ERR_INVALID_VAL;
     }
+    return AVCS_ERR_OK;
+}
+
+int32_t OnlyIFrameChecker(CapabilityData &capData, Format &format, CodecScenario scenario)
+{
+    (void)scenario;
+    int32_t onlyIFrame = 0;
+    bool onlyIFrameExist = format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame);
+    if (!onlyIFrameExist || onlyIFrame == 0) {
+        return AVCS_ERR_OK;
+    }
+
+    auto cap = capData.featuresMap.find(static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME));
+    CHECK_AND_RETURN_RET_LOG(cap != capData.featuresMap.end(), AVCS_ERR_INVALID_VAL,
+        "Not support AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME");
+
+    CHECK_AND_RETURN_RET_LOG(capData.mimeType == CodecMimeType::VIDEO_AVC ||
+                                capData.mimeType == CodecMimeType::VIDEO_HEVC ||
+                                capData.mimeType == CodecMimeType::VIDEO_VVC,
+        AVCS_ERR_INVALID_VAL, "Param invalid, codec type not support decoder only i frame");
+
     return AVCS_ERR_OK;
 }
 
