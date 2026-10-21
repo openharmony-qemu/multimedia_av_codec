@@ -29,6 +29,7 @@
 #include "native_avcodec_videodecoder.h"
 #endif
 #include "func_sample_decoder_base.h"
+#include "vdec_async_sample.h"
 #include "vcodec_mock.h"
 
 namespace OHOS {

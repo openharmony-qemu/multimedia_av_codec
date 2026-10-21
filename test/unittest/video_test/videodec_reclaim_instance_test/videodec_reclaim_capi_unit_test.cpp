@@ -346,8 +346,8 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_011_GetOutputDescription_Ge
     if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
     ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
     ASSERT_EQ(nullptr, victim->GetDecSample()->GetOutputDescription());
-    ASSERT_EQ(nullptr, victim->GetDecSample()->GetInputBuffer(0));
-    ASSERT_EQ(nullptr, victim->GetDecSample()->GetOutputBuffer(0));
+    ASSERT_EQ(nullptr, OH_VideoDecoder_GetInputBuffer(victim->GetCodec(), 0));
+    ASSERT_EQ(nullptr, OH_VideoDecoder_GetOutputBuffer(victim->GetCodec(), 0));
 }
 /**
  * @tc.number    : TC-012

@@ -149,6 +149,7 @@ ohos_unittest("videodec_reclaim_capi_async_unit_test") {
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
     "$av_codec_root_dir/test/unittest/common:av_codec_capi_unit_test",
   ]
+  deps += av_codec_capi_deps
 
   external_deps = av_codec_capi_external_deps
 
@@ -212,6 +213,7 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
     "$av_codec_root_dir/test/unittest/common:av_codec_inner_unit_test",
   ]
+  deps += av_codec_inner_deps
 
   external_deps = av_codec_inner_external_deps
   external_deps += [ "ffmpeg:libohosffmpeg" ]
@@ -313,6 +315,7 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   ]
 
   external_deps = [
+    "ability_runtime:ability_manager",
     "access_token:libaccesstoken_sdk",
     "cJSON:cjson",
     "c_utils:utils",

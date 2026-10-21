@@ -819,7 +819,7 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_041_SoftwareAndEncoderExcl
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_047_ReclaimedExcludedFromCandidate, TestSize.Level1)
 {
     // 业务代码口径：回收即 erase（ReclaimInstance -> DestroyStubObject），已回收实例不在 map 中，
-    // SelectReclaimCandidate 遍历不到，天然不再入选
+    // SortReclaimCandidates 遍历不到，天然不再入选
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap=2 -> 上水线1、下水线1
 
     // A(dma=100)、B(dma=200) 均为其他进程已订阅硬解候选
@@ -833,9 +833,9 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_047_ReclaimedExcludedFromC
     EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 10));
 
     // 再次选候选：返回 A，已回收的 B 不再被选中
-    auto cand = AVCodecServerManager::GetInstance().SelectReclaimCandidate(TRIGGER_PID, false);
-    ASSERT_TRUE(cand.has_value());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 10, cand->instanceId);
+    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    ASSERT_FALSE(candidates.empty());
+    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 10, candidates.front().instanceId);
 }
 
 /**
@@ -870,15 +870,15 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_047_ReclaimInstanceTwiceId
  */
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_049_SelectCandidateByDmaUsageDescending, TestSize.Level1)
 {
-    // 以业务代码为准(SelectReclaimCandidate):adj 尚未对接(仅 IsLowerPriority 占位恒 true),
+    // 以业务代码为准(SortReclaimCandidates):adj 尚未对接(仅 IsLowerPriority 占位恒 true),
     // 当前仅按 dmaUsage 降序取最大者。此处验证 value 降序选择
     AddInstance(FIRST_TEST_INSTANCE_ID + 30, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     AddInstance(FIRST_TEST_INSTANCE_ID + 31, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300);
     AddInstance(FIRST_TEST_INSTANCE_ID + 32, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
 
-    auto cand = AVCodecServerManager::GetInstance().SelectReclaimCandidate(TRIGGER_PID, false);
-    ASSERT_TRUE(cand.has_value());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 31, cand->instanceId); // dmaUsage 最大(300)者优先
+    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    ASSERT_FALSE(candidates.empty());
+    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 31, candidates.front().instanceId); // dmaUsage 最大(300)者优先
 }
 
 /**
@@ -920,15 +920,15 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_050_DmaUsageDynamicUpdateU
     AddInstance(FIRST_TEST_INSTANCE_ID + 41, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300);
 
     // 初始:dmaUsage 最大(300)者被选中
-    auto cand = AVCodecServerManager::GetInstance().SelectReclaimCandidate(TRIGGER_PID, false);
-    ASSERT_TRUE(cand.has_value());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 41, cand->instanceId);
+    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    ASSERT_FALSE(candidates.empty());
+    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 41, candidates.front().instanceId);
 
     // 动态更新 A 的 dmaUsage 为 500 后,最新值参与排序:A(500) 被选中
     AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(FIRST_TEST_INSTANCE_ID + 40, 500);
-    cand = AVCodecServerManager::GetInstance().SelectReclaimCandidate(TRIGGER_PID, false);
-    ASSERT_TRUE(cand.has_value());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 40, cand->instanceId);
+    candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    ASSERT_FALSE(candidates.empty());
+    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 40, candidates.front().instanceId);
 }
 
 /**
