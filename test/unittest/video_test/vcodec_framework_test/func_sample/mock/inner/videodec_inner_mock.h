@@ -52,6 +52,7 @@ public:
     int32_t FreeOutputBuffer(uint32_t index) override;
     bool IsValid() override;
     int32_t SetVideoDecryptionConfig() override;
+    int32_t RegisterReclaimCallback(const std::function<void()> &callback) override;
 
 private:
     std::shared_ptr<AVCodecVideoDecoder> videoDec_ = nullptr;

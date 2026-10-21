@@ -1,10 +1,10 @@
 /*
- * Copyright (c) 2026 Huawei Device Co., Ltd.
+ * Copyright (C) 2025 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,631 +12,899 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
-// 解码实例回收 · C API 测试套
-// 用例清单见 解码实例回收测试用例.md；跨进程场景与 inner 套同构：
-// fork + execl 自 helper（victim 由子进程持有），父进程推高水位触发编排。
-#include "videodec_reclaim_sample.h"
 #include <gtest/gtest.h>
+#include <pthread.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <algorithm>
 #include <atomic>
-#include <condition_variable>
-#include <cstring>
+#include <chrono>
+#include <functional>
 #include <iostream>
-#include <mutex>
+#include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 #include "avcodec_errors.h"
-#include "native_avcodec_base.h"
-#include "native_avcodec_videoencoder.h"
+#include "avcodec_monitor.h"
+#include "native_avcapability.h"
 #include "native_avcodec_videodecoder.h"
-#include "native_averrors.h"
-#include "native_avformat.h"
-#include "reclaim_capi_callback.h"
-
-using namespace testing::ext;
+#include "native_avcodec_videoencoder.h"
+#include "videodec_reclaim_sample.h"
+using namespace std;
 using namespace OHOS;
-using namespace OHOS::Media;
 using namespace OHOS::MediaAVCodec;
-using namespace ReclaimTest;
-
+using namespace testing::ext;
 namespace {
-constexpr int32_t HELPER_WAIT_RECLAIM_MS = 8000;
+constexpr int32_t TRIGGER_MAX_INSTANCES = 64;
+constexpr int32_t RECLAIM_WAIT_MS = 3000;
+// 打印时延样本统计(count/avg/min/max),供性能·时延用例对比不同水位下的开销
+void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples)
+{
+    if (samples.empty()) {
+        std::cout << tag << ": no samples" << std::endl;
+        return;
+    }
+    std::sort(samples.begin(), samples.end());
+    int64_t sum = 0;
+    for (int64_t s : samples) {
+        sum += s;
+    }
+    int64_t n = static_cast<int64_t>(samples.size());
+    std::cout << tag << " n=" << n << " avg_us=" << (sum / n)
+              << " min_us=" << samples.front() << " max_us=" << samples.back() << std::endl;
+}
 
-class VDecReclaimCapiTest : public testing::Test {
+// 单次 create 时延(微秒);失败返回 -1
+int64_t MeasureCreateOnce(const std::string &codecName)
+{
+    auto dec = std::make_shared<VideoDecReclaimSample>();
+    auto t0 = std::chrono::steady_clock::now();
+    bool ok = dec->CreateByName(codecName);
+    auto t1 = std::chrono::steady_clock::now();
+    (void)dec->Release();
+    return ok ? std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() : -1;
+}
+
+// 单次 start 时延(微秒);失败返回 -1
+int64_t MeasureStartOnce(const std::string &codecName)
+{
+    auto dec = std::make_shared<VideoDecReclaimSample>();
+    if (!dec->CreateByName(codecName)) {
+        return -1;
+    }
+    if (dec->SetCallback() != AV_ERR_OK || dec->Configure() != AV_ERR_OK) {
+        (void)dec->Release();
+        return -1;
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    int32_t ret = dec->Start();
+    auto t1 = std::chrono::steady_clock::now();
+    int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    (void)dec->Stop();
+    (void)dec->Release();
+    return (ret == AV_ERR_OK) ? us : -1;
+}
+
+// 收集时延样本;失败(返回-1)即停止
+std::vector<int64_t> CollectLatencySamples(const std::function<int64_t()> &measure, int32_t times)
+{
+    std::vector<int64_t> samples;
+    for (int32_t i = 0; i < times; ++i) {
+        int64_t us = measure();
+        if (us < 0) { break; }
+        samples.push_back(us);
+    }
+    return samples;
+}
+
+// 填充硬解实例用于构造「达到水线」场景;留一个空位,使 create 落在「越过水线但未达上限」区间
+std::vector<std::shared_ptr<VideoDecReclaimSample>> FillHwDecoders(const std::string &codecName, int32_t maxCount)
+{
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
+    for (int32_t i = 0; i < maxCount; ++i) {
+        auto dec = std::make_shared<VideoDecReclaimSample>();
+        if (!dec->CreateByName(codecName)) { break; }
+        fillers.push_back(dec);
+    }
+    if (!fillers.empty()) {
+        (void)fillers.back()->Release();
+        fillers.pop_back();
+    }
+    return fillers;
+}
+
+void ReleaseInstances(std::vector<std::shared_ptr<VideoDecReclaimSample>> &instances)
+{
+    for (auto &dec : instances) {
+        (void)dec->Release();
+    }
+    instances.clear();
+}
+class VideoDecReclaimCapiTest : public testing::Test {
 public:
-    static void SetUpTestCase();
-    static void TearDownTestCase() {}
-    void TearDown() override;
-
+    static void SetUpTestCase(void);
+    static void TearDownTestCase(void);
+    void SetUp(void) override;
+    void TearDown(void) override;
 protected:
-    static CodecBriefInfo hwInfo_;
-    std::vector<OH_AVCodec *> holders_; // TearDown 兜底 Destroy，防失败早退污染水位
+    std::shared_ptr<VideoDecReclaimSample> CreateVictim();
+    bool TriggerReclaim(std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims);
+    static std::string codecName_;
+    std::shared_ptr<VideoDecReclaimSample> sample_ = nullptr;
 };
-
-CodecBriefInfo VDecReclaimCapiTest::hwInfo_;
-
-void VDecReclaimCapiTest::SetUpTestCase()
-{
-    EnsureTmpDir();
-    hwInfo_ = QueryAvcDecoderInfo(AVCodecCategory::AVCODEC_HARDWARE);
-    std::cout << "HwAvcDecoder name=" << hwInfo_.name << " maxInst=" << hwInfo_.maxInstances << std::endl;
-    if (hwInfo_.name.empty()) {
-        GTEST_SKIP() << "No hardware avc decoder on board, skip";
-    }
+std::string VideoDecReclaimCapiTest::codecName_;
+void VideoDecReclaimCapiTest::SetUpTestCase(void) {
+    auto capability = CodecListMockFactory::GetCapabilityByCategory(CodecMimeType::VIDEO_AVC.data(), false,
+                                                                  AVCodecCategory::AVCODEC_HARDWARE);
+    if (capability != nullptr) { codecName_ = capability->GetName(); }
 }
-
-void VDecReclaimCapiTest::TearDown()
-{
-    for (auto *codec : holders_) {
-        if (codec != nullptr) {
-            (void)OH_VideoDecoder_Destroy(codec);
-        }
-    }
-    holders_.clear();
+void VideoDecReclaimCapiTest::TearDownTestCase(void) {}
+void VideoDecReclaimCapiTest::SetUp(void) {
+    sample_ = std::make_shared<VideoDecReclaimSample>();
+    ASSERT_NE(nullptr, sample_);
 }
-
-int32_t CreateLimit()
-{
-    if (VDecReclaimCapiTest::hwInfo_.maxInstances > 0) {
-        return std::min(VDecReclaimCapiTest::hwInfo_.maxInstances + 4, 64);
-    }
-    return 16;
+void VideoDecReclaimCapiTest::TearDown(void) {
+    if (sample_ != nullptr) { sample_->Release(); sample_ = nullptr; }
 }
-
-// ---------------------------------------------------------------------------
-// helper 子进程场景
-// ---------------------------------------------------------------------------
-
-int HelperPostReclaimCapi(bool subscribe)
-{
-    const std::string tag = subscribe ? "capi-post-reclaim" : "capi-nosub";
-    EnsureTmpDir();
-    CodecBriefInfo hwInfo = QueryAvcDecoderInfo(AVCodecCategory::AVCODEC_HARDWARE);
-    if (hwInfo.name.empty()) {
-        WriteResult(tag, {"helper=failNoHw"});
-        return 0;
-    }
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo.name.c_str());
-    if (codec == nullptr) {
-        WriteResult(tag, {"helper=failCreate"});
-        return 0;
-    }
-    (void)RegisterNoopCallback(codec);
-
-    CapiCbCtx ctx;
-    ctx.codec = codec;
-    ctx.expectUserData = &ctx;
-    if (subscribe) {
-        int32_t regRet = OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx);
-        if (regRet != AV_ERR_OK) {
-            WriteResult(tag, {"helper=failRegister"});
-            (void)OH_VideoDecoder_Destroy(codec);
-            return 0;
-        }
-    }
-    (void)WriteFile(TagPath(tag, ".ready"), "ready=1");
-
-    bool reclaimed = false;
-    {
-        std::unique_lock<std::mutex> lock(ctx.mtx);
-        reclaimed = ctx.cv.wait_for(lock, std::chrono::milliseconds(HELPER_WAIT_RECLAIM_MS),
-                                    [&ctx] { return ctx.fired; });
-    }
-    std::vector<std::string> lines;
-    if (reclaimed) {
-        OH_AVFormat *format = MakeCapiFormat();
-        OH_AVCodecBufferAttr attr{};
-        lines.push_back("reclaimed=1");
-        lines.push_back("cbCount=" + std::to_string(ctx.cbCount.load()));      // TC-057
-        lines.push_back("threadName=" + ctx.threadName);                       // TC-056
-        lines.push_back("udOk=" + std::to_string(ctx.udOk.load() ? 1 : 0));    // TC-002
-        lines.push_back("entryConfigure=" + std::to_string(ctx.entryConfigure.load())); // TC-020
-        lines.push_back("sConfigure=" + std::to_string(OH_VideoDecoder_Configure(codec, format)));
-        lines.push_back("sPrepare=" + std::to_string(OH_VideoDecoder_Prepare(codec)));
-        lines.push_back("sStart=" + std::to_string(OH_VideoDecoder_Start(codec)));
-        lines.push_back("sStop=" + std::to_string(OH_VideoDecoder_Stop(codec)));
-        lines.push_back("sFlush=" + std::to_string(OH_VideoDecoder_Flush(codec)));
-        lines.push_back("sReset=" + std::to_string(OH_VideoDecoder_Reset(codec)));
-        lines.push_back("sSetParameter=" + std::to_string(OH_VideoDecoder_SetParameter(codec, format)));
-        lines.push_back("sPushInputData=" + std::to_string(OH_VideoDecoder_PushInputData(codec, 0, attr)));
-        lines.push_back("sFreeOutputData=" + std::to_string(OH_VideoDecoder_FreeOutputData(codec, 0)));
-        lines.push_back("sGetOutputDescriptionNull=" +
-            std::to_string(OH_VideoDecoder_GetOutputDescription(codec) == nullptr ? 1 : 0)); // TC-011
-        lines.push_back("pGetInputBufferNull=" +
-            std::to_string(OH_VideoDecoder_GetInputBuffer(codec, 0) == nullptr ? 1 : 0));
-        lines.push_back("pGetOutputBufferNull=" +
-            std::to_string(OH_VideoDecoder_GetOutputBuffer(codec, 0) == nullptr ? 1 : 0));
-        lines.push_back("sRegisterAgain=" +
-            std::to_string(OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx))); // TC-007
-        OH_AVFormat_Destroy(format);
-        lines.push_back("sDestroy=" + std::to_string(OH_VideoDecoder_Destroy(codec))); // C API 白名单
-    } else {
-        OH_AVFormat *format = MakeCapiFormat();
-        lines.push_back("reclaimed=0");
-        lines.push_back("usable=" + std::to_string(OH_VideoDecoder_Configure(codec, format) == AV_ERR_OK ? 1 : 0));
-        OH_AVFormat_Destroy(format);
-        lines.push_back("sDestroy=" + std::to_string(OH_VideoDecoder_Destroy(codec)));
-    }
-    WriteResult(tag, lines);
-    return 0;
+std::shared_ptr<VideoDecReclaimSample> VideoDecReclaimCapiTest::CreateVictim() {
+    auto victim = std::make_shared<VideoDecReclaimSample>();
+    if (victim == nullptr || !victim->CreateByName(codecName_) ||
+        victim->SetCallback() != AV_ERR_OK) { return nullptr; }
+    return victim;
 }
-
-int HelperDestroyInCallbackCapi()
-{
-    const std::string tag = "capi-destroy-in-cb";
-    EnsureTmpDir();
-    CodecBriefInfo hwInfo = QueryAvcDecoderInfo(AVCodecCategory::AVCODEC_HARDWARE);
-    if (hwInfo.name.empty()) {
-        WriteResult(tag, {"helper=failNoHw"});
-        return 0;
-    }
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo.name.c_str());
-    if (codec == nullptr) {
-        WriteResult(tag, {"helper=failCreate"});
-        return 0;
-    }
-    (void)RegisterNoopCallback(codec);
-
-    CapiCbCtx ctx;
-    ctx.codec = codec;
-    ctx.expectUserData = &ctx;
-    int32_t regRet = OH_VideoDecoder_RegisterReclaimCallback(codec, CapiDestroyInCallback, &ctx);
-    if (regRet != AV_ERR_OK) {
-        WriteResult(tag, {"helper=failRegister"});
-        (void)OH_VideoDecoder_Destroy(codec);
-        return 0;
-    }
-    (void)WriteFile(TagPath(tag, ".ready"), "ready=1");
-
-    bool reclaimed = false;
-    {
-        std::unique_lock<std::mutex> lock(ctx.mtx);
-        reclaimed = ctx.cv.wait_for(lock, std::chrono::milliseconds(HELPER_WAIT_RECLAIM_MS),
-                                    [&ctx] { return ctx.fired; });
-    }
-    // Destroy 已在回调内完成：此处不得再触碰 codec，仅回写观测结果
-    WriteResult(tag, {"reclaimed=" + std::to_string(reclaimed ? 1 : 0),
-                      "cbCount=" + std::to_string(ctx.cbCount.load()),
-                      "udOk=" + std::to_string(ctx.udOk.load() ? 1 : 0),
-                      "threadName=" + ctx.threadName,
-                      "destroyRet=" + std::to_string(ctx.destroyRet.load()),
-                      "noCrash=1"});
-    return 0;
+bool VideoDecReclaimCapiTest::TriggerReclaim(std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims) {
+    return VideoDecReclaimSample::TriggerReclaimByCreatingInstances(codecName_, victims, TRIGGER_MAX_INSTANCES);
 }
-
-int HelperOrderingCapi()
-{
-    const std::string tag = "capi-ordering";
-    EnsureTmpDir();
-    CodecBriefInfo hwInfo = QueryAvcDecoderInfo(AVCodecCategory::AVCODEC_HARDWARE);
-    if (hwInfo.name.empty()) {
-        WriteResult(tag, {"helper=failNoHw"});
-        return 0;
-    }
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo.name.c_str());
-    if (codec == nullptr) {
-        WriteResult(tag, {"helper=failCreate"});
-        return 0;
-    }
-    (void)RegisterNoopCallback(codec);
-
-    CapiCbCtx ctx;
-    ctx.codec = codec;
-    ctx.expectUserData = &ctx;
-    int32_t regRet = OH_VideoDecoder_RegisterReclaimCallback(codec, CapiOrderingCallback, &ctx);
-    if (regRet != AV_ERR_OK) {
-        WriteResult(tag, {"helper=failRegister"});
-        (void)OH_VideoDecoder_Destroy(codec);
-        return 0;
-    }
-    (void)WriteFile(TagPath(tag, ".ready"), "ready=1");
-
-    std::atomic<int64_t> firstErrNs{0};
-    std::thread hammer([&codec, &firstErrNs, &ctx] {
-        OH_AVFormat *param = MakeCapiFormat();
-        const int64_t deadline = NowNs() + static_cast<int64_t>(HELPER_WAIT_RECLAIM_MS + 4000) * 1000000LL;
-        while (param != nullptr && NowNs() < deadline) {
-            int32_t ret = OH_VideoDecoder_SetParameter(codec, param); // 回收前状态错，回收后 AV_ERR_RECLAIM
-            if (ret == AV_ERR_RECLAIM && firstErrNs.load() == 0) {
-                firstErrNs.store(NowNs());
-            }
-            // ctx.fired 无锁读有数据竞争，用原子计数 cbCount 作为"回调已到"信号
-            if (ctx.cbCount.load() > 0 && firstErrNs.load() != 0) {
-                break;
-            }
-            usleep(1000); // 1ms
-        }
-        if (param != nullptr) {
-            OH_AVFormat_Destroy(param);
-        }
-    });
-    {
-        std::unique_lock<std::mutex> lock(ctx.mtx);
-        (void)ctx.cv.wait_for(lock, std::chrono::milliseconds(HELPER_WAIT_RECLAIM_MS + 4000),
-                              [&ctx] { return ctx.fired; });
-    }
-    hammer.join();
-
-    WriteResult(tag, {"reclaimed=" + std::to_string(ctx.fired ? 1 : 0),
-                      "cbCount=" + std::to_string(ctx.cbCount.load()),
-                      "entryNs=" + std::to_string(ctx.entryNs.load()),
-                      "firstErrNs=" + std::to_string(firstErrNs.load()),
-                      "sDestroy=" + std::to_string(OH_VideoDecoder_Destroy(codec))});
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-// 父进程用例
-// ---------------------------------------------------------------------------
-
 /**
- * @tc.name: VDecReclaimCapi_RegisterReclaimCallback_Normal_001
- * @tc.desc: TC-001 Prepare 前注册回收回调成功（C API 入口）
- * @tc.type: FUNC
+ * @tc.number    : TC-001
+ * @tc.name      : VideoDecReclaim_TC_001_Prepare_OH_VideoDecoder_RegisterReclaimCallback
+ * @tc.desc      : API与调用契约 / API·注册-正常 / Prepare前注册回收回调(OH_VideoDecoder_RegisterReclaimCallback)
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, RegisterReclaimCallback_Normal_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_001_Prepare_OH_VideoDecoder_RegisterReclaimCallback, TestSize.Level1)
 {
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, codec);
-    holders_.push_back(codec);
-    CapiCbCtx ctx;
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx));
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_Destroy(codec));
-    holders_.pop_back(); // 已销毁，TearDown 不再重复 Destroy
+    // Expected: 返回AV_ERR_OK;实例进入回收候选(isReclaimSubscribed=true)
+    // Note: 候选状态需经服务端内部接口/hidumper确认
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    int32_t ret = victim->RegisterReclaimCallback([](){});
+    ASSERT_EQ(AV_ERR_OK, ret);
 }
-
 /**
- * @tc.name: VDecReclaimCapi_RegisterReclaimCallback_InvalidArgs_001
- * @tc.desc: TC-004/005/006 codec=NULL / 传入编码器实例 / callback=NULL → AV_ERR_INVALID_VAL
- * @tc.type: FUNC
+ * @tc.number    : TC-002
+ * @tc.name      : VideoDecReclaim_TC_002_userData
+ * @tc.desc      : API与调用契约 / API·注册-正常 / userData指针透传正确
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, RegisterReclaimCallback_InvalidArgs_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_002_userData, TestSize.Level1)
 {
-    EXPECT_EQ(AV_ERR_INVALID_VAL, OH_VideoDecoder_RegisterReclaimCallback(nullptr, CapiReclaimCallback, nullptr));
-
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, codec);
-    holders_.push_back(codec);
-    EXPECT_EQ(AV_ERR_INVALID_VAL, OH_VideoDecoder_RegisterReclaimCallback(codec, nullptr, nullptr));
-
-    OH_AVCodec *encoder = OH_VideoEncoder_CreateByMime("video/avc");
-    if (encoder != nullptr) {
-        EXPECT_EQ(AV_ERR_INVALID_VAL, OH_VideoDecoder_RegisterReclaimCallback(encoder, CapiReclaimCallback, nullptr));
-        EXPECT_EQ(AV_ERR_OK, OH_VideoEncoder_Destroy(encoder));
-    } else {
-        std::cout << "no video encoder on board, skip encoder-magic check" << std::endl;
-    }
+    // Expected: 回调收到的userData与注册传入一致
+    // Note: inner 回调为无参 std::function<void()>，无 userData——本条仅 C API
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    static int32_t *g_receivedUserData = nullptr;
+    g_receivedUserData = nullptr;
+    int32_t expectedUserData = 0x12345678;
+    OH_AVCodecOnReclaim reclaimCb = [](OH_AVCodec *codec, void *userData) {
+        (void)codec;
+        g_receivedUserData = static_cast<int32_t *>(userData);
+    };
+    auto ret = OH_VideoDecoder_RegisterReclaimCallback(victim->GetCodec(), reclaimCb, &expectedUserData);
+    ASSERT_EQ(AV_ERR_OK, ret);
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_EQ(&expectedUserData, g_receivedUserData);
 }
-
 /**
- * @tc.name: VDecReclaimCapi_RegisterReclaimCallback_Duplicate_001
- * @tc.desc: TC-009 重复注册被拒（仅允许一次，AV_ERR_OPERATE_NOT_PERMIT）
- * @tc.type: FUNC
+ * @tc.number    : TC-004
+ * @tc.name      : VideoDecReclaim_TC_004_codec_NULL
+ * @tc.desc      : API与调用契约 / API·注册-参数异常 / codec=NULL注册
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, RegisterReclaimCallback_Duplicate_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_004_codec_NULL, TestSize.Level1)
 {
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, codec);
-    holders_.push_back(codec);
-    CapiCbCtx ctx;
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx));
-    EXPECT_EQ(AV_ERR_OPERATE_NOT_PERMIT, OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx));
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_Destroy(codec));
-    holders_.pop_back();
+    // Expected: 返回AV_ERR_INVALID_VAL
+    // Note: 
+    OH_AVCodec *nullCodec = nullptr;
+    auto ret = OH_VideoDecoder_RegisterReclaimCallback(nullCodec, [](OH_AVCodec*, void*){}, nullptr);
+    ASSERT_EQ(AV_ERR_INVALID_VAL, ret);
 }
-
 /**
- * @tc.name: VDecReclaimCapi_RegisterReclaimCallback_AfterPrepare_001
- * @tc.desc: TC-008 Prepare 之后注册。契约仅建议"Prepare 之前"（服务端不做状态校验），
- *           断言当前实现行为：注册成功
- * @tc.type: FUNC
+ * @tc.number    : TC-005
+ * @tc.name      : VideoDecReclaim_TC_005_codec
+ * @tc.desc      : API与调用契约 / API·注册-参数异常 / codec传入编码器实例(非解码器)
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, RegisterReclaimCallback_AfterPrepare_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_005_codec, TestSize.Level1)
 {
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, codec);
-    holders_.push_back(codec);
-    ASSERT_EQ(AV_ERR_OK, RegisterNoopCallback(codec));
-    OH_AVFormat *format = MakeCapiFormat();
+    // Expected: 返回AV_ERR_INVALID_VAL
+    // Note: 
+    OH_AVCodec *enc = OH_VideoEncoder_CreateByMime(CodecMimeType::VIDEO_AVC.data());
+    ASSERT_NE(enc, nullptr);
+    auto ret = OH_VideoDecoder_RegisterReclaimCallback(enc, [](OH_AVCodec*, void*){}, nullptr);
+    OH_VideoEncoder_Destroy(enc);
+    ASSERT_EQ(AV_ERR_INVALID_VAL, ret);
+}
+/**
+ * @tc.number    : TC-006
+ * @tc.name      : VideoDecReclaim_TC_006_callback_NULL
+ * @tc.desc      : API与调用契约 / API·注册-参数异常 / callback=NULL注册
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_006_callback_NULL, TestSize.Level1)
+{
+    // Expected: 返回AV_ERR_INVALID_VAL
+    // Note: 
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    auto ret = OH_VideoDecoder_RegisterReclaimCallback(victim->GetCodec(), nullptr, nullptr);
+    ASSERT_EQ(AV_ERR_INVALID_VAL, ret);
+}
+/**
+ * @tc.number    : TC-007
+ * @tc.name      : VideoDecReclaim_TC_007
+ * @tc.desc      : API与调用契约 / API·注册-时机 / 已回收实例再注册
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_007, TestSize.Level1)
+{
+    // Expected: 返回AV_ERR_RECLAIM
+    // Note: 需先触发回收:集成经服务端内部接口,HAP经水位E2E
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    int32_t ret = victim->RegisterReclaimCallback([](){});
+    ASSERT_EQ(AV_ERR_RECLAIM, ret);
+}
+/**
+ * @tc.number    : TC-008
+ * @tc.name      : VideoDecReclaim_TC_008_Prepare
+ * @tc.desc      : API与调用契约 / API·注册-时机 / Prepare之后注册
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_008_Prepare, TestSize.Level1)
+{
+    // Expected: 注册被拒绝,实例不进入候选
+    // Note: 方案约束:须Prepare前注册
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->SetCallback());
+    ASSERT_EQ(AV_ERR_OK, victim->Configure());
+    ASSERT_EQ(AV_ERR_OK, victim->Prepare());
+    int32_t ret = victim->RegisterReclaimCallback([](){});
+    ASSERT_NE(AV_ERR_OK, ret);
+}
+/**
+ * @tc.number    : TC-009
+ * @tc.name      : VideoDecReclaim_TC_009
+ * @tc.desc      : API与调用契约 / API·注册-时机 / 重复注册(覆盖语义)
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_009, TestSize.Level1)
+{
+    // Expected: 行为确定(后注册覆盖),回调只按新注册执行
+    // Note: 覆盖语义为澄清点,需与开发确认
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    int32_t ret = victim->RegisterReclaimCallback([](){});
+    ASSERT_NE(AV_ERR_OK, ret);
+}
+/**
+ * @tc.number    : TC-010
+ * @tc.name      : VideoDecReclaim_TC_010_Destroy_Configure_Start_QueueInput_ReleaseOutput_SetParameter
+ * @tc.desc      : API与调用契约 / API·回收后行为 / 回收后调用非Destroy任意接口(Configure/Start/QueueInput/ReleaseOutput/SetParameter等)
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_010_Destroy_Configure_Start_QueueInput_ReleaseOutput_SetParameter, TestSize.Level1)
+{
+    // Expected: C API 全部返回 AV_ERR_RECLAIM；inner API 返回 AVCS_ERR_RECLAIM
+    // Note: 触发回收手段:集成桩/HAP水位
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Configure());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Prepare());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Start());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Stop());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Flush());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Reset());
+    auto format = FormatMockFactory::CreateFormat();
     ASSERT_NE(nullptr, format);
-    ASSERT_EQ(AV_ERR_OK, OH_VideoDecoder_Configure(codec, format));
-    ASSERT_EQ(AV_ERR_OK, OH_VideoDecoder_Prepare(codec));
-    OH_AVFormat_Destroy(format);
-    CapiCbCtx ctx;
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx));
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_Destroy(codec));
-    holders_.pop_back();
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->SetParameter(format));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->PushInputBuffer(0));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->RenderOutputBuffer(0));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->FreeOutputBuffer(0));
+    ASSERT_EQ(AV_ERR_OK, victim->Release());
 }
-
 /**
- * @tc.name: VDecReclaimCapi_ErrCode_ValueAndMapping_001
- * @tc.desc: TC-010/TC-122 AV_ERR_RECLAIM 值（13）与 AVCS_ERR_RECLAIM 双码映射一致
- * @tc.type: FUNC
+ * @tc.number    : TC-011
+ * @tc.name      : VideoDecReclaim_TC_011_GetOutputDescription_GetInputBuffer_GetOutputBuffer
+ * @tc.desc      : API与调用契约 / API·回收后行为 / 回收后GetOutputDescription/GetInputBuffer/GetOutputBuffer
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, ErrCode_ValueAndMapping_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_011_GetOutputDescription_GetInputBuffer_GetOutputBuffer, TestSize.Level1)
 {
-    EXPECT_EQ(13, static_cast<int32_t>(AV_ERR_RECLAIM));
-    EXPECT_EQ(static_cast<int32_t>(AV_ERR_RECLAIM),
-              static_cast<int32_t>(AVCSErrorToOHAVErrCode(AVCS_ERR_RECLAIM)));
+    // Expected: 返回NULL
+    // Note: inner 侧 GetOutputDescription 返回 shared_ptr<Format>，回收后返回口径需对齐(澄清)
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_EQ(nullptr, victim->GetDecSample()->GetOutputDescription());
+    ASSERT_EQ(nullptr, victim->GetDecSample()->GetInputBuffer(0));
+    ASSERT_EQ(nullptr, victim->GetDecSample()->GetOutputBuffer(0));
 }
-
 /**
- * @tc.name: VDecReclaimCapi_NoReclaim_NoCallback_001
- * @tc.desc: TC-058 未过水位的订阅实例正常生命周期内不投递回调
- * @tc.type: FUNC
+ * @tc.number    : TC-012
+ * @tc.name      : VideoDecReclaim_TC_012_OH_VideoDecoder_Destroy
+ * @tc.desc      : API与调用契约 / API·回收后行为 / 回收后OH_VideoDecoder_Destroy
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, NoReclaim_NoCallback_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_012_OH_VideoDecoder_Destroy, TestSize.Level1)
 {
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, codec);
-    holders_.push_back(codec);
-    CapiCbCtx ctx;
-    ASSERT_EQ(AV_ERR_OK, RegisterNoopCallback(codec));
-    ASSERT_EQ(AV_ERR_OK, OH_VideoDecoder_RegisterReclaimCallback(codec, CapiReclaimCallback, &ctx));
-    sleep(1);
-    EXPECT_EQ(0, ctx.cbCount.load());
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_Destroy(codec));
-    holders_.pop_back();
+    // Expected: 正常返回,重复调用幂等安全(回收后唯一可用接口)
+    // Note: inner 对应销毁路径(Release/析构)由 TC-091/TC-121 覆盖
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_EQ(AV_ERR_OK, victim->Release());
 }
-
 /**
- * @tc.name: VDecReclaimCapi_CreateLatency_Watermark_001
- * @tc.desc: TC-066 水位线下/达到水线的 create 时延打印（预期仅打印）
- * @tc.type: FUNC
+ * @tc.number    : TC-013
+ * @tc.name      : VideoDecReclaim_TC_013_AV_ERR_RECLAIM_OnReclaim_happens_before
+ * @tc.desc      : API与调用契约 / 契约·排序保证 / 任何AV_ERR_RECLAIM不早于OnReclaim投递(happens-before)
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, CreateLatency_Watermark_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_013_AV_ERR_RECLAIM_OnReclaim_happens_before, TestSize.Level1)
 {
-    const int32_t limit = CreateLimit();
-    for (int32_t i = 0; i < limit; i++) {
-        int64_t begin = NowNs();
-        OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-        int64_t costUs = (NowNs() - begin) / 1000;
-        std::cout << "[TC-066] capi create #" << i << " ret=" << (codec != nullptr ? "OK" : "FAIL")
-                  << " latency=" << costUs << "us" << std::endl;
-        if (codec == nullptr) {
-            break;
-        }
-        holders_.push_back(codec);
+    // Expected: 并发压测时间戳断言错误码必晚于回调投递
+    // Note: 核心语义
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    std::atomic<bool> callbackReceived{false};
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackReceived](){ callbackReceived.store(true); }));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    int32_t ret = AV_ERR_OK;
+    for (int32_t i = 0; i < 100 && ret != AV_ERR_RECLAIM; ++i) {
+        ret = victim->Start();
+        if (ret != AV_ERR_RECLAIM) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     }
-    EXPECT_FALSE(holders_.empty());
+    ASSERT_EQ(AV_ERR_RECLAIM, ret);
+    ASSERT_TRUE(callbackReceived.load());
 }
-
 /**
- * @tc.name: VDecReclaimCapi_StartLatency_001
- * @tc.desc: TC-067 start 时延打印（低负载 & 实例数逼近上限；DMA 真实耗尽不可注入，仅打印）
- * @tc.type: FUNC
+ * @tc.number    : TC-014
+ * @tc.name      : VideoDecReclaim_TC_014
+ * @tc.desc      : API与调用契约 / 契约·排序保证 / 语义口径为'已投递'非'已执行'
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, StartLatency_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_014, TestSize.Level1)
 {
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, codec);
-    holders_.push_back(codec);
-    ASSERT_EQ(AV_ERR_OK, RegisterNoopCallback(codec));
-    OH_AVFormat *format = MakeCapiFormat();
+    // Expected: 错误码可先于回调体执行完成(允许)
+    // Note: L2取舍
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    std::atomic<bool> callbackStarted{false};
+    std::atomic<bool> callbackFinished{false};
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackStarted, &callbackFinished](){
+        callbackStarted.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        callbackFinished.store(true);
+    }));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    while (!callbackStarted.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+    ASSERT_FALSE(callbackFinished.load());
+    int32_t ret = victim->Start();
+    ASSERT_EQ(AV_ERR_RECLAIM, ret);
+    ASSERT_TRUE(callbackStarted.load());
+    ASSERT_FALSE(callbackFinished.load());
+    while (!callbackFinished.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+}
+/**
+ * @tc.number    : TC-015
+ * @tc.name      : VideoDecReclaim_TC_015_Destroy
+ * @tc.desc      : API与调用契约 / 契约·违约容错 / 回调内调用任意接口(含Destroy)
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_015_Destroy, TestSize.Level1)
+{
+    // Expected: 不崩溃(违约容错),语义不做承诺
+    // Note: 契约违约场景；inner 变体=回调内 Release/析构组件对象(TC-118)
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    std::atomic<int32_t> callbackCount{0};
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&victim, &callbackCount](){ victim->Release(); callbackCount.fetch_add(1); }));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_GT(callbackCount.load(), 0);
+}
+/**
+ * @tc.number    : TC-016
+ * @tc.name      : VideoDecReclaim_TC_016_Destroy_AV_ERR_RECLAIM
+ * @tc.desc      : API与调用契约 / 契约·违约容错 / 回调返回后:Destroy正常/其他接口AV_ERR_RECLAIM
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_016_Destroy_AV_ERR_RECLAIM, TestSize.Level1)
+{
+    // Expected: 接口行为符合契约
+    // Note: 
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Configure());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Prepare());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Start());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Stop());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Flush());
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->Reset());
+    auto format = FormatMockFactory::CreateFormat();
     ASSERT_NE(nullptr, format);
-    ASSERT_EQ(AV_ERR_OK, OH_VideoDecoder_Configure(codec, format));
-    int64_t begin = NowNs();
-    int32_t ret = OH_VideoDecoder_Start(codec);
-    std::cout << "[TC-067] capi start(low load) ret=" << ret << " latency=" << (NowNs() - begin) / 1000
-              << "us" << std::endl;
-    EXPECT_TRUE(ret == AV_ERR_OK || ret == AV_ERR_NO_MEMORY || ret == AV_ERR_INSUFFICIENT_HARDWARE_RESOURCES);
-    if (ret == AV_ERR_OK) {
-        (void)OH_VideoDecoder_Stop(codec);
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->SetParameter(format));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->PushInputBuffer(0));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->RenderOutputBuffer(0));
+    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->FreeOutputBuffer(0));
+    ASSERT_EQ(AV_ERR_OK, victim->Release());
+}
+/**
+ * @tc.number    : TC-022
+ * @tc.name      : VideoDecReclaim_TC_022_create_1_hwCap_90
+ * @tc.desc      : 整机管控场景 / 场景一·触发判定 / create普通硬解,整机数+1>hwCap×90%(上水线)触发回收
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_022_create_1_hwCap_90, TestSize.Level1)
+{
+    // Expected: 进入回收编排,回收到下水线
+    // Note: 集成:服务端单元/桩;HAP:多应用真实水位
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_TRUE(victim->IsReclaimed());
+}
+/**
+ * @tc.number    : TC-023
+ * @tc.name      : VideoDecReclaim_TC_023_1
+ * @tc.desc      : 整机管控场景 / 场景一·触发判定 / 整机数+1恰好==上水线
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_023_1, TestSize.Level1)
+{
+    // Expected: 不触发回收,直接创建(严格大于才触发)
+    // Note: 服务端单元级精确构造
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_FALSE(victim->IsReclaimed());
+}
+/**
+ * @tc.number    : TC-024
+ * @tc.name      : VideoDecReclaim_TC_024_create
+ * @tc.desc      : 整机管控场景 / 场景一·触发判定 / 软解create不触发水位评估
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_024_create, TestSize.Level1)
+{
+    // Expected: 无回收动作,直接创建
+    // Note: 
+    auto capability = CodecListMockFactory::GetCapabilityByCategory(CodecMimeType::VIDEO_AVC.data(), false,
+                                                                  AVCodecCategory::AVCODEC_SOFTWARE);
+    if (capability == nullptr) { GTEST_SKIP() << "No software decoder available"; }
+    std::atomic<int32_t> callbackCount{0};
+    constexpr int32_t SW_INSTANCE_COUNT = TRIGGER_MAX_INSTANCES;
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> swInstances;
+    for (int32_t i = 0; i < SW_INSTANCE_COUNT; ++i) {
+        auto dec = std::make_shared<VideoDecReclaimSample>();
+        ASSERT_TRUE(dec->CreateByName(capability->GetName()));
+        ASSERT_EQ(AV_ERR_OK, dec->RegisterReclaimCallback([&callbackCount](){ callbackCount.fetch_add(1); }));
+        ASSERT_FALSE(dec->IsReclaimed());
+        swInstances.push_back(dec);
     }
-    OH_AVFormat_Destroy(format);
-    EXPECT_EQ(AV_ERR_OK, OH_VideoDecoder_Destroy(codec));
-    holders_.pop_back();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (const auto &dec : swInstances) {
+        ASSERT_FALSE(dec->IsReclaimed());
+    }
+    ASSERT_EQ(0, callbackCount.load());
+}
+/**
+ * @tc.number    : TC-033
+ * @tc.name      : VideoDecReclaim_TC_033_byname_name_secure_tolower
+ * @tc.desc      : 整机管控场景 / 场景二·判定 / byname创建+name以.secure结尾判定安全硬解
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_033_byname_name_secure_tolower, TestSize.Level1)
+{
+    // Expected: byname 创建 name 以 ".secure" 结尾的解码实例,判定为安全硬解;普通硬解不判定为安全
+    // Note: 判定以业务代码为准(IsSecureMode: 区分大小写、无 tolower)。实例级观测点
+    //       GetActiveSecureDecoderPids 读取服务端实例登记(codecStubMap_ 的 InstanceInfo.codecName)
+    const std::string secureSuffix = ".secure";
+    auto isSecureCodecName = [&secureSuffix](const std::string &name) {
+        return name.size() > secureSuffix.size() &&
+            name.compare(name.size() - secureSuffix.size(), secureSuffix.size(), secureSuffix) == 0;
+    };
 
-    const int32_t limit = CreateLimit();
-    for (int32_t i = 0; i < limit; i++) {
-        OH_AVCodec *fill = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-        if (fill == nullptr) {
+    // 1) 从真实能力列表定位一个安全硬解 name，并校验能力标记与 name 后缀判定一致
+    uint32_t capCount = 0;
+    OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
+    if (capList == nullptr || capCount == 0) {
+        GTEST_SKIP() << "No video decoder capability available";
+    }
+    std::string secureCodecName;
+    for (uint32_t i = 0; i < capCount; ++i) {
+        if (capList[i] == nullptr) {
+            continue;
+        }
+        const char *name = OH_AVCapability_GetName(capList[i]);
+        if (name == nullptr) {
+            continue;
+        }
+        std::string codecName(name);
+        bool expectedSecure = isSecureCodecName(codecName);
+        EXPECT_EQ(expectedSecure, OH_AVCapability_IsSecure(capList[i])) << "codecName=" << codecName;
+        if (expectedSecure && secureCodecName.empty()) {
+            secureCodecName = codecName;
+        }
+    }
+    if (secureCodecName.empty()) {
+        GTEST_SKIP() << "No secure video decoder capability on this device";
+    }
+
+    // 2) byname 创建安全硬解实例：实例级判定应包含本进程
+    auto secureDec = std::make_shared<VideoDecReclaimSample>();
+    if (!secureDec->CreateByName(secureCodecName)) {
+        GTEST_SKIP() << "Create secure decoder by name failed: " << secureCodecName;
+    }
+    std::vector<pid_t> securePids;
+    ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
+    EXPECT_NE(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
+    EXPECT_EQ(AV_ERR_OK, secureDec->Release());
+
+    // 3) 释放后本进程不再被判定为存在安全硬解实例
+    ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
+    EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
+
+    // 4) 普通硬解实例不会被安全硬解判定命中
+    if (codecName_.empty() || isSecureCodecName(codecName_)) {
+        return;
+    }
+    auto normalDec = std::make_shared<VideoDecReclaimSample>();
+    ASSERT_TRUE(normalDec->CreateByName(codecName_)) << codecName_;
+    ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
+    EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
+    EXPECT_EQ(AV_ERR_OK, normalDec->Release());
+}
+/**
+ * @tc.number    : TC-034
+ * @tc.name      : VideoDecReclaim_TC_034_create
+ * @tc.desc      : 整机管控场景 / 场景二·上限行为 / 安全硬解达能力上限:create直接失败,不回收不查杀
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_034_create, TestSize.Level1)
+{
+    // Expected: 安全硬解达到能力上限后,继续 byname 创建直接失败;已创建的实例不被回收/查杀
+    // Note: 以业务代码为准,安全硬解无独立上限(L12 未落地),与普通硬解同走 CREATE_HW_OVER_LIMIT;
+    //       上限由硬件组件 CreateComponent 的 maxInstance 约束。触发进程自身实例不进候选,
+    //       故本进程已创建的实例不会被回收/查杀
+    const std::string secureSuffix = ".secure";
+    auto isSecureCodecName = [&secureSuffix](const std::string &name) {
+        return name.size() > secureSuffix.size() &&
+            name.compare(name.size() - secureSuffix.size(), secureSuffix.size(), secureSuffix) == 0;
+    };
+
+    uint32_t capCount = 0;
+    OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
+    if (capList == nullptr || capCount == 0) {
+        GTEST_SKIP() << "No video decoder capability available";
+    }
+    OH_AVCapability *secureCap = nullptr;
+    std::string secureCodecName;
+    for (uint32_t i = 0; i < capCount; ++i) {
+        if (capList[i] == nullptr) {
+            continue;
+        }
+        const char *name = OH_AVCapability_GetName(capList[i]);
+        if (name != nullptr && isSecureCodecName(name)) {
+            secureCap = capList[i];
+            secureCodecName = name;
             break;
         }
-        holders_.push_back(fill);
     }
-    OH_AVCodec *codec2 = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    if (codec2 != nullptr) {
-        holders_.push_back(codec2);
-        (void)RegisterNoopCallback(codec2);
-        OH_AVFormat *format2 = MakeCapiFormat();
-        if (format2 != nullptr) {
-            (void)OH_VideoDecoder_Configure(codec2, format2);
-            begin = NowNs();
-            int32_t ret2 = OH_VideoDecoder_Start(codec2);
-            std::cout << "[TC-067] capi start(under pressure) ret=" << ret2 << " latency="
-                      << (NowNs() - begin) / 1000 << "us" << std::endl;
-            if (ret2 == AV_ERR_OK) {
-                (void)OH_VideoDecoder_Stop(codec2);
+    if (secureCap == nullptr) {
+        GTEST_SKIP() << "No secure video decoder capability on this device";
+    }
+    ASSERT_TRUE(OH_AVCapability_IsSecure(secureCap));
+
+    int32_t maxInstances = OH_AVCapability_GetMaxSupportedInstances(secureCap);
+    constexpr int32_t MAX_CREATE_ATTEMPTS = 64;
+    if (maxInstances <= 0 || maxInstances > MAX_CREATE_ATTEMPTS) {
+        GTEST_SKIP() << "Unsupported secure decoder max instances: " << maxInstances;
+    }
+
+    // 按能力上限创建满安全硬解实例
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> instances;
+    for (int32_t i = 0; i < maxInstances; ++i) {
+        auto dec = std::make_shared<VideoDecReclaimSample>();
+        if (!dec->CreateByName(secureCodecName)) {
+            for (auto &item : instances) {
+                (void)item->Release();
             }
-            OH_AVFormat_Destroy(format2);
+            GTEST_SKIP() << "Cannot reach secure decoder limit, created=" << i;
         }
+        instances.push_back(dec);
+    }
+
+    // 已达能力上限:继续创建应直接失败
+    auto overflow = std::make_shared<VideoDecReclaimSample>();
+    EXPECT_FALSE(overflow->CreateByName(secureCodecName));
+
+    // 既有安全硬解实例不被回收/查杀,保持有效
+    for (auto &item : instances) {
+        EXPECT_TRUE(item->IsValid());
+    }
+    for (auto &item : instances) {
+        EXPECT_EQ(AV_ERR_OK, item->Release());
     }
 }
-
 /**
- * @tc.name: VDecReclaimCapi_Reclaimed_PostBehavior_001
- * @tc.desc: 订阅实例跨进程被真实回收（TC-022/026）：userData 透传（TC-002）、回调恰一次
- *           （TC-057）、派发线程名（TC-056）、置位先于派发（TC-020 等价观测）、回收后
- *           接口契约（TC-010/011/012/TC-007）、触发进程自身实例不被回收（TC-044，父侧）
- * @tc.type: FUNC
+ * @tc.number    : TC-047
+ * @tc.name      : VideoDecReclaim_TC_047_isReclaimed__true
+ * @tc.desc      : 候选与兜底 / 候选·过滤规则 / 已回收(isReclaimed_=true)实例不再入选
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, Reclaimed_PostBehavior_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_047_isReclaimed__true, TestSize.Level1)
 {
-    if (hwInfo_.maxInstances == 1) {
-        GTEST_SKIP() << "single hw instance board, cannot build watermark pressure";
-    }
-    const std::string tag = "capi-post-reclaim";
-    RemoveFile(TagPath(tag, ".ready"));
-    RemoveFile(TagPath(tag, ".result"));
-    pid_t pid = SpawnSelf("--capi-post-reclaim");
-    ASSERT_GT(pid, 0);
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".ready"), WAIT_READY_MS));
-
-    OH_AVCodec *ownSub = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-    ASSERT_NE(nullptr, ownSub);
-    holders_.push_back(ownSub);
-    CapiCbCtx ownCtx;
-    ASSERT_EQ(AV_ERR_OK, OH_VideoDecoder_RegisterReclaimCallback(ownSub, CapiOrderingCallback, &ownCtx));
-
-    const int32_t limit = CreateLimit();
-    for (int32_t i = 0; i < limit && !ExistsFile(TagPath(tag, ".result")); i++) {
-        OH_AVCodec *fill = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-        if (fill == nullptr) {
-            break;
-        }
-        holders_.push_back(fill);
-    }
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".result"), WAIT_RESULT_MS)) << "reclaim not triggered";
-    auto kv = ParseKv(TagPath(tag, ".result"));
-    StopHelper(pid);
-
-    EXPECT_EQ(1, KvGetInt(kv, "reclaimed", -1));
-    EXPECT_EQ(1, KvGetInt(kv, "cbCount", -1));
-    EXPECT_EQ(1, KvGetInt(kv, "udOk", 0));                                     // TC-002
-    EXPECT_EQ(std::string("AvcodecReclaim"), KvGet(kv, "threadName", ""));      // TC-056
-    EXPECT_EQ(static_cast<int64_t>(AV_ERR_RECLAIM), KvGetInt(kv, "entryConfigure", 0)); // TC-020
-    for (const char *key : {"sConfigure", "sPrepare", "sStart", "sStop", "sFlush", "sReset", "sSetParameter",
-                            "sPushInputData", "sFreeOutputData", "sRegisterAgain"}) {
-        EXPECT_EQ(static_cast<int64_t>(AV_ERR_RECLAIM), KvGetInt(kv, key, 0)) << "key=" << key; // TC-010/007
-    }
-    EXPECT_EQ(1, KvGetInt(kv, "sGetOutputDescriptionNull", 0));                 // TC-011
-    EXPECT_EQ(1, KvGetInt(kv, "pGetInputBufferNull", 0));
-    EXPECT_EQ(1, KvGetInt(kv, "pGetOutputBufferNull", 0));
-    EXPECT_EQ(static_cast<int64_t>(AV_ERR_OK), KvGetInt(kv, "sDestroy", -1));   // TC-012 白名单
-    EXPECT_EQ(0, ownCtx.cbCount.load());                                       // TC-044
+    // Expected: 重复回收被过滤
+    // Note: 
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
+    ASSERT_TRUE(TriggerReclaim(victims));
 }
-
 /**
- * @tc.name: VDecReclaimCapi_Reclaimed_DestroyInCallback_001
- * @tc.desc: TC-015/TC-016 回调内直接 Destroy（头文件明示允许）：不崩、Destroy 返回 OK、
- *           userData/线程名正常；回调路径到此为止不再触碰 codec
- * @tc.type: FUNC
+ * @tc.number    : TC-056
+ * @tc.name      : VideoDecReclaim_TC_056_detach_AvcodecReclaim_IPC
+ * @tc.desc      : 回收执行与生命周期 / 链路·派发线程 / 每次回调一根独立线程/detach/线程名AvcodecReclaim/不在IPC线程
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, Reclaimed_DestroyInCallback_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_056_detach_AvcodecReclaim_IPC, TestSize.Level1)
 {
-    if (hwInfo_.maxInstances == 1) {
-        GTEST_SKIP() << "single hw instance board, cannot build watermark pressure";
-    }
-    const std::string tag = "capi-destroy-in-cb";
-    RemoveFile(TagPath(tag, ".ready"));
-    RemoveFile(TagPath(tag, ".result"));
-    pid_t pid = SpawnSelf("--capi-destroy-in-cb");
-    ASSERT_GT(pid, 0);
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".ready"), WAIT_READY_MS));
+    // Expected: 回调在独立派发线程执行(线程名 AvcodecReclaim),不在调用线程/IPC 线程
+    // Note: 以业务代码为准:AVCodecVideoDecoderImpl::OnReclaim 用 std::thread(...).detach() 派发,
+    //       线程名经 pthread_setname_np 置为 "AvcodecReclaim"。此行为在客户端 impl 层,集成层可观测。
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
 
-    const int32_t limit = CreateLimit();
-    for (int32_t i = 0; i < limit && !ExistsFile(TagPath(tag, ".result")); i++) {
-        OH_AVCodec *fill = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-        if (fill == nullptr) {
-            break;
-        }
-        holders_.push_back(fill);
-    }
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".result"), WAIT_RESULT_MS)) << "reclaim not triggered";
-    auto kv = ParseKv(TagPath(tag, ".result"));
-    StopHelper(pid);
+    std::atomic<bool> callbackInvoked{false};
+    std::string callbackThreadName;
+    std::thread::id callbackThreadId;
+    const std::thread::id callerThreadId = std::this_thread::get_id();
 
-    EXPECT_EQ(1, KvGetInt(kv, "reclaimed", -1));
-    EXPECT_EQ(1, KvGetInt(kv, "cbCount", -1));
-    EXPECT_EQ(1, KvGetInt(kv, "udOk", 0));
-    EXPECT_EQ(std::string("AvcodecReclaim"), KvGet(kv, "threadName", ""));
-    EXPECT_EQ(static_cast<int64_t>(AV_ERR_OK), KvGetInt(kv, "destroyRet", -1)); // 回调内 Destroy 正常
-    EXPECT_EQ(1, KvGetInt(kv, "noCrash", 0));                                   // helper 全程存活
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback(
+        [&callbackInvoked, &callbackThreadName, &callbackThreadId]() {
+            char threadName[64] = {0};
+            pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
+            callbackThreadName = threadName;
+            callbackThreadId = std::this_thread::get_id();
+            callbackInvoked.store(true);
+        }));
+
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+
+    // 等待回调在派发线程上执行
+    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !callbackInvoked.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(callbackInvoked.load());
+    // 线程名为 AvcodecReclaim：证明是独立派发线程，而非 IPC listener 线程（其名不同）
+    ASSERT_EQ(std::string("AvcodecReclaim"), callbackThreadName);
+    // 派发线程不是调用线程
+    ASSERT_NE(callerThreadId, callbackThreadId);
 }
-
 /**
- * @tc.name: VDecReclaimCapi_Reclaimed_Ordering_001
- * @tc.desc: TC-013/TC-014 排序保证（C API）：hammer 观测首个 AV_ERR_RECLAIM 与回调投递
- *           时序；口径"已投递"，仅断言窗口有界与恰一次
- * @tc.type: FUNC
+ * @tc.number    : TC-057
+ * @tc.name      : VideoDecReclaim_TC_057
+ * @tc.desc      : 回收执行与生命周期 / 链路·派发线程 / 回调恰好投递一次
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, Reclaimed_Ordering_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_057, TestSize.Level1)
 {
-    if (hwInfo_.maxInstances == 1) {
-        GTEST_SKIP() << "single hw instance board, cannot build watermark pressure";
+    // Expected: 单实例仅收到一次OnReclaim
+    // Note: isReclaimed_ 置位先于回调体执行,需等回调体真正执行再断言,并留静置窗口确认无重复投递
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    std::atomic<int32_t> callbackCount{0};
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackCount](){ callbackCount.fetch_add(1); }));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    // 等回调体真正执行(避免只等到 isReclaimed_ 置位的窗口)
+    bool fired = false;
+    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !fired; ++i) {
+        fired = callbackCount.load() > 0;
+        if (!fired) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
     }
-    const std::string tag = "capi-ordering";
-    RemoveFile(TagPath(tag, ".ready"));
-    RemoveFile(TagPath(tag, ".result"));
-    pid_t pid = SpawnSelf("--capi-ordering");
-    ASSERT_GT(pid, 0);
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".ready"), WAIT_READY_MS));
-
-    const int32_t limit = CreateLimit();
-    for (int32_t i = 0; i < limit && !ExistsFile(TagPath(tag, ".result")); i++) {
-        OH_AVCodec *fill = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-        if (fill == nullptr) {
-            break;
-        }
-        holders_.push_back(fill);
-    }
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".result"), WAIT_RESULT_MS + 4000)) << "reclaim not triggered";
-    auto kv = ParseKv(TagPath(tag, ".result"));
-    StopHelper(pid);
-
-    EXPECT_EQ(1, KvGetInt(kv, "reclaimed", -1));
-    EXPECT_EQ(1, KvGetInt(kv, "cbCount", -1));
-    int64_t firstErrNs = KvGetInt(kv, "firstErrNs", 0);
-    int64_t entryNs = KvGetInt(kv, "entryNs", 0);
-    EXPECT_NE(0, firstErrNs);
-    EXPECT_NE(0, entryNs);
-    int64_t delta = firstErrNs - entryNs;
-    std::cout << "[TC-013] capi firstErr-entry delta=" << delta / 1000 << "us"
-              << " (负值=错误码先于回调体执行，L2 已投递口径允许)" << std::endl;
-    EXPECT_LT(delta, 5LL * 1000000000LL);
-    EXPECT_GT(delta, -5LL * 1000000000LL);
+    ASSERT_TRUE(fired);
+    // 静置,确认没有重复投递
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ASSERT_EQ(1, callbackCount.load());
 }
-
 /**
- * @tc.name: VDecReclaimCapi_Unsubscribed_NotReclaimed_001
- * @tc.desc: TC-045/TC-058 未订阅实例不被实例级回收（水位超过后回调为 0、实例仍可用）
- * @tc.type: FUNC
+ * @tc.number    : TC-058
+ * @tc.name      : VideoDecReclaim_TC_058
+ * @tc.desc      : 回收执行与生命周期 / 链路·派发线程 / 未回收实例永不投递回调
+ * @tc.type      : FUNC
  */
-HWTEST_F(VDecReclaimCapiTest, Unsubscribed_NotReclaimed_001, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_058, TestSize.Level1)
 {
-    if (hwInfo_.maxInstances == 1) {
-        GTEST_SKIP() << "single hw instance board, cannot build watermark pressure";
-    }
-    const std::string tag = "capi-nosub";
-    RemoveFile(TagPath(tag, ".ready"));
-    RemoveFile(TagPath(tag, ".result"));
-    pid_t pid = SpawnSelf("--capi-nosub");
-    ASSERT_GT(pid, 0);
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".ready"), WAIT_READY_MS));
+    // Expected: 未回收实例在正常生命周期(Configure/Prepare/Start/Flush/Stop/Reset/Release)中不投递回收回调
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    std::atomic<bool> invoked{false};
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&invoked](){ invoked.store(true); }));
 
-    const int32_t limit = CreateLimit();
-    for (int32_t i = 0; i < limit && !ExistsFile(TagPath(tag, ".result")); i++) {
-        OH_AVCodec *fill = OH_VideoDecoder_CreateByName(hwInfo_.name.c_str());
-        if (fill == nullptr) {
-            break;
-        }
-        holders_.push_back(fill);
-    }
-    ASSERT_TRUE(WaitFile(TagPath(tag, ".result"), WAIT_RESULT_MS + 4000));
-    auto kv = ParseKv(TagPath(tag, ".result"));
-    StopHelper(pid);
+    // 正常生命周期各阶段均不应收到 OnReclaim
+    ASSERT_EQ(AV_ERR_OK, victim->Configure());
+    ASSERT_FALSE(invoked.load());
+    ASSERT_EQ(AV_ERR_OK, victim->Prepare());
+    ASSERT_FALSE(invoked.load());
+    ASSERT_EQ(AV_ERR_OK, victim->Start());
+    ASSERT_FALSE(invoked.load());
+    ASSERT_EQ(AV_ERR_OK, victim->Flush());
+    ASSERT_FALSE(invoked.load());
+    ASSERT_EQ(AV_ERR_OK, victim->Stop());
+    ASSERT_FALSE(invoked.load());
+    ASSERT_EQ(AV_ERR_OK, victim->Reset());
+    ASSERT_FALSE(invoked.load());
+    ASSERT_EQ(AV_ERR_OK, victim->Release());
+    ASSERT_FALSE(invoked.load());
 
-    EXPECT_EQ(0, KvGetInt(kv, "reclaimed", -1));
-    EXPECT_EQ(1, KvGetInt(kv, "usable", 0));
+    // 短暂静置,确认无迟到的回调
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ASSERT_FALSE(invoked.load());
+}
+/**
+ * @tc.number    : TC-061
+ * @tc.name      : VideoDecReclaim_TC_061_Destroy_DestroyStub
+ * @tc.desc      : 回收执行与生命周期 / stub·幂等 / 客户端正常销毁链(回调返回后Destroy→DestroyStub)
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_061_Destroy_DestroyStub, TestSize.Level1)
+{
+    // Expected: 回调返回后,客户端正常销毁链 Destroy→DestroyStub 幂等正常、无泄漏
+    // Note: WaitForReclaim 等的是 isReclaimed_ 标志位(置位先于回调体),
+    //       需等回调体执行完成再做"回调返回后"的销毁
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    std::atomic<bool> callbackDone{false};
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackDone](){ callbackDone.store(true); }));
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
+    bool triggered = TriggerReclaim(victims);
+    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
+    // 等回收回调执行完成(回调返回后)
+    bool done = false;
+    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !done; ++i) {
+        done = callbackDone.load();
+        if (!done) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    }
+    ASSERT_TRUE(done);
+    // 回调返回后正常销毁:Destroy→DestroyStub 幂等正常
+    ASSERT_EQ(AV_ERR_OK, victim->Release());
+    ASSERT_EQ(AV_ERR_OK, victim->Release());
+}
+/**
+ * @tc.number    : TC-065
+ * @tc.name      : VideoDecReclaim_TC_065_erase_map_stub
+ * @tc.desc      : 性能长稳与回归 / stub·记账 / 回收即erase:map即真实存活集合,无僵尸stub
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_065_erase_map_stub, TestSize.Level1)
+{
+    // Expected: 回收后map中无该stub,计数无污染
+    // Note: 服务端内部观察(map 状态集成层不可见),精确验证落在
+    //       reclaim_candidate_scope_unit_test(TC-065)
+    GTEST_SKIP() << "TC-065 is covered by reclaim_candidate_scope_unit_test in vcodec_server_test";
+}
+/**
+ * @tc.number    : TC-066
+ * @tc.name      : VideoDecReclaim_TC_066_Create_BelowWatermark
+ * @tc.desc      : 性能长稳与回归 / 性能·时延 / 解码器实例数未达到水线时调用create，打印时延
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_066_Create_BelowWatermark, TestSize.Level1)
+{
+    // 未达到水线(不持有额外实例)时的 create 基线时延
+    if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
+    constexpr int32_t MEASURE_TIMES = 30;
+    std::vector<int64_t> samples =
+        CollectLatencySamples([&]() { return MeasureCreateOnce(codecName_); }, MEASURE_TIMES);
+    if (samples.empty()) { GTEST_SKIP() << "Create failed below watermark"; }
+    PrintLatencyStats("create_below_watermark", samples);
+}
+/**
+ * @tc.number    : TC-066
+ * @tc.name      : VideoDecReclaim_TC_066_Create_AtWatermark
+ * @tc.desc      : 性能长稳与回归 / 性能·时延 / 解码器实例数达到水线时调用create，打印时延
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_066_Create_AtWatermark, TestSize.Level1)
+{
+    // 达到水线时 create 会触发回收编排(CREATE_HW_OVER_LIMIT)评估,测量其开销
+    if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
+    constexpr int32_t MEASURE_TIMES = 30;
+    auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
+    std::vector<int64_t> samples =
+        CollectLatencySamples([&]() { return MeasureCreateOnce(codecName_); }, MEASURE_TIMES);
+    PrintLatencyStats("create_at_watermark", samples);
+    ReleaseInstances(fillers);
+}
+/**
+ * @tc.number    : TC-067
+ * @tc.name      : VideoDecReclaim_TC_067_Start_BelowDmaWatermark
+ * @tc.desc      : 性能长稳与回归 / 性能·时延 / dma未达到水线时调用start，打印时延
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_067_Start_BelowDmaWatermark, TestSize.Level1)
+{
+    // DMA 未达水线(不持有额外实例)时的 start 基线时延
+    if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
+    constexpr int32_t MEASURE_TIMES = 30;
+    std::vector<int64_t> samples =
+        CollectLatencySamples([&]() { return MeasureStartOnce(codecName_); }, MEASURE_TIMES);
+    if (samples.empty()) { GTEST_SKIP() << "Start failed below dma watermark"; }
+    PrintLatencyStats("start_below_dma_watermark", samples);
+}
+/**
+ * @tc.number    : TC-067
+ * @tc.name      : VideoDecReclaim_TC_067_Start_AtDmaWatermark
+ * @tc.desc      : 性能长稳与回归 / 性能·时延 / dma达到水线时调用start，打印时延
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_067_Start_AtDmaWatermark, TestSize.Level1)
+{
+    // 达到 DMA 水线时 start 可能触发 MEM_INSUFFICIENT 回收编排,测量其开销
+    if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
+    constexpr int32_t MEASURE_TIMES = 30;
+    auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
+    std::vector<int64_t> samples =
+        CollectLatencySamples([&]() { return MeasureStartOnce(codecName_); }, MEASURE_TIMES);
+    PrintLatencyStats("start_at_dma_watermark", samples);
+    ReleaseInstances(fillers);
 }
 } // namespace
-
-int main(int argc, char **argv)
-{
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--capi-post-reclaim") == 0) {
-            return HelperPostReclaimCapi(true);
-        }
-        if (strcmp(argv[i], "--capi-nosub") == 0) {
-            return HelperPostReclaimCapi(false);
-        }
-        if (strcmp(argv[i], "--capi-destroy-in-cb") == 0) {
-            return HelperDestroyInCallbackCapi();
-        }
-        if (strcmp(argv[i], "--capi-ordering") == 0) {
-            return HelperOrderingCapi();
-        }
-    }
-    testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}

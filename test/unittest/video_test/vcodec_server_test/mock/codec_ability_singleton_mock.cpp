@@ -21,8 +21,28 @@
 #endif
 #include "codec_ability_singleton.h"
 
+namespace {
+std::vector<OHOS::MediaAVCodec::CapabilityData> g_testCapabilityArray;
+bool g_useTestCapabilityArray = false;
+std::mutex g_testCapabilityMutex;
+} // namespace
+
 namespace OHOS {
 namespace MediaAVCodec {
+void CodecAbilitySingleton::SetTestCapabilityArray(const std::vector<CapabilityData> &array)
+{
+    std::lock_guard<std::mutex> lock(g_testCapabilityMutex);
+    g_testCapabilityArray = array;
+    g_useTestCapabilityArray = true;
+}
+
+void CodecAbilitySingleton::ClearTestCapabilityArray()
+{
+    std::lock_guard<std::mutex> lock(g_testCapabilityMutex);
+    g_testCapabilityArray.clear();
+    g_useTestCapabilityArray = false;
+}
+
 CodecAbilitySingleton &CodecAbilitySingleton::GetInstance()
 {
     static std::shared_ptr<CodecAbilitySingleton> instance = nullptr;
@@ -37,6 +57,10 @@ void CodecAbilitySingleton::RegisterCapabilityArray(std::vector<CapabilityData> 
 
 std::vector<CapabilityData> CodecAbilitySingleton::GetCapabilityArray()
 {
+    std::lock_guard<std::mutex> lock(g_testCapabilityMutex);
+    if (g_useTestCapabilityArray) {
+        return g_testCapabilityArray;
+    }
     return CodecAbilitySingletonImpl::GetCapabilityArray();
 }
 

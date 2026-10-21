@@ -1,10 +1,10 @@
 /*
- * Copyright (c) 2026 Huawei Device Co., Ltd.
+ * Copyright (C) 2025 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,54 +16,87 @@
 #ifndef VIDEODEC_RECLAIM_SAMPLE_H
 #define VIDEODEC_RECLAIM_SAMPLE_H
 
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#include <cstdint>
-#include <map>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
-#include "avcodec_info.h"
-#include "avcodec_list.h"
 
-// 解码实例回收测试 sample 层 · 通用工具（inner / capi 两个测试套共用）：
-// - fork + execl 自身拉起 helper 子进程：victim 实例必须由"其他 pid"持有才会被
-//   候选选中（SelectReclaimCandidate 过滤 triggerPid），单进程测不出真实回收；
-//   复用 videodec_hdecoder_memrecycle_unit_test 的既定模式
-// - 文件协议：helper 写 <tag>.ready / <tag>.result（key=value 行），父进程轮询断言
-// - 能力查询：硬/软解 AVC 解码器名与 maxInstance（水位标定）
-namespace ReclaimTest {
-constexpr char TMP_DIR[] = "/data/test/reclaim_tmp";
-constexpr int WAIT_READY_MS = 5000;
-constexpr int WAIT_RESULT_MS = 10000;
-constexpr int WAIT_RESULT_LONG_MS = 45000;
-constexpr int32_t TEST_WIDTH = 1920;
-constexpr int32_t TEST_HEIGHT = 1080;
+#ifdef VIDEODEC_CAPI_UNIT_TEST
+#include "native_avcodec_videodecoder.h"
+#endif
+#include "func_sample_decoder_base.h"
+#include "vcodec_mock.h"
 
-int64_t NowNs();
-bool EnsureTmpDir();
-std::string TagPath(const std::string &tag, const char *suffix);
-bool WriteFile(const std::string &path, const std::string &content);
-bool RemoveFile(const std::string &path);
-bool ExistsFile(const std::string &path);
-std::string ReadFile(const std::string &path);
-bool WaitFile(const std::string &path, int timeoutMs);
-// key=value 每行一条；# 开头为注释
-std::map<std::string, std::string> ParseKv(const std::string &path);
-std::string KvGet(const std::map<std::string, std::string> &kv, const std::string &key,
-                  const std::string &def);
-int64_t KvGetInt(const std::map<std::string, std::string> &kv, const std::string &key, int64_t def);
-void WriteResult(const std::string &tag, const std::vector<std::string> &lines);
-// fork + execl 重跑自身二进制并携带 helper 参数；TEST_SUIT_NAME 由各测试目标 define
-pid_t SpawnSelf(const char *helperArg);
-void StopHelper(pid_t pid);
-std::string ThreadNameOfCurrent();
+namespace OHOS {
+namespace MediaAVCodec {
 
-struct CodecBriefInfo {
-    std::string name;
-    int32_t maxInstances = 0;
+class VideoDecReclaimSample : public NoCopyable {
+public:
+    VideoDecReclaimSample();
+    ~VideoDecReclaimSample();
+
+    bool CreateByName(const std::string &name);
+    bool CreateByMime(const std::string &mime);
+
+    void SetSource(const std::string &path);
+    void SetFormat(int32_t width, int32_t height, int32_t pixelFormat);
+
+    int32_t SetCallback();
+    int32_t Configure();
+    int32_t Prepare();
+    int32_t Start();
+    int32_t Stop();
+    int32_t Flush();
+    int32_t Reset();
+    int32_t Release();
+
+    int32_t RegisterReclaimCallback(const std::function<void()> &callback);
+
+    bool IsReclaimed() const;
+    bool WaitForReclaim(int32_t timeoutMs);
+    int32_t GetLastError() const;
+
+    bool IsValid() const;
+
+    // Trigger reclaim by creating instances until one of the victims is reclaimed.
+    // Returns true if a callback was received on any victim, false otherwise.
+    static bool TriggerReclaimByCreatingInstances(const std::string &codecName,
+                                                  std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims,
+                                                  int32_t maxInstances);
+
+    std::shared_ptr<VideoDecSample> GetDecSample() const;
+#ifdef VIDEODEC_CAPI_UNIT_TEST
+    OH_AVCodec *GetCodec() const;
+#endif
+
+    static constexpr int32_t DEFAULT_WIDTH = 720;
+    static constexpr int32_t DEFAULT_HEIGHT = 1280;
+    static constexpr int32_t DEFAULT_PIXEL_FORMAT = static_cast<int32_t>(VideoPixelFormat::NV12);
+
+private:
+    int32_t DoConfigure();
+
+    std::shared_ptr<VDecSignal> signal_;
+    std::shared_ptr<VDecCallbackTest> callback_;
+    std::shared_ptr<VDecCallbackTestExt> callbackExt_;
+    std::shared_ptr<VideoDecSample> decSample_;
+    std::shared_ptr<FormatMock> format_;
+
+    std::atomic<bool> isReclaimed_{false};
+    std::function<void()> reclaimCallback_;
+
+    int32_t width_ = DEFAULT_WIDTH;
+    int32_t height_ = DEFAULT_HEIGHT;
+    int32_t pixelFormat_ = DEFAULT_PIXEL_FORMAT;
+    std::string sourcePath_;
+    bool released_ = false;
 };
-// 硬/软解 AVC 解码器能力查询（inner AVCodecList；两个套共用做水位标定与按名创建）
-CodecBriefInfo QueryAvcDecoderInfo(OHOS::MediaAVCodec::AVCodecCategory category);
-} // namespace ReclaimTest
+
+} // namespace MediaAVCodec
+} // namespace OHOS
+
 #endif // VIDEODEC_RECLAIM_SAMPLE_H

@@ -336,5 +336,13 @@ int32_t VideoDecInnerMock::SetVideoDecryptionConfig()
 {
     return AV_ERR_OK;
 }
+
+int32_t VideoDecInnerMock::RegisterReclaimCallback(const std::function<void()> &callback)
+{
+    if (videoDec_ != nullptr) {
+        return AVCSErrorToOHAVErrCode(static_cast<AVCodecServiceErrCode>(videoDec_->SetReclaimCallback(callback)));
+    }
+    return AV_ERR_UNKNOWN;
+}
 } // namespace MediaAVCodec
 } // namespace OHOS

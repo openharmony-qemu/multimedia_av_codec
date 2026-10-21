@@ -310,6 +310,21 @@ bool VideoDecCapiMock::IsValid()
     return isValid;
 }
 
+void VideoDecCapiMock::OnReclaim(OH_AVCodec *codec, void *userData)
+{
+    (void)codec;
+    VideoDecCapiMock *mock = reinterpret_cast<VideoDecCapiMock *>(userData);
+    if (mock != nullptr && mock->reclaimCallback_ != nullptr) {
+        mock->reclaimCallback_();
+    }
+}
+
+int32_t VideoDecCapiMock::RegisterReclaimCallback(const std::function<void()> &callback)
+{
+    reclaimCallback_ = callback;
+    return OH_VideoDecoder_RegisterReclaimCallback(codec_, OnReclaim, this);
+}
+
 int32_t VideoDecCapiMock::SetVideoDecryptionConfig()
 {
 #ifdef SUPPORT_DRM

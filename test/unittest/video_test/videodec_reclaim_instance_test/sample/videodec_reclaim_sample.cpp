@@ -1,10 +1,10 @@
 /*
- * Copyright (c) 2026 Huawei Device Co., Ltd.
+ * Copyright (C) 2025 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,175 +14,257 @@
  */
 
 #include "videodec_reclaim_sample.h"
-#include <algorithm>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <errno.h>
-#include <fstream>
-#include <sstream>
 
-namespace ReclaimTest {
-int64_t NowNs()
+#include "media_description.h"
+#include "unittest_log.h"
+
+namespace OHOS {
+namespace MediaAVCodec {
+
+namespace {
+constexpr int32_t RECLAIM_WAIT_POLL_MS = 10;
+} // namespace
+
+VideoDecReclaimSample::VideoDecReclaimSample()
 {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    signal_ = std::make_shared<VDecSignal>();
 }
 
-bool EnsureTmpDir()
+VideoDecReclaimSample::~VideoDecReclaimSample()
 {
-    return mkdir(TMP_DIR, 0755) == 0 || errno == EEXIST;
+    (void)Release();
 }
 
-std::string TagPath(const std::string &tag, const char *suffix)
+bool VideoDecReclaimSample::CreateByName(const std::string &name)
 {
-    std::string path = TMP_DIR;
-    path += "/";
-    path += tag;
-    path += suffix;
-    return path;
-}
-
-bool WriteFile(const std::string &path, const std::string &content)
-{
-    std::ofstream ofs(path, std::ios::trunc);
-    if (!ofs.is_open()) {
+    if (decSample_ != nullptr) {
         return false;
     }
-    ofs << content;
-    return ofs.good();
+    decSample_ = std::make_shared<VideoDecSample>(signal_);
+    if (decSample_ == nullptr) {
+        return false;
+    }
+    if (!decSample_->CreateVideoDecMockByName(name)) {
+        decSample_ = nullptr;
+        return false;
+    }
+    return true;
 }
 
-bool RemoveFile(const std::string &path)
+bool VideoDecReclaimSample::CreateByMime(const std::string &mime)
 {
-    return unlink(path.c_str()) == 0 || errno == ENOENT;
+    if (decSample_ != nullptr) {
+        return false;
+    }
+    decSample_ = std::make_shared<VideoDecSample>(signal_);
+    if (decSample_ == nullptr) {
+        return false;
+    }
+    if (!decSample_->CreateVideoDecMockByMime(mime)) {
+        decSample_ = nullptr;
+        return false;
+    }
+    return true;
 }
 
-bool ExistsFile(const std::string &path)
+void VideoDecReclaimSample::SetSource(const std::string &path)
 {
-    struct stat st;
-    return stat(path.c_str(), &st) == 0;
+    sourcePath_ = path;
+    if (decSample_ != nullptr) {
+        decSample_->SetSource(path);
+    }
 }
 
-std::string ReadFile(const std::string &path)
+void VideoDecReclaimSample::SetFormat(int32_t width, int32_t height, int32_t pixelFormat)
 {
-    std::ifstream ifs(path);
-    std::stringstream ss;
-    ss << ifs.rdbuf();
-    return ss.str();
+    width_ = width;
+    height_ = height;
+    pixelFormat_ = pixelFormat;
 }
 
-bool WaitFile(const std::string &path, int timeoutMs)
+int32_t VideoDecReclaimSample::SetCallback()
 {
-    const int64_t deadline = NowNs() + static_cast<int64_t>(timeoutMs) * 1000000LL;
-    while (NowNs() < deadline) {
-        if (ExistsFile(path)) {
-            return true;
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    if (decSample_->isAVBufferMode_) {
+        callbackExt_ = std::make_shared<VDecCallbackTestExt>(signal_);
+        if (callbackExt_ == nullptr) {
+            return AV_ERR_UNKNOWN;
         }
-        usleep(50 * 1000); // 50ms
+        return decSample_->SetCallback(callbackExt_);
     }
-    return ExistsFile(path);
+    callback_ = std::make_shared<VDecCallbackTest>(signal_);
+    if (callback_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return decSample_->SetCallback(callback_);
 }
 
-std::map<std::string, std::string> ParseKv(const std::string &path)
+int32_t VideoDecReclaimSample::DoConfigure()
 {
-    std::map<std::string, std::string> kv;
-    std::ifstream ifs(path);
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (line.empty() || line[0] == '#') {
-            continue;
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    format_ = FormatMockFactory::CreateFormat();
+    if (format_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    format_->PutIntValue(MediaDescriptionKey::MD_KEY_WIDTH, width_);
+    format_->PutIntValue(MediaDescriptionKey::MD_KEY_HEIGHT, height_);
+    format_->PutIntValue(MediaDescriptionKey::MD_KEY_PIXEL_FORMAT, pixelFormat_);
+    return decSample_->Configure(format_);
+}
+
+int32_t VideoDecReclaimSample::Configure()
+{
+    return DoConfigure();
+}
+
+int32_t VideoDecReclaimSample::Prepare()
+{
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return decSample_->Prepare();
+}
+
+int32_t VideoDecReclaimSample::Start()
+{
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return decSample_->Start();
+}
+
+int32_t VideoDecReclaimSample::Stop()
+{
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return decSample_->Stop();
+}
+
+int32_t VideoDecReclaimSample::Flush()
+{
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return decSample_->Flush();
+}
+
+int32_t VideoDecReclaimSample::Reset()
+{
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return decSample_->Reset();
+}
+
+int32_t VideoDecReclaimSample::Release()
+{
+    if (released_ || decSample_ == nullptr) {
+        return AV_ERR_OK;
+    }
+    int32_t ret = decSample_->Release();
+    decSample_ = nullptr;
+    released_ = true;
+    return ret;
+}
+
+int32_t VideoDecReclaimSample::RegisterReclaimCallback(const std::function<void()> &callback)
+{
+    if (decSample_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    reclaimCallback_ = callback;
+    return decSample_->RegisterReclaimCallback([this]() {
+        isReclaimed_.store(true);
+        if (reclaimCallback_ != nullptr) {
+            reclaimCallback_();
         }
-        auto pos = line.find('=');
-        if (pos == std::string::npos) {
-            continue;
+    });
+}
+
+bool VideoDecReclaimSample::IsReclaimed() const
+{
+    return isReclaimed_.load();
+}
+
+bool VideoDecReclaimSample::WaitForReclaim(int32_t timeoutMs)
+{
+    auto start = std::chrono::steady_clock::now();
+    while (!isReclaimed_.load()) {
+        auto now = std::chrono::steady_clock::now();
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+        if (elapsed >= timeoutMs) {
+            break;
         }
-        kv[line.substr(0, pos)] = line.substr(pos + 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(RECLAIM_WAIT_POLL_MS));
     }
-    return kv;
+    return isReclaimed_.load();
 }
 
-std::string KvGet(const std::map<std::string, std::string> &kv, const std::string &key,
-                  const std::string &def)
+int32_t VideoDecReclaimSample::GetLastError() const
 {
-    auto it = kv.find(key);
-    return it == kv.end() ? def : it->second;
+    return signal_->errorNum;
 }
 
-int64_t KvGetInt(const std::map<std::string, std::string> &kv, const std::string &key, int64_t def)
+bool VideoDecReclaimSample::IsValid() const
 {
-    auto it = kv.find(key);
-    if (it == kv.end()) {
-        return def;
+    if (decSample_ == nullptr) {
+        return false;
     }
-    try {
-        return std::stoll(it->second);
-    } catch (const std::exception &) {
-        return def;
-    }
+    return decSample_->IsValid();
 }
 
-void WriteResult(const std::string &tag, const std::vector<std::string> &lines)
+std::shared_ptr<VideoDecSample> VideoDecReclaimSample::GetDecSample() const
 {
-    std::string content;
-    for (const auto &line : lines) {
-        content += line;
-        content += "\n";
-    }
-    (void)WriteFile(TagPath(tag, ".result"), content);
+    return decSample_;
 }
 
-pid_t SpawnSelf(const char *helperArg)
+#ifdef VIDEODEC_CAPI_UNIT_TEST
+OH_AVCodec *VideoDecReclaimSample::GetCodec() const
 {
-    pid_t pid = fork();
-    if (pid == 0) {
-        std::string path = "/data/test/";
-        path += TEST_SUIT_NAME;
-        execl(path.c_str(), TEST_SUIT_NAME, helperArg, nullptr);
-        _exit(1); // execl 失败
+    if (decSample_ == nullptr) {
+        return nullptr;
     }
-    return pid;
+    return decSample_->GetCodec();
+}
+#endif
+
+/* static */
+bool VideoDecReclaimSample::TriggerReclaimByCreatingInstances(const std::string &codecName,
+                                                              std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims,
+                                                              int32_t maxInstances)
+{
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> triggerInstances;
+    bool triggered = false;
+    for (int32_t i = 0; i < maxInstances && !triggered; ++i) {
+        auto instance = std::make_shared<VideoDecReclaimSample>();
+        if (!instance->CreateByName(codecName)) {
+            break;
+        }
+        if (instance->SetCallback() != AV_ERR_OK) {
+            break;
+        }
+        if (instance->Configure() != AV_ERR_OK) {
+            break;
+        }
+        if (instance->Prepare() != AV_ERR_OK) {
+            break;
+        }
+        (void)instance->Start();
+        triggerInstances.push_back(instance);
+        for (const auto &victim : victims) {
+            if (victim != nullptr && victim->IsReclaimed()) {
+                triggered = true;
+                break;
+            }
+        }
+    }
+    return triggered;
 }
 
-void StopHelper(pid_t pid)
-{
-    if (pid > 0) {
-        kill(pid, SIGTERM);
-        int status = 0;
-        waitpid(pid, &status, 0);
-    }
-}
-
-std::string ThreadNameOfCurrent()
-{
-    char path[64];
-    if (snprintf(path, sizeof(path), "/proc/self/task/%d/comm", gettid()) < 0) {
-        return "";
-    }
-    std::ifstream ifs(path);
-    std::string name;
-    std::getline(ifs, name);
-    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) {
-        name.pop_back();
-    }
-    return name;
-}
-
-CodecBriefInfo QueryAvcDecoderInfo(OHOS::MediaAVCodec::AVCodecCategory category)
-{
-    using namespace OHOS::MediaAVCodec;
-    CodecBriefInfo brief;
-    auto codecList = AVCodecListFactory::CreateAVCodecList();
-    if (codecList == nullptr) {
-        return brief;
-    }
-    CapabilityData *cap = codecList->GetCapability(std::string(CodecMimeType::VIDEO_AVC), false, category);
-    if (cap == nullptr) {
-        return brief;
-    }
-    AVCodecInfo info(cap);
-    brief.name = info.GetName();
-    brief.maxInstances = info.GetMaxSupportedInstances();
-    return brief;
-}
-} // namespace ReclaimTest
+} // namespace MediaAVCodec
+} // namespace OHOS
