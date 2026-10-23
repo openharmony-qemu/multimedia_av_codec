@@ -16,12 +16,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -47,8 +47,9 @@ constexpr const char *VICTIM_RESULT = "/data/test/media/reclaim_victim_result";
 constexpr uintptr_t VICTIM_MAGIC = 0x12345678;
 constexpr int32_t VICTIM_SETUP_TIMEOUT_MS = 10000;
 
-// 子进程victim：持有已订阅回收回调的硬解实例（与触发方不同pid，可进回收候选集），
-// 回调触发后将收到的userData写入结果文件，由父进程校验透传
+// victim helper进程：持有已订阅回收回调的硬解实例（与触发方不同pid，可进回收候选集），
+// 回调触发后将收到的userData写入结果文件，由父进程校验透传。
+// ready文件回写自身pid供父进程清理。成功路径阻塞等待回收后销毁退出。
 void RunVictimChild(const std::string &codecName)
 {
     unlink(VICTIM_READY);
@@ -71,10 +72,23 @@ void RunVictimChild(const std::string &codecName)
         _exit(1);
     }
     FILE *ready = fopen(VICTIM_READY, "w");
-    if (ready != nullptr) { fclose(ready); }
+    if (ready != nullptr) { fprintf(ready, "%d", getpid()); fclose(ready); }
     for (int32_t i = 0; i < 120 && access(VICTIM_RESULT, F_OK) != 0; ++i) { sleep(1); }
     if (codec != nullptr) { OH_VideoDecoder_Destroy(codec); }
     _exit(0);
+}
+
+// 后台拉起victim helper（fork+exec自身，独立进程避免继承父进程IPC会话导致代理创建失败）
+pid_t StartVictimHelper(const std::string &codecName)
+{
+    char selfPath[4096] = {0};
+    if (readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1) <= 0) { return -1; }
+    setenv("VICTIM_CODEC_NAME", codecName.c_str(), 1);
+    std::string cmd = std::string(selfPath) +
+        " --gtest_also_run_disabled_tests --gtest_filter=VideoDecReclaimCapiTest.DISABLED_VictimHelper"
+        " > /dev/null 2>&1 &";
+    if (system(cmd.c_str()) != 0) { return -1; }
+    return 0;
 }
 
 bool WaitFile(const char *path, int32_t timeoutMs)
@@ -242,13 +256,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_002_userData, TestSize.Leve
     ASSERT_FALSE(codecName_.empty()) << "No hardware decoder capability";
     unlink(VICTIM_READY);
     unlink(VICTIM_RESULT);
-    pid_t child = fork();
-    ASSERT_GE(child, 0) << "fork victim child failed";
-    if (child == 0) { RunVictimChild(codecName_); }
-    auto cleanup = [child]() {
-        kill(child, SIGKILL);
-        int32_t status = 0;
-        waitpid(child, &status, 0);
+    ASSERT_EQ(0, StartVictimHelper(codecName_)) << "start victim helper failed";
+    auto cleanup = []() {
+        // helper由init收养，读ready文件中的pid后kill，无需waitpid
+        pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
+        if (helperPid > 0) { kill(helperPid, SIGKILL); }
         unlink(VICTIM_READY);
         unlink(VICTIM_RESULT);
     };
@@ -287,15 +299,22 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_002_userData, TestSize.Leve
                      "(check hwCap watermark, other subscribed apps, hilog ReclaimManager)";
     }
 
-    // 子进程回调写入结果文件后自行销毁退出；校验回收发生且userData透传一致
-    int32_t status = 0;
-    waitpid(child, &status, 0);
+    // helper回调写结果文件后自行销毁退出；校验回收发生且userData透传一致
     std::string result = ReadFile(VICTIM_RESULT);
     unlink(VICTIM_READY);
     unlink(VICTIM_RESULT);
     unsigned long long userData = 0;
     ASSERT_EQ(1, sscanf(result.c_str(), "reclaimed=1 userData=%llu", &userData)) << result;
     ASSERT_EQ(VICTIM_MAGIC, static_cast<uintptr_t>(userData)) << result;
+}
+
+// victim helper入口：由TC-002通过 --gtest_also_run_disabled_tests + filter 独立进程拉起，
+// DISABLED_前缀保证正常跑套件时不执行
+HWTEST_F(VideoDecReclaimCapiTest, DISABLED_VictimHelper, TestSize.Level1)
+{
+    const char *codecName = getenv("VICTIM_CODEC_NAME");
+    ASSERT_NE(nullptr, codecName);
+    RunVictimChild(codecName);
 }
 /**
  * @tc.number    : TC-004
