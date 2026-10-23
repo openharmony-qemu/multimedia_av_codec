@@ -14,11 +14,14 @@
  */
 #include <gtest/gtest.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -38,6 +41,60 @@ using namespace testing::ext;
 namespace {
 constexpr int32_t TRIGGER_MAX_INSTANCES = 64;
 constexpr int32_t RECLAIM_WAIT_MS = 3000;
+// 跨进程victim通信文件与userData魔数（子进程注册时传入，回调收到后回写父进程校验透传）
+constexpr const char *VICTIM_READY = "/data/test/media/reclaim_victim_ready";
+constexpr const char *VICTIM_RESULT = "/data/test/media/reclaim_victim_result";
+constexpr uintptr_t VICTIM_MAGIC = 0x12345678;
+constexpr int32_t VICTIM_SETUP_TIMEOUT_MS = 10000;
+
+// 子进程victim：持有已订阅回收回调的硬解实例（与触发方不同pid，可进回收候选集），
+// 回调触发后将收到的userData写入结果文件，由父进程校验透传
+void RunVictimChild(const std::string &codecName)
+{
+    unlink(VICTIM_READY);
+    unlink(VICTIM_RESULT);
+    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(codecName.c_str());
+    int32_t ret = codec == nullptr ? AV_ERR_NO_MEMORY : AV_ERR_UNKNOWN;
+    if (codec != nullptr) {
+        ret = OH_VideoDecoder_RegisterReclaimCallback(codec, [](OH_AVCodec *, void *userData) {
+            FILE *file = fopen(VICTIM_RESULT, "w");
+            if (file != nullptr) {
+                fprintf(file, "reclaimed=1 userData=%llu", static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(userData)));
+                fclose(file);
+            }
+        }, reinterpret_cast<void *>(VICTIM_MAGIC));
+    }
+    if (ret != AV_ERR_OK) {
+        FILE *file = fopen(VICTIM_RESULT, "w");
+        if (file != nullptr) { fprintf(file, "register_failed=%d", ret); fclose(file); }
+        _exit(1);
+    }
+    FILE *ready = fopen(VICTIM_READY, "w");
+    if (ready != nullptr) { fclose(ready); }
+    for (int32_t i = 0; i < 120 && access(VICTIM_RESULT, F_OK) != 0; ++i) { sleep(1); }
+    if (codec != nullptr) { OH_VideoDecoder_Destroy(codec); }
+    _exit(0);
+}
+
+bool WaitFile(const char *path, int32_t timeoutMs)
+{
+    for (int32_t i = 0; i < timeoutMs && access(path, F_OK) != 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return access(path, F_OK) == 0;
+}
+
+std::string ReadFile(const char *path)
+{
+    FILE *file = fopen(path, "r");
+    if (file == nullptr) { return ""; }
+    char buffer[128] = {0};
+    (void)fgets(buffer, sizeof(buffer), file);
+    fclose(file);
+    return buffer;
+}
+
 // 打印时延样本统计(count/avg/min/max),供性能·时延用例对比不同水位下的开销
 void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples)
 {
@@ -180,23 +237,65 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_001_Prepare_OH_VideoDecoder
 HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_002_userData, TestSize.Level1)
 {
     // Expected: 回调收到的userData与注册传入一致
-    // Note: inner 回调为无参 std::function<void()>，无 userData——本条仅 C API
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    static int32_t *g_receivedUserData = nullptr;
-    g_receivedUserData = nullptr;
-    int32_t expectedUserData = 0x12345678;
-    OH_AVCodecOnReclaim reclaimCb = [](OH_AVCodec *codec, void *userData) {
-        (void)codec;
-        g_receivedUserData = static_cast<int32_t *>(userData);
+    // Note: 候选集排除触发进程自身(caller.pid==triggerPid)，victim须在其他进程：
+    //       fork子进程订阅，父进程灌水位触发真实回收，结果文件回传userData校验透传
+    ASSERT_FALSE(codecName_.empty()) << "No hardware decoder capability";
+    unlink(VICTIM_READY);
+    unlink(VICTIM_RESULT);
+    pid_t child = fork();
+    ASSERT_GE(child, 0) << "fork victim child failed";
+    if (child == 0) { RunVictimChild(codecName_); }
+    auto cleanup = [child]() {
+        kill(child, SIGKILL);
+        int32_t status = 0;
+        waitpid(child, &status, 0);
+        unlink(VICTIM_READY);
+        unlink(VICTIM_RESULT);
     };
-    auto ret = OH_VideoDecoder_RegisterReclaimCallback(victim->GetCodec(), reclaimCb, &expectedUserData);
-    ASSERT_EQ(AV_ERR_OK, ret);
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    ASSERT_EQ(&expectedUserData, g_receivedUserData);
+
+    // 等子进程订阅完成（失败时子进程直接写结果文件退出）
+    std::string early;
+    for (int32_t i = 0; i < VICTIM_SETUP_TIMEOUT_MS && early.empty() &&
+        access(VICTIM_READY, F_OK) != 0; ++i) {
+        early = ReadFile(VICTIM_RESULT);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (early.empty() && access(VICTIM_READY, F_OK) != 0) {
+        cleanup();
+        FAIL() << "victim child setup timeout";
+    }
+    if (!early.empty()) {
+        cleanup();
+        FAIL() << "victim child failed: " << early;
+    }
+
+    // 灌硬解实例越上水线（hwCap=32时上28/下25，到上限需释放7路，多于其他订阅候选
+    // 如HAP的5路，按"候选不足全回收"语义子进程victim必被回收）
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
+    bool triggered = false;
+    for (int32_t i = 0; i < TRIGGER_MAX_INSTANCES && !triggered; ++i) {
+        auto instance = std::make_shared<VideoDecReclaimSample>();
+        if (!instance->CreateByName(codecName_)) { break; }
+        fillers.push_back(instance);
+        triggered = access(VICTIM_RESULT, F_OK) == 0;
+    }
+    if (!triggered) { triggered = WaitFile(VICTIM_RESULT, RECLAIM_WAIT_MS); }
+    fillers.clear();
+    if (!triggered) {
+        cleanup();
+        GTEST_SKIP() << "Reclaim was not triggered in this environment "
+                     "(check hwCap watermark, other subscribed apps, hilog ReclaimManager)";
+    }
+
+    // 子进程回调写入结果文件后自行销毁退出；校验回收发生且userData透传一致
+    int32_t status = 0;
+    waitpid(child, &status, 0);
+    std::string result = ReadFile(VICTIM_RESULT);
+    unlink(VICTIM_READY);
+    unlink(VICTIM_RESULT);
+    unsigned long long userData = 0;
+    ASSERT_EQ(1, sscanf(result.c_str(), "reclaimed=1 userData=%llu", &userData)) << result;
+    ASSERT_EQ(VICTIM_MAGIC, static_cast<uintptr_t>(userData)) << result;
 }
 /**
  * @tc.number    : TC-004

@@ -131,10 +131,11 @@ int32_t VideoDecReclaimSample::Prepare()
 
 int32_t VideoDecReclaimSample::Start()
 {
-    if (decSample_ == nullptr) {
+    if (decSample_ == nullptr || decSample_->videoDec_ == nullptr) {
         return AV_ERR_UNKNOWN;
     }
-    return decSample_->Start();
+    // 回收测试仅做控制面 Start，不依赖输入码流文件，也不等待 EOS
+    return decSample_->videoDec_->Start();
 }
 
 int32_t VideoDecReclaimSample::Stop()
