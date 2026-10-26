@@ -37,77 +37,14 @@
 #include "native_avcodec_videoencoder.h"
 #include "native_avformat.h"
 #include "videodec_reclaim_sample.h"
+#include "reclaim_common.h"
 using namespace std;
 using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
 namespace {
-constexpr int32_t TRIGGER_MAX_INSTANCES = 64;
-constexpr int32_t RECLAIM_WAIT_MS = 3000;
-// ===== 跨进程回收场景测试基础设施 =====
-// 回收候选集排除触发进程自身(caller.pid==triggerPid)，victim须在其他进程：
-// 独立进程拉起本二进制的DISABLED_VictimHelper持有已订阅实例，主进程灌水位触发真实回收，
-// helper按场景执行回收后行为校验，经result文件以固定顺序字段行回传，主进程解析为
-// 类型化结果后用业务错误码(AV_ERR_*)断言。
-constexpr const char *VICTIM_READY = "/data/test/media/reclaim_victim_ready";
-constexpr const char *VICTIM_RESULT = "/data/test/media/reclaim_victim_result";
-constexpr const char *VICTIM_CONTROL = "/data/test/media/reclaim_victim_control";
-constexpr uint64_t VICTIM_MAGIC = 0x12345678;
-constexpr int32_t VICTIM_SETUP_TIMEOUT_MS = 10000;
-constexpr int32_t VICTIM_DONE_TIMEOUT_MS = 15000;  // 覆盖helper最坏路径(发现回收1s+等control 10s+静置0.5s+API校验)
-constexpr const char *ENV_CODEC_NAME = "VICTIM_CODEC_NAME";
-constexpr const char *ENV_SCENARIO = "VICTIM_SCENARIO";
-constexpr const char *SCENARIO_BASIC = "basic";
-constexpr const char *SCENARIO_SLOWCB = "slowcb";
-constexpr const char *SCENARIO_DESTROYCB = "destroycb";
-constexpr const char *SCENARIO_TWOFLOOD = "twoflood";
-constexpr const char *HELPER_TEST_FILTER = "VideoDecReclaimCapiTest.DISABLED_VictimHelper";
-constexpr const char *HELPER_FAIL_MARKER = "register_failed";
-constexpr const char *RESULT_LINE_MARKER = "RESULT";
-// 与客户端impl层OnReclaim的pthread_setname_np线程名一致
-const std::string DISPATCH_THREAD_NAME = "AvcodecReclaim";
-constexpr int32_t SCENARIO_FIELD_INVALID = -1;  // 场景未执行字段的哨兵值
-
-// 场景执行错误码(测试侧编排错误，负值与业务OH_AVErrCode正值区间区分)
-enum ScenarioErrCode {
-    SCENARIO_OK = 0,
-    SCENARIO_ERR_READLINK = -1,
-    SCENARIO_ERR_START_HELPER = -2,
-    SCENARIO_ERR_REGISTER = -3,     // helper注册失败，bizCode携带业务错误码
-    SCENARIO_ERR_SETUP_TIMEOUT = -4,
-    SCENARIO_ERR_NOT_TRIGGERED = -5,
-    SCENARIO_ERR_NO_DONE = -6,
-};
-
-// helper回传的场景校验结果（类型化，断言使用业务错误码/常量，message仅用于失败诊断输出）
-struct ScenarioResult {
-    int32_t err = SCENARIO_OK;
-    int32_t bizCode = AV_ERR_OK;
-    std::string message;
-    int32_t reclaimed = 0;
-    uint64_t userData = 0;
-    int32_t cbCount = 0;
-    std::string threadName;
-    int32_t register2 = SCENARIO_FIELD_INVALID;
-    int32_t configure = SCENARIO_FIELD_INVALID;
-    int32_t prepare = SCENARIO_FIELD_INVALID;
-    int32_t start = SCENARIO_FIELD_INVALID;
-    int32_t stop = SCENARIO_FIELD_INVALID;
-    int32_t flush = SCENARIO_FIELD_INVALID;
-    int32_t reset = SCENARIO_FIELD_INVALID;
-    int32_t setparam = SCENARIO_FIELD_INVALID;
-    int32_t push = SCENARIO_FIELD_INVALID;
-    int32_t render = SCENARIO_FIELD_INVALID;
-    int32_t free = SCENARIO_FIELD_INVALID;
-    int32_t getdescNull = SCENARIO_FIELD_INVALID;
-    int32_t getinNull = SCENARIO_FIELD_INVALID;
-    int32_t getoutNull = SCENARIO_FIELD_INVALID;
-    int32_t release1 = SCENARIO_FIELD_INVALID;
-    int32_t startedBeforeApi = SCENARIO_FIELD_INVALID;
-    int32_t finishedBeforeApi = SCENARIO_FIELD_INVALID;
-    int32_t hb = SCENARIO_FIELD_INVALID;
-    int32_t destroyInCallback = SCENARIO_FIELD_INVALID;
-};
+// ===== capi套 victim helper(套别专属) =====
+// 通信状态/回调/进程主体为套别专属实现；编排/结果解析/常量见reclaim_common
 
 // helper进程内回调通信状态
 OH_AVCodec *g_helperCodec = nullptr;
@@ -117,15 +54,6 @@ std::atomic<bool> g_cbFinished { false };
 std::atomic<uint64_t> g_cbUserData { 0 };
 std::atomic<int32_t> g_destroyInCallback { SCENARIO_FIELD_INVALID };
 std::string g_cbThreadName;
-
-__attribute__((format(printf, 1, 2))) void AppendResult(const char *fmt, ...)
-{
-    va_list args;
-    va_start(args, fmt);
-    FILE *file = fopen(VICTIM_RESULT, "a");
-    if (file != nullptr) { vfprintf(file, fmt, args); fclose(file); }
-    va_end(args);
-}
 
 // helper回调(系统派发线程)：写result首行作为回收触发信号；场景化附加行为
 void OnHelperReclaim(OH_AVCodec *codec, void *userData)
@@ -148,45 +76,6 @@ void OnHelperReclaim(OH_AVCodec *codec, void *userData)
         g_cbThreadName = threadName;  // TC-056: 校验派发线程名
     }
     g_cbFinished.store(true);
-}
-
-// helper将场景校验结果按固定顺序写入result行(尾部DONE为完成标记)
-void WriteScenarioResult(const ScenarioResult &scenarioResult)
-{
-    AppendResult("%s reclaimed=%d userData=%llu count=%d thread=%s register2=%d"
-        " configure=%d prepare=%d start=%d stop=%d flush=%d reset=%d setparam=%d"
-        " push=%d render=%d free=%d getdesc=%d getin=%d getout=%d release1=%d"
-        " started=%d finished=%d hb=%d destroycb=%d DONE",
-        RESULT_LINE_MARKER, scenarioResult.reclaimed, static_cast<unsigned long long>(scenarioResult.userData),
-        scenarioResult.cbCount,scenarioResult.threadName.empty() ? "none" : scenarioResult.threadName.c_str(),
-        scenarioResult.register2, scenarioResult.configure, scenarioResult.prepare,scenarioResult.start,
-        scenarioResult.stop, scenarioResult.flush, scenarioResult.reset, scenarioResult.setparam, scenarioResult.push,
-        scenarioResult.render, scenarioResult.free,scenarioResult.getdescNull, scenarioResult.getinNull,
-        scenarioResult.getoutNull, scenarioResult.release1, scenarioResult.startedBeforeApi,
-        scenarioResult.finishedBeforeApi, scenarioResult.hb, scenarioResult.destroyInCallback);
-}
-
-// 解析helper结果行：23个字段全部匹配(含尾部DONE字面量)才视为完成
-bool ParseScenarioResult(const std::string &raw, ScenarioResult &scenarioResult)
-{
-    const char *line = strstr(raw.c_str(), RESULT_LINE_MARKER);
-    if (line == nullptr) { return false; }
-    char thread[16] = { 0 };
-    unsigned long long userData = 0;
-    const int32_t count = sscanf(line,
-        "RESULT reclaimed=%d userData=%llu count=%d thread=%15s register2=%d"
-        " configure=%d prepare=%d start=%d stop=%d flush=%d reset=%d setparam=%d"
-        " push=%d render=%d free=%d getdesc=%d getin=%d getout=%d release1=%d"
-        " started=%d finished=%d hb=%d destroycb=%d DONE",
-        &scenarioResult.reclaimed, &userData, &scenarioResult.cbCount, thread, &scenarioResult.register2,
-        &scenarioResult.configure, &scenarioResult.prepare,&scenarioResult.start, &scenarioResult.stop,
-        &scenarioResult.flush, &scenarioResult.reset, &scenarioResult.setparam, &scenarioResult.push,
-        &scenarioResult.render, &scenarioResult.free,&scenarioResult.getdescNull, &scenarioResult.getinNull,
-        &scenarioResult.getoutNull, &scenarioResult.release1, &scenarioResult.startedBeforeApi,
-        &scenarioResult.finishedBeforeApi, &scenarioResult.hb, &scenarioResult.destroyInCallback);
-    scenarioResult.userData = userData;
-    scenarioResult.threadName = thread;
-    return count == 23;
 }
 
 // helper进程主体：创建+订阅victim，等回收后按场景执行回收后校验并回传
@@ -266,110 +155,6 @@ void RunVictimChild(const std::string &codecName)
     WriteScenarioResult(scenarioResult);
     _exit(0);
 }
-
-bool WaitFile(const char *path, int32_t timeoutMs)
-{
-    for (int32_t i = 0; i < timeoutMs && access(path, F_OK) != 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return access(path, F_OK) == 0;
-}
-
-std::string ReadFile(const char *path)
-{
-    FILE *file = fopen(path, "scenarioResult");
-    if (file == nullptr) { return ""; }
-    std::string content;
-    char buffer[256] = { 0 };
-    while (fgets(buffer, sizeof(buffer), file) != nullptr) { content += buffer; }
-    fclose(file);
-    return content;
-}
-
-// 拉起helper(独立进程,避免继承本进程IPC会话)、灌水位触发回收、等待并解析场景校验结果。
-// err==SCENARIO_OK表示回收发生且helper完成校验；失败时err为ScenarioErrCode、
-// bizCode携带业务错误码(如注册失败)、message仅用于诊断输出。
-ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario,
-    bool secondFlood = false)
-{
-    ScenarioResult scenarioResult;
-    auto abortRun = [&scenarioResult](int32_t err, int32_t bizCode, const std::string &message) {
-        pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-        if (helperPid > 0) { kill(helperPid, SIGKILL); }
-        unlink(VICTIM_READY);
-        unlink(VICTIM_RESULT);
-        unlink(VICTIM_CONTROL);
-        scenarioResult.err = err;
-        scenarioResult.bizCode = bizCode;
-        scenarioResult.message = message;
-        return scenarioResult;
-    };
-    unlink(VICTIM_READY);
-    unlink(VICTIM_RESULT);
-    unlink(VICTIM_CONTROL);
-    char selfPath[4096] = { 0 };
-    setenv(ENV_CODEC_NAME, codecName.c_str(), 1);
-    setenv(ENV_SCENARIO, scenario.c_str(), 1);
-    if (readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1) <= 0) {
-        return abortRun(SCENARIO_ERR_READLINK, AV_ERR_UNKNOWN, "readlink failed");
-    }
-    std::string cmd = std::string(selfPath) + " --gtest_also_run_disabled_tests --gtest_filter=" +
-        HELPER_TEST_FILTER + " > /dev/null 2>&1 &";
-    if (system(cmd.c_str()) != 0) {
-        return abortRun(SCENARIO_ERR_START_HELPER, AV_ERR_UNKNOWN, "start helper failed");
-    }
-
-    for (int32_t i = 0; i < VICTIM_SETUP_TIMEOUT_MS && access(VICTIM_READY, F_OK) != 0; ++i) {
-        std::string early = ReadFile(VICTIM_RESULT);
-        if (early.find(HELPER_FAIL_MARKER) != std::string::npos) {
-            int32_t bizCode = AV_ERR_UNKNOWN;
-            (void)sscanf(early.c_str(), "register_failed=%d", &bizCode);
-            return abortRun(SCENARIO_ERR_REGISTER, bizCode, "helper register failed");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    if (access(VICTIM_READY, F_OK) != 0) {
-        return abortRun(SCENARIO_ERR_SETUP_TIMEOUT, AV_ERR_UNKNOWN, "helper setup timeout");
-    }
-
-    // 灌硬解实例越上水线触发回收（helper回调写result首行）
-    // stopOnResult=false用于二次触发(TC-047)：不受result存在影响，无条件创建到上限，
-    // 确保第二次水位评估真实发生，验证已回收实例被过滤、回调不重复投递
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
-    auto flood = [&codecName, &fillers](bool stopOnResult) {
-        for (int32_t i = 0; i < TRIGGER_MAX_INSTANCES; ++i) {
-            if (stopOnResult && access(VICTIM_RESULT, F_OK) == 0) { break; }
-            auto instance = std::make_shared<VideoDecReclaimSample>();
-            if (!instance->CreateByName(codecName)) { break; }
-            fillers.push_back(instance);
-        }
-    };
-    flood(true);
-    if (access(VICTIM_RESULT, F_OK) != 0 && !WaitFile(VICTIM_RESULT, RECLAIM_WAIT_MS)) {
-        return abortRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN, "reclaim not triggered");
-    }
-    if (secondFlood) {  // TC-047: 已回收实例应被过滤，二次触发不重复投递
-        flood(false);
-        FILE *control = fopen(VICTIM_CONTROL, "w");
-        if (control != nullptr) { fclose(control); }
-    }
-
-    // 等helper完成校验(结果行尾部DONE)并解析
-    for (int32_t i = 0; i < VICTIM_DONE_TIMEOUT_MS; ++i) {
-        ScenarioResult parsed;
-        if (ParseScenarioResult(ReadFile(VICTIM_RESULT), parsed)) {
-            pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-            if (helperPid > 0) { kill(helperPid, SIGKILL); }  // kill兜底(helper已自行退出)
-            unlink(VICTIM_READY);
-            unlink(VICTIM_RESULT);
-            unlink(VICTIM_CONTROL);
-            return parsed;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return abortRun(SCENARIO_ERR_NO_DONE, AV_ERR_UNKNOWN, "no DONE: " + ReadFile(VICTIM_RESULT));
-}
-
 
 // 打印时延样本统计(count/avg/min/max),供性能·时延用例对比不同水位下的开销
 void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples)
@@ -520,15 +305,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_002_userData, TestSize.Leve
     ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
     ASSERT_EQ(VICTIM_MAGIC, reclaimScenario.userData) << reclaimScenario.message;
 }
-
-// victim helper入口：由TC-002通过 --gtest_also_run_disabled_tests + filter 独立进程拉起，
-// DISABLED_前缀保证正常跑套件时不执行
-HWTEST_F(VideoDecReclaimCapiTest, DISABLED_VictimHelper, TestSize.Level1)
-{
-    const char *codecName = getenv(ENV_CODEC_NAME);
-    ASSERT_NE(nullptr, codecName);
-    RunVictimChild(codecName);
-}
 /**
  * @tc.number    : TC-004
  * @tc.name      : VideoDecReclaim_TC_004_codec_NULL
@@ -584,9 +360,9 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_007, TestSize.Level1)
 {
     // Expected: 返回AV_ERR_RECLAIM
     // Note: 按回调契约(native_avcodec_videodecoder.h:578)"回收后任意调用返回AV_ERR_RECLAIM
-    //       (仅Destroy例外)"断言。澄清项P3已决策：业务侧将修改CAPI层
-    //       (native_video_decoder.cpp)把回收状态探测提前到IsReclaimRegistered检查前，
-    //       与impl层顺序对齐；业务修复落地前本用例预期失败(register2实际返回2)
+    //       (仅Destroy例外)"断言。澄清项P3已决策"回收优先返回AV_ERR_RECLAIM"：
+    //       当前设备CAPI层重复注册检查(IsReclaimRegistered)先于impl层回收检查，
+    //       register2实际返回2；业务修复(CAPI层回收状态探测前置)落地后本用例通过
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
     ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
     ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.register2) << reclaimScenario.message;

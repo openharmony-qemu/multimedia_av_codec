@@ -111,6 +111,7 @@ ohos_unittest("videodec_reclaim_capi_async_unit_test") {
   ]
   include_dirs = [
     "./",
+    "./common",
     "./sample",
     "$vcodec_framework_dir",
     "$vcodec_framework_dir/common/utils",
@@ -134,6 +135,7 @@ ohos_unittest("videodec_reclaim_capi_async_unit_test") {
   cflags = vcodec_unittest_cflags
 
   sources = [
+    "./common/reclaim_common.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock_factory.cpp",
     "$vcodec_framework_dir/common/data_producer/avcc_reader/avcc_reader.cpp",
@@ -174,6 +176,7 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
   ]
   include_dirs = [
     "./",
+    "./common",
     "./sample",
     "$vcodec_framework_dir",
     "$vcodec_framework_dir/common/utils",
@@ -197,6 +200,7 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
   cflags = vcodec_unittest_cflags
 
   sources = [
+    "./common/reclaim_common.cpp",
     "$av_codec_root_dir/frameworks/native/common/avcodec_errors.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/inner/codeclist_inner_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/inner/codeclist_inner_mock_factory.cpp",

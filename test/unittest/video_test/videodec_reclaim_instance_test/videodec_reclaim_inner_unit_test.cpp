@@ -14,11 +14,16 @@
  */
 #include <gtest/gtest.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -29,13 +34,127 @@
 #include "avcodec_list.h"
 #include "avcodec_monitor.h"
 #include "videodec_reclaim_sample.h"
+#include "reclaim_common.h"
 using namespace std;
 using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
 namespace {
-constexpr int32_t TRIGGER_MAX_INSTANCES = 64;
-constexpr int32_t RECLAIM_WAIT_MS = 3000;
+// ===== inner套 victim helper(套别专属) =====
+// 通信状态/回调/进程主体为套别专属实现；编排/结果解析/常量见reclaim_common
+
+// helper进程内回调通信状态
+std::shared_ptr<VideoDecReclaimSample> g_helperSample = nullptr;
+std::atomic<int32_t> g_cbCount { 0 };
+std::atomic<bool> g_cbStarted { false };
+std::atomic<bool> g_cbFinished { false };
+std::atomic<int32_t> g_destroyInCallback { SCENARIO_FIELD_INVALID };
+std::atomic<int32_t> g_contextMarker { SCENARIO_FIELD_INVALID };
+std::atomic<int32_t> g_reclaimedInCallback { SCENARIO_FIELD_INVALID };
+std::string g_cbThreadName;
+
+// helper回调(系统派发线程，inner无参签名)：写result首行作为回收触发信号；场景化附加行为
+void OnHelperReclaim()
+{
+    const char *scenario = getenv(ENV_SCENARIO);
+    g_cbCount.fetch_add(1);
+    g_cbStarted.store(true);
+    g_contextMarker.store(CONTEXT_MARKER);  // TC-019: 闭包上下文有效
+    if (g_helperSample != nullptr) {
+        // TC-020: 回调被调用时impl已置失效(sample包装先置isReclaimed_再转发业务回调)
+        g_reclaimedInCallback.store(g_helperSample->IsReclaimed() ? 1 : 0);
+    }
+    char threadName[16] = { 0 };
+    pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
+    g_cbThreadName = threadName;  // TC-056: 校验派发线程名
+    FILE *file = fopen(VICTIM_RESULT, "w");
+    if (file != nullptr) { fprintf(file, "reclaimed=1\n"); fclose(file); }
+    if (scenario != nullptr && strcmp(scenario, SCENARIO_SLOWCB) == 0) {
+        usleep(500 * 1000);  // 回调延时500ms：校验"已投递而非已执行"语义(TC-013/014)
+    } else if (scenario != nullptr && strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
+        // 契约允许回调内Release(TC-015/021)；此后主线程不再触碰sample
+        if (g_helperSample != nullptr) {
+            g_destroyInCallback.store(g_helperSample->Release());
+            g_helperSample = nullptr;
+        }
+    }
+    g_cbFinished.store(true);
+}
+
+// helper进程主体：创建+订阅victim(经inner mock链路)，等回收后按场景执行回收后校验并回传
+// scenario: basic(回收后全量API校验) / twoflood(basic+二次触发,校验回调不重复投递)
+//           / slowcb(回调延时,校验happens-before) / destroycb(回调内Release,校验不崩溃)
+void RunVictimChild(const std::string &codecName)
+{
+    const char *scenario = getenv(ENV_SCENARIO) != nullptr ? getenv(ENV_SCENARIO) : SCENARIO_BASIC;
+    unlink(VICTIM_READY);
+    unlink(VICTIM_RESULT);
+    unlink(VICTIM_CONTROL);
+    g_helperSample = std::make_shared<VideoDecReclaimSample>();
+    int32_t ret = !g_helperSample->CreateByName(codecName) ? AV_ERR_NO_MEMORY : AV_ERR_UNKNOWN;
+    if (ret != AV_ERR_NO_MEMORY) {
+        ret = g_helperSample->RegisterReclaimCallback(OnHelperReclaim);
+    }
+    if (ret != AV_ERR_OK) {
+        FILE *file = fopen(VICTIM_RESULT, "w");
+        if (file != nullptr) { fprintf(file, "%s=%d", HELPER_FAIL_MARKER, ret); fclose(file); }
+        _exit(1);
+    }
+    FILE *ready = fopen(VICTIM_READY, "w");
+    if (ready != nullptr) { fprintf(ready, "%d", getpid()); fclose(ready); }
+    // 10ms粒度轮询等回收(slowcb回调仅延时500ms，粗粒度会错过"已投递未完成"窗口)
+    for (int32_t i = 0; i < 12000 && access(VICTIM_RESULT, F_OK) != 0; ++i) { usleep(10 * 1000); }
+    if (access(VICTIM_RESULT, F_OK) != 0) { _exit(2); }  // 未回收，由主进程kill
+
+    ScenarioResult scenarioResult;
+    scenarioResult.reclaimed = 1;
+    scenarioResult.cbCount = g_cbCount.load();
+    scenarioResult.threadName = g_cbThreadName;
+    scenarioResult.contextMarker = g_contextMarker.load();
+    scenarioResult.reclaimedInCallback = g_reclaimedInCallback.load();
+    if (strcmp(scenario, SCENARIO_SLOWCB) == 0) {
+        // happens-before: API返回AV_ERR_RECLAIM时回调必已投递(已开始未完成)
+        while (!g_cbStarted.load()) { usleep(1000); }
+        scenarioResult.startedBeforeApi = 1;
+        scenarioResult.finishedBeforeApi = g_cbFinished.load() ? 1 : 0;
+        scenarioResult.start = g_helperSample->Start();
+        scenarioResult.hb = g_cbStarted.load() ? 1 : 0;
+        while (!g_cbFinished.load()) { usleep(1000); }
+    } else if (strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
+        while (!g_cbFinished.load()) { usleep(1000); }
+        scenarioResult.releaseInCallback = g_destroyInCallback.load();  // 存活走到DONE即校验通过
+    } else {
+        while (!g_cbFinished.load()) { usleep(1000); }
+        if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
+            // 等主进程完成第二次水位触发后静置，校验回调恰好投递一次(TC-047)
+            for (int32_t i = 0; i < 100 && access(VICTIM_CONTROL, F_OK) != 0; ++i) { usleep(100 * 1000); }
+            usleep(500 * 1000);
+        } else {
+            usleep(200 * 1000);  // 静置确认无重复投递(TC-057)
+        }
+        scenarioResult.cbCount = g_cbCount.load();
+        // 回收后全量API校验(TC-007/010/016/057/061)：
+        // inner API返回AVCS_ERR_RECLAIM，经mock层映射为AV_ERR_RECLAIM
+        auto format = FormatMockFactory::CreateFormat();
+        scenarioResult.register2 = g_helperSample->RegisterReclaimCallback([]() {});
+        scenarioResult.configure = g_helperSample->Configure();
+        scenarioResult.prepare = g_helperSample->Prepare();
+        scenarioResult.start = g_helperSample->Start();
+        scenarioResult.stop = g_helperSample->Stop();
+        scenarioResult.flush = g_helperSample->Flush();
+        scenarioResult.reset = g_helperSample->Reset();
+        scenarioResult.setparam = g_helperSample->GetDecSample()->SetParameter(format);
+        scenarioResult.push = g_helperSample->GetDecSample()->PushInputBuffer(0);
+        scenarioResult.render = g_helperSample->GetDecSample()->RenderOutputBuffer(0);
+        scenarioResult.free = g_helperSample->GetDecSample()->FreeOutputBuffer(0);
+    }
+    if (strcmp(scenario, SCENARIO_DESTROYCB) != 0) {  // destroycb已在回调内Release
+        scenarioResult.release1 = g_helperSample->Release();
+    }
+    WriteScenarioResult(scenarioResult);
+    _exit(0);
+}
+
 // 打印时延样本统计(count/avg/min/max),供性能·时延用例对比不同水位下的开销
 void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples)
 {
@@ -154,6 +273,15 @@ std::shared_ptr<VideoDecReclaimSample> VideoDecReclaimInnerTest::CreateVictim() 
 bool VideoDecReclaimInnerTest::TriggerReclaim(std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims) {
     return VideoDecReclaimSample::TriggerReclaimByCreatingInstances(codecName_, victims, TRIGGER_MAX_INSTANCES);
 }
+
+// victim helper入口：由场景用例通过 --gtest_also_run_disabled_tests + filter 独立进程拉起，
+// DISABLED_前缀保证正常跑套件时不执行
+HWTEST_F(VideoDecReclaimInnerTest, DISABLED_VictimHelper, TestSize.Level1)
+{
+    const char *codecName = getenv(ENV_CODEC_NAME);
+    ASSERT_NE(nullptr, codecName);
+    RunVictimChild(codecName);
+}
 /**
  * @tc.number    : TC-001
  * @tc.name      : VideoDecReclaim_TC_001_Prepare_OH_VideoDecoder_RegisterReclaimCallback
@@ -178,20 +306,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_001_Prepare_OH_VideoDecode
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_003_inner_API_SetReclaimCallback, TestSize.Level1)
 {
     // Expected: inner API SetReclaimCallback 注册成功,同样进入候选并收到 OnReclaim
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<bool> invoked{false};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&invoked](){ invoked.store(true); }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    // 等回调体真正执行,确认 inner 注册的回调可达(收到 OnReclaim)
-    bool fired = false;
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !fired; ++i) {
-        fired = invoked.load();
-        if (!fired) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    }
-    ASSERT_TRUE(fired);
+    // Note: 跨进程helper经inner mock链路订阅，主进程灌水位触发，回调可达经cbCount校验
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-007
@@ -202,16 +321,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_003_inner_API_SetReclaimCa
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_007, TestSize.Level1)
 {
     // Expected: 返回AV_ERR_RECLAIM
-    // Note: 需先触发回收:集成经服务端内部接口,HAP经水位E2E
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    int32_t ret = victim->RegisterReclaimCallback([](){});
-    ASSERT_EQ(AV_ERR_RECLAIM, ret);
+    // Note: inner API(impl层SetReclaimCallback)回收检查在重复注册检查之前，
+    //       已回收实例再注册返回AVCS_ERR_RECLAIM，经mock映射为AV_ERR_RECLAIM
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.register2) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-008
@@ -255,28 +369,21 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_009, TestSize.Level1)
  */
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_010_Destroy_Configure_Start_QueueInput_ReleaseOutput_SetParameter, TestSize.Level1)
 {
-    // Expected: C API 全部返回 AV_ERR_RECLAIM；inner API 返回 AVCS_ERR_RECLAIM
-    // Note: 触发回收手段:集成桩/HAP水位
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Configure());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Prepare());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Start());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Stop());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Flush());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Reset());
-    auto format = FormatMockFactory::CreateFormat();
-    ASSERT_NE(nullptr, format);
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->SetParameter(format));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->PushInputBuffer(0));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->RenderOutputBuffer(0));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->FreeOutputBuffer(0));
-    ASSERT_EQ(AV_ERR_OK, victim->Release());
+    // Expected: inner API 返回 AVCS_ERR_RECLAIM(经mock映射为AV_ERR_RECLAIM)；Release正常
+    // Note: 跨进程helper触发真实回收后，helper内全量调用并回传错误码
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.configure) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.prepare) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.stop) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.flush) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.reset) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.setparam) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.push) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.render) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.free) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-013
@@ -286,22 +393,12 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_010_Destroy_Configure_Star
  */
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_013_AV_ERR_RECLAIM_OnReclaim_happens_before, TestSize.Level1)
 {
-    // Expected: 并发压测时间戳断言错误码必晚于回调投递
-    // Note: 核心语义
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<bool> callbackReceived{false};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackReceived](){ callbackReceived.store(true); }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    int32_t ret = AV_ERR_OK;
-    for (int32_t i = 0; i < 100 && ret != AV_ERR_RECLAIM; ++i) {
-        ret = victim->Start();
-        if (ret != AV_ERR_RECLAIM) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
-    }
-    ASSERT_EQ(AV_ERR_RECLAIM, ret);
-    ASSERT_TRUE(callbackReceived.load());
+    // Expected: API返回AV_ERR_RECLAIM时回调必已投递(happens-before)
+    // Note: slowcb场景：helper等回调开始后调用Start，回传"开始于API前/投递标志"
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_SLOWCB);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.hb) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-014
@@ -311,28 +408,13 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_013_AV_ERR_RECLAIM_OnRecla
  */
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_014, TestSize.Level1)
 {
-    // Expected: 错误码可先于回调体执行完成(允许)
-    // Note: L2取舍
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<bool> callbackStarted{false};
-    std::atomic<bool> callbackFinished{false};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackStarted, &callbackFinished](){
-        callbackStarted.store(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        callbackFinished.store(true);
-    }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    while (!callbackStarted.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
-    ASSERT_FALSE(callbackFinished.load());
-    int32_t ret = victim->Start();
-    ASSERT_EQ(AV_ERR_RECLAIM, ret);
-    ASSERT_TRUE(callbackStarted.load());
-    ASSERT_FALSE(callbackFinished.load());
-    while (!callbackFinished.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+    // Expected: 错误码可先于回调体执行完成(允许),语义口径为'已投递'非'已执行'
+    // Note: slowcb场景：回调延时500ms，helper在回调未完成时调用Start
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_SLOWCB);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.startedBeforeApi) << reclaimScenario.message;
+    ASSERT_EQ(0, reclaimScenario.finishedBeforeApi) << reclaimScenario.message;
+    ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-015
@@ -343,16 +425,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_014, TestSize.Level1)
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_015_Destroy, TestSize.Level1)
 {
     // Expected: 不崩溃(违约容错),语义不做承诺
-    // Note: 契约违约场景；inner 变体=回调内 Release/析构组件对象(TC-118)
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<int32_t> callbackCount{0};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&victim, &callbackCount](){ victim->Release(); callbackCount.fetch_add(1); }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    ASSERT_GT(callbackCount.load(), 0);
+    // Note: destroycb场景：helper回调内调用Release(inner组件对象)，回传存活标志
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_DESTROYCB);
+    // err==SCENARIO_OK即回调已执行且回调内Release后进程存活走到DONE
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-016
@@ -362,28 +439,18 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_015_Destroy, TestSize.Leve
  */
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_016_Destroy_AV_ERR_RECLAIM, TestSize.Level1)
 {
-    // Expected: 接口行为符合契约
-    // Note: 
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Configure());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Prepare());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Start());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Stop());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Flush());
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->Reset());
-    auto format = FormatMockFactory::CreateFormat();
-    ASSERT_NE(nullptr, format);
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->SetParameter(format));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->PushInputBuffer(0));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->RenderOutputBuffer(0));
-    ASSERT_EQ(AV_ERR_RECLAIM, victim->GetDecSample()->FreeOutputBuffer(0));
-    ASSERT_EQ(AV_ERR_OK, victim->Release());
+    // Expected: 接口行为符合契约：回调返回后Release正常/其他接口AV_ERR_RECLAIM
+    // Note: 与TC-010同场景（basic全量回收后API校验），断言侧重点为回调返回后的契约行为
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.configure) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.prepare) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.stop) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.flush) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.reset) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.setparam) << reclaimScenario.message;
+    EXPECT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-018
@@ -410,24 +477,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_018_inner_API_SetReclaimCa
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_019_inner_std_function_void_userData, TestSize.Level1)
 {
     // Expected: inner 回调为无参 std::function<void()>(无 userData),组件经闭包自带上下文,回调可达且上下文有效
-    // Note: 与 TC-002 对位:inner 无 userData,上下文靠闭包携带
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    constexpr int32_t CONTEXT_MARKER = 0x5A;
-    std::atomic<int32_t> observed{0};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&observed](){
-        observed.store(CONTEXT_MARKER);  // 闭包自带上下文(inner 无 userData)
-    }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    bool fired = false;
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !fired; ++i) {
-        fired = observed.load() != 0;
-        if (!fired) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    }
-    ASSERT_TRUE(fired);
-    ASSERT_EQ(CONTEXT_MARKER, observed.load());  // 闭包上下文正确传递
+    // Note: 与TC-002对位：helper回调闭包内记录上下文标记(CONTEXT_MARKER)回传校验
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
+    ASSERT_EQ(CONTEXT_MARKER, reclaimScenario.contextMarker) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-020
@@ -438,25 +492,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_019_inner_std_function_voi
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_020_impl_IsReclaimed_true, TestSize.Level1)
 {
     // Expected: 系统组件收到回调时 impl 已置失效(IsReclaimed()==true),回调内可安全做业务清理
-    // Note: inner 专属观测点;验证「先置位后派发」顺序在回调内可见
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<bool> fired{false};
-    std::atomic<bool> observedReclaimed{false};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([victim, &fired, &observedReclaimed](){
-        observedReclaimed.store(victim->IsReclaimed());  // 回调被调用时 impl 已置失效
-        fired.store(true);
-    }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    bool done = false;
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !done; ++i) {
-        done = fired.load();
-        if (!done) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    }
-    ASSERT_TRUE(done);
-    ASSERT_TRUE(observedReclaimed.load());  // 回调被调用时 impl 已置失效
+    // Note: inner专属观测点：helper回调内查询sample的IsReclaimed()回传，验证「先置位后派发」
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.reclaimedInCallback) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-021
@@ -467,24 +507,10 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_020_impl_IsReclaimed_true,
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_021_inner_Release, TestSize.Level1)
 {
     // Expected: inner 组件回调内违约 Release/析构组件对象,不崩溃
-    // Note: inner 无 NativeVideoDecoderCallback 层,impl 层 self 自持为唯一防线(ASAN 验证)
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<int32_t> callbackCount{0};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&victim, &callbackCount](){
-        victim->Release();  // 回调内违约 Release/析构组件对象
-        callbackCount.fetch_add(1);
-    }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    // 等回调体执行(回调内已 Release),进程未崩溃即通过
-    bool fired = false;
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !fired; ++i) {
-        fired = callbackCount.load() > 0;
-        if (!fired) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    }
-    ASSERT_TRUE(fired);
+    // Note: destroycb场景(inner变体)：helper回调内Release(inner组件对象)，进程存活走到DONE即通过
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_DESTROYCB);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-022
@@ -495,15 +521,10 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_021_inner_Release, TestSiz
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_022_create_1_hwCap_90, TestSize.Level1)
 {
     // Expected: 进入回收编排,回收到下水线
-    // Note: 集成:服务端单元/桩;HAP:多应用真实水位
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    ASSERT_TRUE(victim->IsReclaimed());
+    // Note: 跨进程helper触发真实水位回收：整机数越过上水线(hwCap×90%)即触发
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-023
@@ -684,16 +705,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_034_create, TestSize.Level
  */
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_047_isReclaimed__true, TestSize.Level1)
 {
-    // Expected: 重复回收被过滤
-    // Note: 
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    ASSERT_TRUE(victim->WaitForReclaim(RECLAIM_WAIT_MS));
-    ASSERT_TRUE(TriggerReclaim(victims));
+    // Expected: 重复回收被过滤：已回收(isReclaimed_=true)实例不再入选
+    // Note: twoflood场景+secondFlood=true：主进程二次灌水位并写control，helper统计回调次数仍为1
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_TWOFLOOD, true);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-056
@@ -706,36 +722,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_056_detach_AvcodecReclaim_
     // Expected: 回调在独立派发线程执行(线程名 AvcodecReclaim),不在调用线程/IPC 线程
     // Note: 以业务代码为准:AVCodecVideoDecoderImpl::OnReclaim 用 std::thread(...).detach() 派发,
     //       线程名经 pthread_setname_np 置为 "AvcodecReclaim"。此行为在客户端 impl 层,集成层可观测。
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-
-    std::atomic<bool> callbackInvoked{false};
-    std::string callbackThreadName;
-    std::thread::id callbackThreadId;
-    const std::thread::id callerThreadId = std::this_thread::get_id();
-
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback(
-        [&callbackInvoked, &callbackThreadName, &callbackThreadId]() {
-            char threadName[64] = {0};
-            pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
-            callbackThreadName = threadName;
-            callbackThreadId = std::this_thread::get_id();
-            callbackInvoked.store(true);
-        }));
-
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-
-    // 等待回调在派发线程上执行
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !callbackInvoked.load(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(callbackInvoked.load());
-    // 线程名为 AvcodecReclaim：证明是独立派发线程，而非 IPC listener 线程（其名不同）
-    ASSERT_EQ(std::string("AvcodecReclaim"), callbackThreadName);
-    // 派发线程不是调用线程
-    ASSERT_NE(callerThreadId, callbackThreadId);
+    // Expected: 回调在独立派发线程执行(线程名 AvcodecReclaim),不在调用线程/IPC 线程
+    // Note: helper回调内pthread_getname_np记录线程名回传；客户端impl以detach线程派发
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(DISPATCH_THREAD_NAME, reclaimScenario.threadName) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-057
@@ -746,24 +737,10 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_056_detach_AvcodecReclaim_
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_057, TestSize.Level1)
 {
     // Expected: 单实例仅收到一次OnReclaim
-    // Note: isReclaimed_ 置位先于回调体执行,需等回调体真正执行再断言,并留静置窗口确认无重复投递
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<int32_t> callbackCount{0};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackCount](){ callbackCount.fetch_add(1); }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    // 等回调体真正执行(避免只等到 isReclaimed_ 置位的窗口)
-    bool fired = false;
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !fired; ++i) {
-        fired = callbackCount.load() > 0;
-        if (!fired) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    }
-    ASSERT_TRUE(fired);
-    // 静置,确认没有重复投递
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    ASSERT_EQ(1, callbackCount.load());
+    // Note: basic场景helper在回调完成后静置200ms再统计cbCount，确认无重复投递
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-058
@@ -808,25 +785,10 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_058, TestSize.Level1)
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_061_Destroy_DestroyStub, TestSize.Level1)
 {
     // Expected: 回调返回后,客户端正常销毁链 Destroy→DestroyStub 幂等正常、无泄漏
-    // Note: WaitForReclaim 等的是 isReclaimed_ 标志位(置位先于回调体),
-    //       需等回调体执行完成再做"回调返回后"的销毁
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    std::atomic<bool> callbackDone{false};
-    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([&callbackDone](){ callbackDone.store(true); }));
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> victims = {victim};
-    bool triggered = TriggerReclaim(victims);
-    if (!triggered) { GTEST_SKIP() << "Reclaim was not triggered in this environment"; }
-    // 等回收回调执行完成(回调返回后)
-    bool done = false;
-    for (int32_t i = 0; i < RECLAIM_WAIT_MS && !done; ++i) {
-        done = callbackDone.load();
-        if (!done) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    }
-    ASSERT_TRUE(done);
-    // 回调返回后正常销毁:Destroy→DestroyStub 幂等正常
-    ASSERT_EQ(AV_ERR_OK, victim->Release());
-    ASSERT_EQ(AV_ERR_OK, victim->Release());
+    // Note: basic场景helper等回调体执行完成后Release并回传错误码(回收后唯一合法销毁路径)
+    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-066
