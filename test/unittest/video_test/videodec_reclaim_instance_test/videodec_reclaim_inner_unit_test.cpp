@@ -274,14 +274,6 @@ bool VideoDecReclaimInnerTest::TriggerReclaim(std::vector<std::shared_ptr<VideoD
     return VideoDecReclaimSample::TriggerReclaimByCreatingInstances(codecName_, victims, TRIGGER_MAX_INSTANCES);
 }
 
-// victim helper入口：由场景用例通过 --gtest_also_run_disabled_tests + filter 独立进程拉起，
-// DISABLED_前缀保证正常跑套件时不执行
-HWTEST_F(VideoDecReclaimInnerTest, DISABLED_VictimHelper, TestSize.Level1)
-{
-    const char *codecName = getenv(ENV_CODEC_NAME);
-    ASSERT_NE(nullptr, codecName);
-    RunVictimChild(codecName);
-}
 /**
  * @tc.number    : TC-001
  * @tc.name      : VideoDecReclaim_TC_001_Prepare_OH_VideoDecoder_RegisterReclaimCallback
@@ -857,3 +849,20 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_TC_067_Start_AtDmaWatermark, 
     ReleaseInstances(fillers);
 }
 } // namespace
+
+// 自定义main：覆盖gtest_main。VICTIM_HELPER_MODE环境变量置位时作为victim helper进程
+// 直接进入RunVictimChild(不经gtest注册，套件中不出现该入口用例，避免平台框架
+// 将DISABLED用例判为失败)；否则按常规流程执行测试套件
+int main(int argc, char **argv)
+{
+    if (getenv(ENV_HELPER_MODE) != nullptr) {
+        const char *codecName = getenv(ENV_CODEC_NAME);
+        if (codecName == nullptr) {
+            return 1;
+        }
+        RunVictimChild(codecName);  // 内部_exit()，不返回
+        return 0;
+    }
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

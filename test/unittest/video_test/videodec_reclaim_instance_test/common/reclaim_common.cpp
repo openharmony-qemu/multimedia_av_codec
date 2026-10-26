@@ -120,11 +120,11 @@ ScenarioResult RunReclaimScenario(const std::string &codecName, const std::strin
     char selfPath[4096] = { 0 };
     setenv(ENV_CODEC_NAME, codecName.c_str(), 1);
     setenv(ENV_SCENARIO, scenario.c_str(), 1);
+    setenv(ENV_HELPER_MODE, "1", 1);
     if (readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1) <= 0) {
         return abortRun(SCENARIO_ERR_READLINK, AV_ERR_UNKNOWN, "readlink failed");
     }
-    std::string cmd = std::string(selfPath) + " --gtest_also_run_disabled_tests --gtest_filter=" +
-        HELPER_TEST_FILTER + " > /dev/null 2>&1 &";
+    std::string cmd = std::string(selfPath) + " > /dev/null 2>&1 &";
     if (system(cmd.c_str()) != 0) {
         return abortRun(SCENARIO_ERR_START_HELPER, AV_ERR_UNKNOWN, "start helper failed");
     }

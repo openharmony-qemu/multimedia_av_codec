@@ -27,7 +27,7 @@ constexpr int32_t RECLAIM_WAIT_MS = 3000;
 
 // ===== 跨进程回收场景测试基础设施(capi/inner共用) =====
 // 回收候选集排除触发进程自身(caller.pid==triggerPid)，victim须在其他进程：
-// 独立进程拉起本二进制的DISABLED_VictimHelper持有已订阅实例，主进程灌水位触发真实回收，
+// 独立进程(经VICTIM_HELPER_MODE环境变量走自定义main入口)持有已订阅实例，主进程灌水位触发真实回收，
 // helper按场景执行回收后行为校验，经result文件以固定顺序字段行回传，主进程解析为
 // 类型化结果后用业务错误码(AV_ERR_*)断言。
 // 通信文件/环境变量/helper filter按套别经编译宏隔离(BUILD.gn定义套别宏)；
@@ -38,14 +38,12 @@ constexpr const char *VICTIM_RESULT = "/data/test/media/reclaim_victim_result";
 constexpr const char *VICTIM_CONTROL = "/data/test/media/reclaim_victim_control";
 constexpr const char *ENV_CODEC_NAME = "VICTIM_CODEC_NAME";
 constexpr const char *ENV_SCENARIO = "VICTIM_SCENARIO";
-constexpr const char *HELPER_TEST_FILTER = "VideoDecReclaimCapiTest.DISABLED_VictimHelper";
 #else
 constexpr const char *VICTIM_READY = "/data/test/media/reclaim_victim_ready_inner";
 constexpr const char *VICTIM_RESULT = "/data/test/media/reclaim_victim_result_inner";
 constexpr const char *VICTIM_CONTROL = "/data/test/media/reclaim_victim_control_inner";
 constexpr const char *ENV_CODEC_NAME = "VICTIM_CODEC_NAME_INNER";
 constexpr const char *ENV_SCENARIO = "VICTIM_SCENARIO_INNER";
-constexpr const char *HELPER_TEST_FILTER = "VideoDecReclaimInnerTest.DISABLED_VictimHelper";
 #endif
 constexpr int32_t VICTIM_SETUP_TIMEOUT_MS = 10000;
 constexpr int32_t VICTIM_DONE_TIMEOUT_MS = 15000;  // 覆盖helper最坏路径(发现回收1s+等control 10s+静置0.5s+API校验)
@@ -53,6 +51,7 @@ constexpr const char *SCENARIO_BASIC = "basic";
 constexpr const char *SCENARIO_SLOWCB = "slowcb";
 constexpr const char *SCENARIO_DESTROYCB = "destroycb";
 constexpr const char *SCENARIO_TWOFLOOD = "twoflood";
+constexpr const char *ENV_HELPER_MODE = "VICTIM_HELPER_MODE";
 constexpr const char *HELPER_FAIL_MARKER = "register_failed";
 constexpr const char *RESULT_LINE_MARKER = "RESULT";
 // 与客户端impl层OnReclaim的pthread_setname_np线程名一致
