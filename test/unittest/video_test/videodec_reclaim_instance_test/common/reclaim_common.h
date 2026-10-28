@@ -24,6 +24,10 @@ namespace MediaAVCodec {
 
 constexpr int32_t TRIGGER_MAX_INSTANCES = 64;
 constexpr int32_t RECLAIM_WAIT_MS = 3000;
+// 与服务端ReclaimConfig同口径的上水线比例(reclaim_config.h hwDecoderHighWatermark)
+constexpr double HW_DECODER_HIGH_WATERMARK_RATIO = 0.9;
+// TC-023边界静置窗口(毫秒):"严格大于才触发",整机数==上水线时不允许发生回收
+constexpr int32_t BOUNDARY_NO_RECLAIM_GRACE_MS = 500;
 
 // ===== 跨进程回收场景测试基础设施(capi/inner共用) =====
 // 回收候选集排除触发进程自身(caller.pid==triggerPid)，victim须在其他进程：
@@ -69,6 +73,8 @@ enum ScenarioErrCode {
     SCENARIO_ERR_SETUP_TIMEOUT = -4,
     SCENARIO_ERR_NOT_TRIGGERED = -5,
     SCENARIO_ERR_NO_DONE = -6,
+    SCENARIO_ERR_PREMATURE_RECLAIM = -7,  // 整机数==上水线时发生回收(违反"严格大于才触发")
+    SCENARIO_ERR_FILL = -8,               // 无法构造边界(填充/边界创建失败),调用方应GTEST_SKIP
 };
 
 // helper回传的场景校验结果（类型化，断言使用业务错误码/常量，message仅用于失败诊断输出）。
@@ -119,6 +125,12 @@ std::string ReadFile(const char *path);
 // bizCode携带业务错误码(如注册失败)、message仅用于诊断输出。
 ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario,
     bool secondFlood = false);
+
+// TC-023边界场景:拉起helper(basic场景,已订阅victim,整机数=1)后,主进程填充至整机数=high-1,
+// 再创建1个使整机数+1恰好==上水线,静置窗口内不允许回收(否则err=SCENARIO_ERR_PREMATURE_RECLAIM);
+// 对照组再创建1个越过水线,断言回收触发,证明边界构造精确(服务端单元级口径见server套件TC-061)。
+// err=SCENARIO_ERR_FILL表示设备无法构造边界(如该codec上限低于hwCap),调用方应GTEST_SKIP
+ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t highWatermark);
 
 } // namespace MediaAVCodec
 } // namespace OHOS

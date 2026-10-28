@@ -73,7 +73,7 @@ void OnHelperReclaim(OH_AVCodec *codec, void *userData)
     } else {
         char threadName[16] = { 0 };
         pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
-        g_cbThreadName = threadName;  // TC-056: 校验派发线程名
+        g_cbThreadName = threadName;  // TC-053: 校验派发线程名
     }
     g_cbFinished.store(true);
 }
@@ -123,11 +123,11 @@ void RunVictimChild(const std::string &codecName)
     } else {
         while (!g_cbFinished.load()) { usleep(1000); }
         if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
-            // 等主进程完成第二次水位触发后静置，校验回调恰好投递一次(TC-047)
+            // 等主进程完成第二次水位触发后静置，校验回调恰好投递一次(TC-044)
             for (int32_t i = 0; i < 100 && access(VICTIM_CONTROL, F_OK) != 0; ++i) { usleep(100 * 1000); }
             usleep(500 * 1000);
         } else {
-            usleep(200 * 1000);  // 静置确认无重复投递(TC-057)
+            usleep(200 * 1000);  // 静置确认无重复投递(TC-054)
         }
         scenarioResult.cbCount = g_cbCount.load();
         // 回收后全量API校验(TC-007/010/011/012/016/056/057/061)：
@@ -238,6 +238,28 @@ void ReleaseInstances(std::vector<std::shared_ptr<VideoDecReclaimSample>> &insta
         (void)dec->Release();
     }
     instances.clear();
+}
+
+// 探测硬解实例上限hwCap:与服务端ReclaimManager::GetMaxHwDecInstCnt同口径
+// (vendor/硬解视频解码器maxInstance最大值,数据链路同源:HDI组件能力列表)
+uint32_t ProbeHwDecoderCap()
+{
+    uint32_t capCount = 0;
+    OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
+    if (capList == nullptr || capCount == 0) {
+        return 0;
+    }
+    uint32_t hwCap = 0;
+    for (uint32_t i = 0; i < capCount; ++i) {
+        if (capList[i] == nullptr || !OH_AVCapability_IsHardware(capList[i])) {
+            continue;
+        }
+        int32_t maxInst = OH_AVCapability_GetMaxSupportedInstances(capList[i]);
+        if (maxInst > 0) {
+            hwCap = std::max(hwCap, static_cast<uint32_t>(maxInst));
+        }
+    }
+    return hwCap;
 }
 class VideoDecReclaimCapiTest : public testing::Test {
 public:
@@ -544,10 +566,19 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_022_create_1_hwCap_90, Test
 HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_023_1, TestSize.Level1)
 {
     // Expected: 不触发回收,直接创建(严格大于才触发)
-    // Note: 服务端单元级精确构造
-    auto victim = CreateVictim();
-    ASSERT_NE(nullptr, victim);
-    ASSERT_FALSE(victim->IsReclaimed());
+    // Note: 按服务端口径(hwCap=vendor视频解码器maxInstance最大值)探测上水线并精确构造边界:
+    //       helper持1个已订阅victim,主进程填充至整机数high-1,再创建1个使整机数+1==high,
+    //       静置断言未回收;对照组再创建1个越过水线,断言回收触发,证明边界构造精确
+    ASSERT_FALSE(codecName_.empty()) << "No hardware decoder capability";
+    uint32_t hwCap = ProbeHwDecoderCap();
+    if (hwCap == 0) { GTEST_SKIP() << "No hardware decoder capability"; }
+    uint32_t highWatermark = std::max(1u, static_cast<uint32_t>(hwCap * HW_DECODER_HIGH_WATERMARK_RATIO));
+    if (highWatermark < 2) { GTEST_SKIP() << "hwCap too small: " << hwCap; }
+    auto reclaimScenario = RunReclaimBoundaryScenario(codecName_, highWatermark);
+    if (reclaimScenario.err == SCENARIO_ERR_FILL) { GTEST_SKIP() << reclaimScenario.message; }
+    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
+    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 /**
  * @tc.number    : TC-024
@@ -718,12 +749,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_034_create, TestSize.Level1
     }
 }
 /**
- * @tc.number    : TC-047
- * @tc.name      : VideoDecReclaim_TC_047_isReclaimed__true
+ * @tc.number    : TC-044
+ * @tc.name      : VideoDecReclaim_TC_044_isReclaimed__true
  * @tc.desc      : 候选与兜底 / 候选·过滤规则 / 已回收(isReclaimed_=true)实例不再入选
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_047_isReclaimed__true, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_044_isReclaimed__true, TestSize.Level1)
 {
     // Expected: 重复回收被过滤：已回收(isReclaimed_=true)实例不再入选
     // Note: twoflood场景+secondFlood=true：主进程二次灌水位并写control，helper统计回调次数仍为1
@@ -732,12 +763,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_047_isReclaimed__true, Test
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 /**
- * @tc.number    : TC-056
- * @tc.name      : VideoDecReclaim_TC_056_detach_AvcodecReclaim_IPC
+ * @tc.number    : TC-053
+ * @tc.name      : VideoDecReclaim_TC_053_detach_AvcodecReclaim_IPC
  * @tc.desc      : 回收执行与生命周期 / 链路·派发线程 / 每次回调一根独立线程/detach/线程名AvcodecReclaim/不在IPC线程
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_056_detach_AvcodecReclaim_IPC, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_053_detach_AvcodecReclaim_IPC, TestSize.Level1)
 {
     // Expected: 回调在独立派发线程执行(线程名 AvcodecReclaim),不在调用线程/IPC 线程
     // Note: helper回调内pthread_getname_np记录线程名回传；客户端impl以detach线程派发
@@ -747,12 +778,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_056_detach_AvcodecReclaim_I
     ASSERT_EQ(DISPATCH_THREAD_NAME, reclaimScenario.threadName) << reclaimScenario.message;
 }
 /**
- * @tc.number    : TC-057
- * @tc.name      : VideoDecReclaim_TC_057
+ * @tc.number    : TC-054
+ * @tc.name      : VideoDecReclaim_TC_054
  * @tc.desc      : 回收执行与生命周期 / 链路·派发线程 / 回调恰好投递一次
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_057, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_054, TestSize.Level1)
 {
     // Expected: 单实例仅收到一次OnReclaim
     // Note: basic场景helper在回调完成后静置200ms再统计count，确认无重复投递
@@ -761,12 +792,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_057, TestSize.Level1)
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 /**
- * @tc.number    : TC-058
- * @tc.name      : VideoDecReclaim_TC_058
+ * @tc.number    : TC-055
+ * @tc.name      : VideoDecReclaim_TC_055
  * @tc.desc      : 回收执行与生命周期 / 链路·派发线程 / 未回收实例永不投递回调
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_058, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_055, TestSize.Level1)
 {
     // Expected: 未回收实例在正常生命周期(Configure/Prepare/Start/Flush/Stop/Reset/Release)中不投递回收回调
     auto victim = CreateVictim();
@@ -795,12 +826,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_058, TestSize.Level1)
     ASSERT_FALSE(invoked.load());
 }
 /**
- * @tc.number    : TC-061
- * @tc.name      : VideoDecReclaim_TC_061_Destroy_DestroyStub
+ * @tc.number    : TC-058
+ * @tc.name      : VideoDecReclaim_TC_058_Destroy_DestroyStub
  * @tc.desc      : 回收执行与生命周期 / stub·幂等 / 客户端正常销毁链(回调返回后Destroy→DestroyStub)
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_061_Destroy_DestroyStub, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_058_Destroy_DestroyStub, TestSize.Level1)
 {
     // Expected: 回调返回后,客户端正常销毁链 Destroy→DestroyStub 幂等正常、无泄漏
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
@@ -808,12 +839,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_061_Destroy_DestroyStub, Te
     ASSERT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
 }
 /**
- * @tc.number    : TC-066
- * @tc.name      : VideoDecReclaim_TC_066_Create_BelowWatermark
+ * @tc.number    : TC-063
+ * @tc.name      : VideoDecReclaim_TC_063_Create_BelowWatermark
  * @tc.desc      : 性能长稳与回归 / 性能·时延 / 解码器实例数未达到水线时调用create，打印时延
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_066_Create_BelowWatermark, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_063_Create_BelowWatermark, TestSize.Level1)
 {
     // 未达到水线(不持有额外实例)时的 create 基线时延
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
@@ -824,12 +855,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_066_Create_BelowWatermark, 
     PrintLatencyStats("create_below_watermark", samples);
 }
 /**
- * @tc.number    : TC-066
- * @tc.name      : VideoDecReclaim_TC_066_Create_AtWatermark
+ * @tc.number    : TC-063
+ * @tc.name      : VideoDecReclaim_TC_063_Create_AtWatermark
  * @tc.desc      : 性能长稳与回归 / 性能·时延 / 解码器实例数达到水线时调用create，打印时延
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_066_Create_AtWatermark, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_063_Create_AtWatermark, TestSize.Level1)
 {
     // 达到水线时 create 会触发回收编排(CREATE_HW_OVER_LIMIT)评估,测量其开销
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
@@ -841,12 +872,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_066_Create_AtWatermark, Tes
     ReleaseInstances(fillers);
 }
 /**
- * @tc.number    : TC-067
- * @tc.name      : VideoDecReclaim_TC_067_Start_BelowDmaWatermark
+ * @tc.number    : TC-064
+ * @tc.name      : VideoDecReclaim_TC_064_Start_BelowDmaWatermark
  * @tc.desc      : 性能长稳与回归 / 性能·时延 / dma未达到水线时调用start，打印时延
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_067_Start_BelowDmaWatermark, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_064_Start_BelowDmaWatermark, TestSize.Level1)
 {
     // DMA 未达水线(不持有额外实例)时的 start 基线时延
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
@@ -857,12 +888,12 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_067_Start_BelowDmaWatermark
     PrintLatencyStats("start_below_dma_watermark", samples);
 }
 /**
- * @tc.number    : TC-067
- * @tc.name      : VideoDecReclaim_TC_067_Start_AtDmaWatermark
+ * @tc.number    : TC-064
+ * @tc.name      : VideoDecReclaim_TC_064_Start_AtDmaWatermark
  * @tc.desc      : 性能长稳与回归 / 性能·时延 / dma达到水线时调用start，打印时延
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_067_Start_AtDmaWatermark, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_064_Start_AtDmaWatermark, TestSize.Level1)
 {
     // 达到 DMA 水线时 start 可能触发 MEM_INSUFFICIENT 回收编排,测量其开销
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
