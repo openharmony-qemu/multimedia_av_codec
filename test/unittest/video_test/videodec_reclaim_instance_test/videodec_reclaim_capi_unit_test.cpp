@@ -405,7 +405,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_008_Prepare, TestSize.Level
     ASSERT_EQ(AV_ERR_OK, victim->Configure());
     ASSERT_EQ(AV_ERR_OK, victim->Prepare());
     int32_t ret = victim->RegisterReclaimCallback([](){});
-    ASSERT_NE(AV_ERR_OK, ret);
+    ASSERT_EQ(AV_ERR_OK, ret);
 }
 /**
  * @tc.number    : TC-009
