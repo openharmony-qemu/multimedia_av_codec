@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Huawei Device Co., Ltd.
+ * Copyright (C) 2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -12,39 +12,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <gtest/gtest.h>
-#include <pthread.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdarg>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <functional>
-#include <iostream>
-#include <memory>
-#include <string>
-#include <thread>
-#include <vector>
-#include "avcodec_errors.h"
-#include "avcodec_monitor.h"
+#include "reclaim_common.h"
 #include "native_avcapability.h"
 #include "native_avcodec_videodecoder.h"
 #include "native_avcodec_videoencoder.h"
 #include "native_avformat.h"
-#include "videodec_reclaim_sample.h"
-#include "reclaim_common.h"
 using namespace std;
 using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
 namespace {
 // ===== capi套 victim helper(套别专属) =====
-// 通信状态/回调/进程主体为套别专属实现；编排/结果解析/常量见reclaim_common
+// 通信状态/回调/进程主体为套别专属实现；编排/结果解析/常量/时延测量/fixture基类见reclaim_common
 
 // helper进程内回调通信状态
 OH_AVCodec *g_helperCodec = nullptr;
@@ -156,146 +135,7 @@ void RunVictimChild(const std::string &codecName)
     _exit(0);
 }
 
-// 打印时延样本统计(count/avg/min/max),供性能·时延用例对比不同水位下的开销
-void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples)
-{
-    if (samples.empty()) {
-        std::cout << tag << ": no samples" << std::endl;
-        return;
-    }
-    std::sort(samples.begin(), samples.end());
-    int64_t sum = 0;
-    for (int64_t s : samples) {
-        sum += s;
-    }
-    int64_t n = static_cast<int64_t>(samples.size());
-    std::cout << tag << " n=" << n << " avg_us=" << (sum / n)
-              << " min_us=" << samples.front() << " max_us=" << samples.back() << std::endl;
-}
-
-// 单次 create 时延(微秒);失败返回 -1
-int64_t MeasureCreateOnce(const std::string &codecName)
-{
-    auto dec = std::make_shared<VideoDecReclaimSample>();
-    auto t0 = std::chrono::steady_clock::now();
-    bool ok = dec->CreateByName(codecName);
-    auto t1 = std::chrono::steady_clock::now();
-    (void)dec->Release();
-    return ok ? std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() : -1;
-}
-
-// 单次 start 时延(微秒);失败返回 -1
-int64_t MeasureStartOnce(const std::string &codecName)
-{
-    auto dec = std::make_shared<VideoDecReclaimSample>();
-    if (!dec->CreateByName(codecName)) {
-        return -1;
-    }
-    if (dec->SetCallback() != AV_ERR_OK || dec->Configure() != AV_ERR_OK) {
-        (void)dec->Release();
-        return -1;
-    }
-    auto t0 = std::chrono::steady_clock::now();
-    int32_t ret = dec->Start();
-    auto t1 = std::chrono::steady_clock::now();
-    int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-    (void)dec->Stop();
-    (void)dec->Release();
-    return (ret == AV_ERR_OK) ? us : -1;
-}
-
-// 收集时延样本;失败(返回-1)即停止
-std::vector<int64_t> CollectLatencySamples(const std::function<int64_t()> &measure, int32_t times)
-{
-    std::vector<int64_t> samples;
-    for (int32_t i = 0; i < times; ++i) {
-        int64_t us = measure();
-        if (us < 0) { break; }
-        samples.push_back(us);
-    }
-    return samples;
-}
-
-// 填充硬解实例用于构造「达到水线」场景;留一个空位,使 create 落在「越过水线但未达上限」区间
-std::vector<std::shared_ptr<VideoDecReclaimSample>> FillHwDecoders(const std::string &codecName, int32_t maxCount)
-{
-    std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
-    for (int32_t i = 0; i < maxCount; ++i) {
-        auto dec = std::make_shared<VideoDecReclaimSample>();
-        if (!dec->CreateByName(codecName)) { break; }
-        fillers.push_back(dec);
-    }
-    if (!fillers.empty()) {
-        (void)fillers.back()->Release();
-        fillers.pop_back();
-    }
-    return fillers;
-}
-
-void ReleaseInstances(std::vector<std::shared_ptr<VideoDecReclaimSample>> &instances)
-{
-    for (auto &dec : instances) {
-        (void)dec->Release();
-    }
-    instances.clear();
-}
-
-// 探测硬解实例上限hwCap:与服务端ReclaimManager::GetMaxHwDecInstCnt同口径
-// (vendor/硬解视频解码器maxInstance最大值,数据链路同源:HDI组件能力列表)
-uint32_t ProbeHwDecoderCap()
-{
-    uint32_t capCount = 0;
-    OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
-    if (capList == nullptr || capCount == 0) {
-        return 0;
-    }
-    uint32_t hwCap = 0;
-    for (uint32_t i = 0; i < capCount; ++i) {
-        if (capList[i] == nullptr || !OH_AVCapability_IsHardware(capList[i])) {
-            continue;
-        }
-        int32_t maxInst = OH_AVCapability_GetMaxSupportedInstances(capList[i]);
-        if (maxInst > 0) {
-            hwCap = std::max(hwCap, static_cast<uint32_t>(maxInst));
-        }
-    }
-    return hwCap;
-}
-class VideoDecReclaimCapiTest : public testing::Test {
-public:
-    static void SetUpTestCase(void);
-    static void TearDownTestCase(void);
-    void SetUp(void) override;
-    void TearDown(void) override;
-protected:
-    std::shared_ptr<VideoDecReclaimSample> CreateVictim();
-    bool TriggerReclaim(std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims);
-    static std::string codecName_;
-    std::shared_ptr<VideoDecReclaimSample> sample_ = nullptr;
-};
-std::string VideoDecReclaimCapiTest::codecName_;
-void VideoDecReclaimCapiTest::SetUpTestCase(void) {
-    auto capability = CodecListMockFactory::GetCapabilityByCategory(CodecMimeType::VIDEO_AVC.data(), false,
-                                                                  AVCodecCategory::AVCODEC_HARDWARE);
-    if (capability != nullptr) { codecName_ = capability->GetName(); }
-}
-void VideoDecReclaimCapiTest::TearDownTestCase(void) {}
-void VideoDecReclaimCapiTest::SetUp(void) {
-    sample_ = std::make_shared<VideoDecReclaimSample>();
-    ASSERT_NE(nullptr, sample_);
-}
-void VideoDecReclaimCapiTest::TearDown(void) {
-    if (sample_ != nullptr) { sample_->Release(); sample_ = nullptr; }
-}
-std::shared_ptr<VideoDecReclaimSample> VideoDecReclaimCapiTest::CreateVictim() {
-    auto victim = std::make_shared<VideoDecReclaimSample>();
-    if (victim == nullptr || !victim->CreateByName(codecName_) ||
-        victim->SetCallback() != AV_ERR_OK) { return nullptr; }
-    return victim;
-}
-bool VideoDecReclaimCapiTest::TriggerReclaim(std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims) {
-    return VideoDecReclaimSample::TriggerReclaimByCreatingInstances(codecName_, victims, TRIGGER_MAX_INSTANCES);
-}
+class VideoDecReclaimCapiTest : public VideoDecReclaimTestBase {};
 /**
  * @tc.number    : TC-001
  * @tc.name      : VideoDecReclaim_TC_001_Prepare_OH_VideoDecoder_RegisterReclaimCallback
@@ -594,7 +434,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_024_create, TestSize.Level1
                                                                   AVCodecCategory::AVCODEC_SOFTWARE);
     if (capability == nullptr) { GTEST_SKIP() << "No software decoder available"; }
     std::atomic<int32_t> callbackCount{0};
-    constexpr int32_t SW_INSTANCE_COUNT = TRIGGER_MAX_INSTANCES;
     std::vector<std::shared_ptr<VideoDecReclaimSample>> swInstances;
     for (int32_t i = 0; i < SW_INSTANCE_COUNT; ++i) {
         auto dec = std::make_shared<VideoDecReclaimSample>();
@@ -620,12 +459,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_033_byname_name_secure_tolo
     // Expected: byname 创建 name 以 ".secure" 结尾的解码实例,判定为安全硬解;普通硬解不判定为安全
     // Note: 判定以业务代码为准(IsSecureMode: 区分大小写、无 tolower)。实例级观测点
     //       GetActiveSecureDecoderPids 读取服务端实例登记(codecStubMap_ 的 InstanceInfo.codecName)
-    const std::string secureSuffix = ".secure";
-    auto isSecureCodecName = [&secureSuffix](const std::string &name) {
-        return name.size() > secureSuffix.size() &&
-            name.compare(name.size() - secureSuffix.size(), secureSuffix.size(), secureSuffix) == 0;
-    };
-
     // 1) 从真实能力列表定位一个安全硬解 name，并校验能力标记与 name 后缀判定一致
     uint32_t capCount = 0;
     OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
@@ -642,7 +475,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_033_byname_name_secure_tolo
             continue;
         }
         std::string codecName(name);
-        bool expectedSecure = isSecureCodecName(codecName);
+        bool expectedSecure = IsSecureCodecName(codecName);
         EXPECT_EQ(expectedSecure, OH_AVCapability_IsSecure(capList[i])) << "codecName=" << codecName;
         if (expectedSecure && secureCodecName.empty()) {
             secureCodecName = codecName;
@@ -667,7 +500,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_033_byname_name_secure_tolo
     EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
 
     // 4) 普通硬解实例不会被安全硬解判定命中
-    if (codecName_.empty() || isSecureCodecName(codecName_)) {
+    if (codecName_.empty() || IsSecureCodecName(codecName_)) {
         return;
     }
     auto normalDec = std::make_shared<VideoDecReclaimSample>();
@@ -688,12 +521,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_034_create, TestSize.Level1
     // Note: 以业务代码为准,安全硬解无独立上限(L12 未落地),与普通硬解同走 CREATE_HW_OVER_LIMIT;
     //       上限由硬件组件 CreateComponent 的 maxInstance 约束。触发进程自身实例不进候选,
     //       故本进程已创建的实例不会被回收/查杀
-    const std::string secureSuffix = ".secure";
-    auto isSecureCodecName = [&secureSuffix](const std::string &name) {
-        return name.size() > secureSuffix.size() &&
-            name.compare(name.size() - secureSuffix.size(), secureSuffix.size(), secureSuffix) == 0;
-    };
-
     uint32_t capCount = 0;
     OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
     if (capList == nullptr || capCount == 0) {
@@ -706,7 +533,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_034_create, TestSize.Level1
             continue;
         }
         const char *name = OH_AVCapability_GetName(capList[i]);
-        if (name != nullptr && isSecureCodecName(name)) {
+        if (name != nullptr && IsSecureCodecName(name)) {
             secureCap = capList[i];
             secureCodecName = name;
             break;
@@ -718,7 +545,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_034_create, TestSize.Level1
     ASSERT_TRUE(OH_AVCapability_IsSecure(secureCap));
 
     int32_t maxInstances = OH_AVCapability_GetMaxSupportedInstances(secureCap);
-    constexpr int32_t MAX_CREATE_ATTEMPTS = 64;
     if (maxInstances <= 0 || maxInstances > MAX_CREATE_ATTEMPTS) {
         GTEST_SKIP() << "Unsupported secure decoder max instances: " << maxInstances;
     }
@@ -848,7 +674,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_063_Create_BelowWatermark, 
 {
     // 未达到水线(不持有额外实例)时的 create 基线时延
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
-    constexpr int32_t MEASURE_TIMES = 30;
     std::vector<int64_t> samples =
         CollectLatencySamples([&]() { return MeasureCreateOnce(codecName_); }, MEASURE_TIMES);
     if (samples.empty()) { GTEST_SKIP() << "Create failed below watermark"; }
@@ -864,7 +689,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_063_Create_AtWatermark, Tes
 {
     // 达到水线时 create 会触发回收编排(CREATE_HW_OVER_LIMIT)评估,测量其开销
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
-    constexpr int32_t MEASURE_TIMES = 30;
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
     std::vector<int64_t> samples =
         CollectLatencySamples([&]() { return MeasureCreateOnce(codecName_); }, MEASURE_TIMES);
@@ -881,7 +705,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_064_Start_BelowDmaWatermark
 {
     // DMA 未达水线(不持有额外实例)时的 start 基线时延
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
-    constexpr int32_t MEASURE_TIMES = 30;
     std::vector<int64_t> samples =
         CollectLatencySamples([&]() { return MeasureStartOnce(codecName_); }, MEASURE_TIMES);
     if (samples.empty()) { GTEST_SKIP() << "Start failed below dma watermark"; }
@@ -897,7 +720,6 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_TC_064_Start_AtDmaWatermark, T
 {
     // 达到 DMA 水线时 start 可能触发 MEM_INSUFFICIENT 回收编排,测量其开销
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
-    constexpr int32_t MEASURE_TIMES = 30;
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
     std::vector<int64_t> samples =
         CollectLatencySamples([&]() { return MeasureStartOnce(codecName_); }, MEASURE_TIMES);
