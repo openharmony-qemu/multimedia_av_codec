@@ -14,17 +14,15 @@
  */
 
 #include "videodec_reclaim_sample.h"
-
 #include "media_description.h"
 #include "unittest_log.h"
-
-namespace OHOS {
-namespace MediaAVCodec {
 
 namespace {
 constexpr int32_t RECLAIM_WAIT_POLL_MS = 10;
 } // namespace
 
+namespace OHOS {
+namespace MediaAVCodec {
 VideoDecReclaimSample::VideoDecReclaimSample()
 {
     signal_ = std::make_shared<VDecSignal>();
@@ -234,10 +232,8 @@ OH_AVCodec *VideoDecReclaimSample::GetCodec() const
 }
 #endif
 
-/* static */
 bool VideoDecReclaimSample::TriggerReclaimByCreatingInstances(const std::string &codecName,
-                                                              std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims,
-                                                              int32_t maxInstances)
+    std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims, int32_t maxInstances)
 {
     std::vector<std::shared_ptr<VideoDecReclaimSample>> triggerInstances;
     bool triggered = false;
@@ -266,6 +262,5 @@ bool VideoDecReclaimSample::TriggerReclaimByCreatingInstances(const std::string 
     }
     return triggered;
 }
-
 } // namespace MediaAVCodec
 } // namespace OHOS

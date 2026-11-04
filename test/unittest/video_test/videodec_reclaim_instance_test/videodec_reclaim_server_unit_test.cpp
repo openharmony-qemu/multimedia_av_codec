@@ -45,7 +45,6 @@ CapabilityData MakeHwCapability(int32_t maxInstance)
     return cap;
 }
 
-// Start 只用到 listener 的 UpdateGeneration/RestoreGeneration，测试用最小实现即可
 class TestCodecListener : public IRemoteStub<IStandardCodecListener> {
 public:
     TestCodecListener() = default;
@@ -96,12 +95,11 @@ public:
 };
 
 /**
- * @tc.number    : TC-025
- * @tc.name      : ReclaimManager_HwCapZero_NoReclaim
- * @tc.desc      : When GetMaxHwDecInstCnt returns 0, Evaluate(CREATE_HW_OVER_LIMIT) returns false immediately
+ * @tc.name      : ReclaimManager_HwCapZero_025
+ * @tc.desc      : No reclaim when hwCap is zero (capability query failure)
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_NoReclaim, TestSize.Level1)
+HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_025, TestSize.Level1)
 {
     // Inject an empty capability array, simulating GetMaxDecInstCnt() returning 0
     CodecAbilitySingleton::SetTestCapabilityArray({});
@@ -116,12 +114,11 @@ HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_NoReclaim, TestSize.Leve
 }
 
 /**
- * @tc.number    : TC-025-EXT
- * @tc.name      : ReclaimManager_HwCapZero_HardwareDecoderMaxInstanceZero
+ * @tc.name      : ReclaimManager_ZeroMaxInstance_025
  * @tc.desc      : When hardware decoder maxInstance is 0, hwCap is 0 and no reclaim happens
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_HardwareDecoderMaxInstanceZero, TestSize.Level1)
+HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_ZeroMaxInstance_025, TestSize.Level1)
 {
     CapabilityData hwDec;
     hwDec.codecName = "OMX.hisilicon.video.decoder.avc";
@@ -206,12 +203,11 @@ public:
 };
 
 /**
- * @tc.number    : TC-027
- * @tc.name      : ReclaimManager_TC_027_NonDivisible_TruncatedHighWatermark
- * @tc.desc      : 整机管控场景 / 场景一·回收目标 / 水位取整截断(hwCap与90%/80%非整除)
+ * @tc.name      : ReclaimManager_TruncateWatermark_027
+ * @tc.desc      : High watermark truncated when hwCap is not divisible by ratio
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TC_027_NonDivisible_TruncatedHighWatermark, TestSize.Level1)
+HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermark_027, TestSize.Level1)
 {
     // hwCap=11 → 上水线 static_cast<uint32_t>(11*0.9)=9、下水线 static_cast<uint32_t>(11*0.8)=8
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(HW_CAP_NON_DIVISIBLE)});
@@ -235,13 +231,11 @@ HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TC_027_NonDivisible_Trun
 }
 
 /**
- * @tc.number    : TC-027
- * @tc.name      : ReclaimManager_TC_027_NonDivisible_AtTruncatedHighWatermark_NoReclaim
- * @tc.desc      : 整机管控场景 / 场景一·回收目标 / 整机数恰好==截断上水线不触发(严格大于才触发)
+ * @tc.name      : ReclaimManager_TruncateWatermark_027
+ * @tc.desc      : No reclaim when count+1 equals the truncated high watermark
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TC_027_NonDivisible_AtTruncatedHighWatermark_NoReclaim,
-         TestSize.Level1)
+HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermark_027, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(HW_CAP_NON_DIVISIBLE)});
     ASSERT_EQ(static_cast<uint32_t>(HW_CAP_NON_DIVISIBLE), ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
@@ -328,12 +322,11 @@ public:
 };
 
 /**
- * @tc.number    : TC-036
- * @tc.name      : ReclaimStart_TC_036_InsufficientHw_ReclaimAndRetry
- * @tc.desc      : 整机管控场景 / 场景三·触发 / Start返回INSUFFICIENT_HARDWARE_RESOURCES触发回收编排
+ * @tc.name      : ReclaimStart_InsufficientHwReclaim_036
+ * @tc.desc      : Start with INSUFFICIENT_HARDWARE_RESOURCES triggers reclaim then retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_036_InsufficientHw_ReclaimAndRetry, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_InsufficientHwReclaim_036, TestSize.Level1)
 {
     // Start 返回 INSUFFICIENT_HARDWARE_RESOURCES -> CREATE_HW_OVER_LIMIT 回收编排,重试 Start 一次
     ExpectCreateAndInit();
@@ -349,12 +342,11 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_036_InsufficientHw_ReclaimAndRet
 }
 
 /**
- * @tc.number    : TC-037
- * @tc.name      : ReclaimStart_TC_037_NonDmaError_NoReclaimRetry
- * @tc.desc      : 整机管控场景 / 场景三·触发 / 非DMA错误码Start失败
+ * @tc.name      : ReclaimStart_NonDmaErrorNoReclaim_037
+ * @tc.desc      : Non-DMA start error does not trigger reclaim orchestration or retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_037_NonDmaError_NoReclaimRetry, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_NonDmaErrorNoReclaim_037, TestSize.Level1)
 {
     // Start 返回非 DMA(NO_MEMORY)/非硬件实例不足(INSUFFICIENT_HARDWARE_RESOURCES) 错误码:
     // 不进回收编排、不重试(Start 仅被调用一次),错误码原样返回
@@ -368,12 +360,11 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_037_NonDmaError_NoReclaimRetry, 
 }
 
 /**
- * @tc.number    : TC-041
- * @tc.name      : ReclaimStart_TC_041_SurfaceModeStartFailure_Retries
- * @tc.desc      : 整机管控场景 / 重试·边界 / 输入surface模式(CreateInputSurface)Start失败
+ * @tc.name      : ReclaimStart_SurfaceModeStartFail_041
+ * @tc.desc      : Input-surface mode start failure triggers reclaim retries
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_041_SurfaceModeStartFailure_Retries, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_SurfaceModeStartFail_041, TestSize.Level1)
 {
     // 以业务代码为准：Start 重试只按错误码区分(NO_MEMORY/INSUFFICIENT_HARDWARE_RESOURCES)，
     // 不按 surface/buffer 模式区分。输入 surface 模式的硬解视频解码，Start 返回资源不足错误时
@@ -398,12 +389,11 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_041_SurfaceModeStartFailure_Retr
 }
 
 /**
- * @tc.number    : TC-042
- * @tc.name      : ReclaimStart_TC_042_FullFunctionAfterReclaimRetry
- * @tc.desc      : 整机管控场景 / 重试·完整性 / 重试成功后全功能(Start/Flush/Stop/Reset 全生命周期)
+ * @tc.name      : ReclaimStart_FullFunctionAfterRetry_042
+ * @tc.desc      : Full lifecycle works after reclaim retry succeeds
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_TC_042_FullFunctionAfterReclaimRetry, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_042, TestSize.Level1)
 {
     // 以业务代码为准：Start 资源不足失败 → 回收编排 → 直接重试 Start 成功（不重建实例、配置保持，
     // 方案 5.6：插件消化恢复操作）。重试成功后实例保持完整功能，可继续 Start/Flush/Stop/Reset。
@@ -517,12 +507,11 @@ public:
 };
 
 /**
- * @tc.number    : TC-038
- * @tc.name      : ReclaimManager_TC_038_StopWhenFreedMeetsLack
- * @tc.desc      : 整机管控场景 / 场景三·回收策略 / 回收至累计释放量>=lackMemorySize即停
+ * @tc.name      : ReclaimManager_ReclaimToLack_038
+ * @tc.desc      : Reclaim stops once freed memory meets lackMemorySize
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_StopWhenFreedMeetsLack, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLack_038, TestSize.Level1)
 {
     // 候选按 dmaUsage 降序回收：300 先回收即凑够 250，200/100 不再回收
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 300);
@@ -539,12 +528,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_StopWhenFreedMeetsLac
 }
 
 /**
- * @tc.number    : TC-038
- * @tc.name      : ReclaimManager_TC_038_ReclaimAllWhenLackExceedsSum
- * @tc.desc      : 整机管控场景 / 场景三·回收策略 / 缺口大于全部候选释放量时全部回收
+ * @tc.name      : ReclaimManager_ReclaimToLack_038
+ * @tc.desc      : All candidates reclaimed when lack exceeds total freeable memory
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_ReclaimAllWhenLackExceedsSum, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLack_038, TestSize.Level1)
 {
     // 候选按 dmaUsage 降序依次回收 200、150、100，直到累计 >= 450
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 100);
@@ -558,12 +546,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_ReclaimAllWhenLackExc
 }
 
 /**
- * @tc.number    : TC-038
- * @tc.name      : ReclaimManager_TC_038_ZeroLackNoReclaim
- * @tc.desc      : 整机管控场景 / 场景三·回收策略 / lackMemorySize=0 时不做任何回收
+ * @tc.name      : ReclaimManager_ReclaimToLack_038
+ * @tc.desc      : No reclaim when lack is zero
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_ZeroLackNoReclaim, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLack_038, TestSize.Level1)
 {
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 100);
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 200);
@@ -575,12 +562,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_ZeroLackNoReclaim, Te
 }
 
 /**
- * @tc.number    : TC-038
- * @tc.name      : ReclaimManager_TC_038_ZeroDmaUsageCandidateFiltered
- * @tc.desc      : 整机管控场景 / 场景三·回收策略 / dmaUsage=0 的候选对凑缺口无贡献，不纳入回收
+ * @tc.name      : ReclaimManager_ReclaimToLack_038
+ * @tc.desc      : Candidate with zero DMA usage is filtered out
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_ZeroDmaUsageCandidateFiltered, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLack_038, TestSize.Level1)
 {
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 0);   // 计量为 0，回收它无贡献
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 100);
@@ -593,12 +579,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_038_ZeroDmaUsageCandidate
 }
 
 /**
- * @tc.number    : TC-039
- * @tc.name      : ReclaimManager_TC_039_AccumulateExactPartialSum
- * @tc.desc      : 整机管控场景 / 场景三·回收策略 / 累计释放量口径:候选按 dmaUsage 逐例累加
+ * @tc.name      : ReclaimManager_AccumulateMemory_039
+ * @tc.desc      : Accumulated free memory matches exact partial sum
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_039_AccumulateExactPartialSum, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulateMemory_039, TestSize.Level1)
 {
     // 候选侧 freed 累计口径 = 每个被回收候选的 dmaUsage 逐例相加。
     // 250 + 150 = 400 恰好满足 lack=400：应回收 250 和 150 两个，100 保留；
@@ -617,12 +602,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_039_AccumulateExactPartia
 }
 
 /**
- * @tc.number    : TC-039
- * @tc.name      : ReclaimManager_TC_039_AccumulateMultiInstancesSamePid
- * @tc.desc      : 整机管控场景 / 场景三·回收策略 / 同进程多个实例按实例逐例累加释放量
+ * @tc.name      : ReclaimManager_AccumulateMemory_039
+ * @tc.desc      : Memory accumulated across multiple instances of the same pid
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_TC_039_AccumulateMultiInstancesSamePid, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulateMemory_039, TestSize.Level1)
 {
     // 同一 pid 下两个实例各 100：lack=150 时单个不够，须累计 100+100=200 才停，两个都回收
     AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 100);
@@ -726,12 +710,11 @@ public:
 };
 
 /**
- * @tc.number    : TC-040
- * @tc.name      : ReclaimManager_TC_040_SecureHardwareDecoderIsCandidate
- * @tc.desc      : 整机管控场景 / 场景三·候选范围 / 安全硬解(DECODER_HARDWARE)可入候选
+ * @tc.name      : ReclaimManager_CandidateScope_040
+ * @tc.desc      : Secure hardware decoder is a reclaim candidate
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_040_SecureHardwareDecoderIsCandidate, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScope_040, TestSize.Level1)
 {
     // hwCap=3 -> 上水线 floor(3*0.9)=2、下水线 floor(3*0.8)=2
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(3)});
@@ -753,12 +736,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_040_SecureHardwareDecoderI
 }
 
 /**
- * @tc.number    : TC-040
- * @tc.name      : ReclaimManager_TC_040_TriggerProcessSelfExcluded
- * @tc.desc      : 整机管控场景 / 场景三·候选范围 / 触发进程自身实例不参与候选
+ * @tc.name      : ReclaimManager_CandidateScope_040
+ * @tc.desc      : Trigger process itself is excluded from candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_040_TriggerProcessSelfExcluded, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScope_040, TestSize.Level1)
 {
     // hwCap=2 -> 上水线 floor(2*0.9)=1、下水线 floor(2*0.8)=1
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)});
@@ -776,12 +758,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_040_TriggerProcessSelfExcl
 }
 
 /**
- * @tc.number    : TC-040
- * @tc.name      : ReclaimManager_TC_040_SoftwareAndEncoderExcluded
- * @tc.desc      : 整机管控场景 / 场景三·候选范围 / 软解、编码器实例不被纳入候选
+ * @tc.name      : ReclaimManager_CandidateScope_040
+ * @tc.desc      : Software decoders and encoders are excluded from candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_040_SoftwareAndEncoderExcluded, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScope_040, TestSize.Level1)
 {
     // hwCap=2 -> 上水线1、下水线1
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)});
@@ -804,12 +785,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_040_SoftwareAndEncoderExcl
 }
 
 /**
- * @tc.number    : TC-044
- * @tc.name      : ReclaimManager_TC_044_ReclaimedExcludedFromCandidate
- * @tc.desc      : 候选与兜底 / 候选·过滤规则 / 已回收(isReclaimed_=true)实例不再入选
+ * @tc.name      : ReclaimManager_ReclaimedExcluded_044
+ * @tc.desc      : Reclaimed instance is excluded from reclaim candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_044_ReclaimedExcludedFromCandidate, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcluded_044, TestSize.Level1)
 {
     // 业务代码口径：回收即 erase（ReclaimInstance -> DestroyStubObject），已回收实例不在 map 中，
     // SortReclaimCandidates 遍历不到，天然不再入选
@@ -832,12 +812,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_044_ReclaimedExcludedFromC
 }
 
 /**
- * @tc.number    : TC-044
- * @tc.name      : ReclaimManager_TC_044_ReclaimInstanceTwiceIdempotent
- * @tc.desc      : 候选与兜底 / 候选·过滤规则 / 同一实例重复回收幂等安全(isReclaimed_ CAS)
+ * @tc.name      : ReclaimManager_ReclaimedExcluded_044
+ * @tc.desc      : Reclaiming the same instance twice is idempotent
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_044_ReclaimInstanceTwiceIdempotent, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcluded_044, TestSize.Level1)
 {
     AddInstance(FIRST_TEST_INSTANCE_ID + 20, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
 
@@ -856,12 +835,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_044_ReclaimInstanceTwiceId
 }
 
 /**
- * @tc.number    : TC-046
- * @tc.name      : ReclaimManager_TC_046_SelectCandidateByDmaUsageDescending
- * @tc.desc      : 候选与兜底 / 候选·排序 / victim排序:adj数值大优先→value(memoryUsage)降序
+ * @tc.name      : ReclaimManager_CandidateSort_046
+ * @tc.desc      : Candidates sorted by DMA usage descending
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_046_SelectCandidateByDmaUsageDescending, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSort_046, TestSize.Level1)
 {
     // 以业务代码为准(SortReclaimCandidates):adj 尚未对接(仅 IsLowerPriority 占位恒 true),
     // 当前仅按 dmaUsage 降序取最大者。此处验证 value 降序选择
@@ -875,12 +853,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_046_SelectCandidateByDmaUs
 }
 
 /**
- * @tc.number    : TC-046
- * @tc.name      : ReclaimManager_TC_046_ReclaimTopNByDmaUsageDescending
- * @tc.desc      : 候选与兜底 / 候选·排序 / 按 dmaUsage 降序依次回收最大的前 N 个
+ * @tc.name      : ReclaimManager_CandidateSort_046
+ * @tc.desc      : Top-N candidates reclaimed by DMA usage descending
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_046_ReclaimTopNByDmaUsageDescending, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSort_046, TestSize.Level1)
 {
     // hwCap=3 -> 上水线 floor(3*0.9)=2、下水线 floor(3*0.8)=2
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(3)});
@@ -900,12 +877,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_046_ReclaimTopNByDmaUsageD
 // 注：TC-046 的"adj 数值大优先"依赖 L11 adj/AMS 接口(IsLowerPriority 当前恒 true)，未落地，暂不可测。
 
 /**
- * @tc.number    : TC-047
- * @tc.name      : ReclaimManager_TC_047_DmaUsageDynamicUpdateUsedInSort
- * @tc.desc      : 候选与兜底 / 候选·排序 / memoryUsage(dmaUsage)动态更新后参与排序
+ * @tc.name      : ReclaimManager_DynamicMemorySort_047
+ * @tc.desc      : Dynamically updated DMA usage participates in sorting
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_047_DmaUsageDynamicUpdateUsedInSort, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_DynamicMemorySort_047, TestSize.Level1)
 {
     // 以业务代码为准:候选排序读取 map 中 InstanceInfo.dmaUsage 的当前快照;
     // UpdateInstanceDmaUsage 锁内更新后,最新值参与排序
@@ -925,12 +901,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_047_DmaUsageDynamicUpdateU
 }
 
 /**
- * @tc.number    : TC-048
- * @tc.name      : ReclaimManager_TC_048_EmptyCandidateReturnsFalse
- * @tc.desc      : 候选与兜底 / 候选·空集 / 候选为空→返回false转AMS
+ * @tc.name      : ReclaimManager_EmptyCandidate_048
+ * @tc.desc      : Empty candidate set returns false and falls back to AMS
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_048_EmptyCandidateReturnsFalse, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidate_048, TestSize.Level1)
 {
     // 以业务代码为准:候选为空(实例全部属于触发进程自身,自身不入候选)时,
     // ReclaimLoop 候选阶段返回 false,随后进入 AMS 兜底(KillByPid,当前 L11 未落地恒返回 false),
@@ -949,12 +924,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_048_EmptyCandidateReturnsF
 }
 
 /**
- * @tc.number    : TC-048
- * @tc.name      : ReclaimManager_TC_048_NoCandidateInEmptyMap
- * @tc.desc      : 候选与兜底 / 候选·空集 / 整机无硬解实例时不触发回收
+ * @tc.name      : ReclaimManager_EmptyCandidate_048
+ * @tc.desc      : No candidate found in empty instance map
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_048_NoCandidateInEmptyMap, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidate_048, TestSize.Level1)
 {
     // 整机无任何实例:不超上水线(0 <= high),评估返回 false,不做回收
     ASSERT_EQ(0u, AVCodecServerManager::GetInstance().CountTotalHwDec());
@@ -963,12 +937,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_048_NoCandidateInEmptyMap,
 // 注：AMS 兜底(KillByPid)依赖 L11 adj/AMS 接口,当前恒返回 false,兜底查杀动作暂不可测。
 
 /**
- * @tc.number    : TC-059
- * @tc.name      : ReclaimManager_TC_059_CountSecureDecBySecureSuffix
- * @tc.desc      : 回收执行与生命周期 / 计数·口径 / CountSecureDec按.secure计数
+ * @tc.name      : ReclaimManager_CountSecureDec_059
+ * @tc.desc      : CountSecureDec counts secure decoders by .secure name suffix
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_059_CountSecureDecBySecureSuffix, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CountSecureDec_059, TestSize.Level1)
 {
     // 以业务代码为准:CountSecureDec 已删除(补91),安全解码实例计数由
     // GetActiveSecureDecoderPids 按 name 含 ".secure" 收集创建方 pid(同进程多实例按 pid 去重)
@@ -992,12 +965,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_059_CountSecureDecBySecure
 }
 
 /**
- * @tc.number    : TC-061
- * @tc.name      : ReclaimManager_TC_061_AtHighWatermarkNoTrigger
- * @tc.desc      : 边界值 / 边界·水位 / count 恰好等于上水线时不触发
+ * @tc.name      : ReclaimManager_HighWatermarkBoundary_061
+ * @tc.desc      : No trigger when count+1 equals the high watermark
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_061_AtHighWatermarkNoTrigger, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundary_061, TestSize.Level1)
 {
     // hwCap=10 -> 上水线 floor(10*0.9)=9、下水线 floor(10*0.8)=8
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(10)});
@@ -1012,12 +984,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_061_AtHighWatermarkNoTrigg
 }
 
 /**
- * @tc.number    : TC-061
- * @tc.name      : ReclaimManager_TC_061_OneOverHighWatermarkTriggers
- * @tc.desc      : 边界值 / 边界·水位 / count 超出上水线1个时触发回收
+ * @tc.name      : ReclaimManager_HighWatermarkBoundary_061
+ * @tc.desc      : One instance over the high watermark triggers reclaim
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_061_OneOverHighWatermarkTriggers, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundary_061, TestSize.Level1)
 {
     // hwCap=10 -> 上水线9、下水线8
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(10)});
@@ -1032,12 +1003,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_061_OneOverHighWatermarkTr
 }
 
 /**
- * @tc.number    : TC-062
- * @tc.name      : ReclaimManager_TC_062_EraseOnReclaimMapIsLiveSet
- * @tc.desc      : 性能长稳与回归 / stub·记账 / 回收即erase:map即真实存活集合,无僵尸stub
+ * @tc.name      : ReclaimManager_EraseOnReclaim_062
+ * @tc.desc      : Erase on reclaim: instance map is the live set, no zombie stub
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_TC_062_EraseOnReclaimMapIsLiveSet, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EraseOnReclaim_062, TestSize.Level1)
 {
     // 业务代码:ReclaimInstance 内同步 erase(ReclaimInstance -> DestroyStubObject),
     // codecStubMap_ 即真实存活集合,回收后 map 中无该 stub(无僵尸),计数无污染
@@ -1092,12 +1062,11 @@ public:
 };
 
 /**
- * @tc.number    : TC-056
- * @tc.name      : ReclaimManager_TC_056_StubSurvivesAfterEraseAndPersistentReclaim
- * @tc.desc      : 回收执行与生命周期 / stub·记账 / erase后stub对象存活,持续应答AV_ERR_RECLAIM
+ * @tc.name      : ReclaimManager_StubSurviveAfterErase_056
+ * @tc.desc      : Stub survives server-side erase and keeps answering AV_ERR_RECLAIM
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_TC_056_StubSurvivesAfterEraseAndPersistentReclaim, TestSize.Level1)
+HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_StubSurviveAfterErase_056, TestSize.Level1)
 {
     // 以业务代码为准：ReclaimInstance 内完成 Release + DestroyStubObject(出 map)，
     // 对象靠客户端 binder 引用存活，回收后各接口经 CHECK_RECLAIMED 持续应答 AVCS_ERR_RECLAIM
@@ -1143,12 +1112,11 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_TC_056_StubSurvivesAfterEraseAn
 }
 
 /**
- * @tc.number    : TC-057
- * @tc.name      : ReclaimManager_TC_057_LateDestroyStubIdempotent
- * @tc.desc      : 回收执行与生命周期 / stub·幂等 / 晚到DestroyStub:codecServer_==nullptr早退+map未命中no-op
+ * @tc.name      : ReclaimManager_LateDestroyStub_057
+ * @tc.desc      : Late DestroyStub is idempotent: null codecServer early-return and map miss no-op
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_TC_057_LateDestroyStubIdempotent, TestSize.Level1)
+HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_LateDestroyStub_057, TestSize.Level1)
 {
     // 以业务代码为准:DestroyStub 在 isReclaimed_/codecServer_==nullptr 时早退返回 OK(幂等);
     // DestroyStubObject 对已从 map 移除的对象 find 失败即 no-op

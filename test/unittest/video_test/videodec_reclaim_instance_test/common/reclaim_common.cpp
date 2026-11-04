@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+#include "reclaim_common.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -26,18 +27,19 @@
 #include <vector>
 #include <unistd.h>
 #include "codeclist_mock.h"
-#include "reclaim_common.h"
 #include "videodec_reclaim_sample.h"
 
 namespace OHOS {
 namespace MediaAVCodec {
-
 __attribute__((format(printf, 1, 2))) void AppendResult(const char *fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
     FILE *file = fopen(VICTIM_RESULT, "a");
-    if (file != nullptr) { vfprintf(file, fmt, args); fclose(file); }
+    if (file != nullptr) {
+        vfprintf(file, fmt, args);
+        fclose(file);
+    }
     va_end(args);
 }
 
@@ -62,7 +64,9 @@ void WriteScenarioResult(const ScenarioResult &scenarioResult)
 bool ParseScenarioResult(const std::string &raw, ScenarioResult &scenarioResult)
 {
     const char *line = strstr(raw.c_str(), RESULT_LINE_MARKER);
-    if (line == nullptr) { return false; }
+    if (line == nullptr) {
+        return false;
+    }
     char thread[16] = { 0 };
     unsigned long long userData = 0;
     const int32_t count = sscanf(line,
@@ -94,7 +98,9 @@ bool WaitFile(const char *path, int32_t timeoutMs)
 std::string ReadFile(const char *path)
 {
     FILE *file = fopen(path, "r");
-    if (file == nullptr) { return ""; }
+    if (file == nullptr) {
+        return "";
+    }
     std::string content;
     char buffer[256] = { 0 };
     while (fgets(buffer, sizeof(buffer), file) != nullptr) { content += buffer; }
@@ -102,13 +108,14 @@ std::string ReadFile(const char *path)
     return content;
 }
 
-ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario,
-    bool secondFlood)
+ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario, bool secondFlood)
 {
     ScenarioResult scenarioResult;
     auto abortRun = [&scenarioResult](int32_t err, int32_t bizCode, const std::string &message) {
         pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-        if (helperPid > 0) { kill(helperPid, SIGKILL); }
+        if (helperPid > 0) {
+            kill(helperPid, SIGKILL);
+        }
         unlink(VICTIM_READY);
         unlink(VICTIM_RESULT);
         unlink(VICTIM_CONTROL);
@@ -145,9 +152,6 @@ ScenarioResult RunReclaimScenario(const std::string &codecName, const std::strin
         return abortRun(SCENARIO_ERR_SETUP_TIMEOUT, AV_ERR_UNKNOWN, "helper setup timeout");
     }
 
-    // 灌硬解实例越上水线触发回收（helper回调写result首行）
-    // stopOnResult=false用于二次触发(TC-044)：不受result存在影响，无条件创建到上限，
-    // 确保第二次水位评估真实发生，验证已回收实例被过滤、回调不重复投递
     std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
     auto flood = [&codecName, &fillers](bool stopOnResult) {
         for (int32_t i = 0; i < TRIGGER_MAX_INSTANCES; ++i) {
@@ -161,18 +165,17 @@ ScenarioResult RunReclaimScenario(const std::string &codecName, const std::strin
     if (access(VICTIM_RESULT, F_OK) != 0 && !WaitFile(VICTIM_RESULT, RECLAIM_WAIT_MS)) {
         return abortRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN, "reclaim not triggered");
     }
-    if (secondFlood) {  // TC-044: 已回收实例应被过滤，二次触发不重复投递
+    if (secondFlood) {
         flood(false);
         FILE *control = fopen(VICTIM_CONTROL, "w");
         if (control != nullptr) { fclose(control); }
     }
 
-    // 等helper完成校验(结果行尾部DONE)并解析
     for (int32_t i = 0; i < VICTIM_DONE_TIMEOUT_MS; ++i) {
         ScenarioResult parsed;
         if (ParseScenarioResult(ReadFile(VICTIM_RESULT), parsed)) {
             pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-            if (helperPid > 0) { kill(helperPid, SIGKILL); }  // kill兜底(helper已自行退出)
+            if (helperPid > 0) { kill(helperPid, SIGKILL); }
             unlink(VICTIM_READY);
             unlink(VICTIM_RESULT);
             unlink(VICTIM_CONTROL);
@@ -225,8 +228,6 @@ ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t
         return abortRun(SCENARIO_ERR_SETUP_TIMEOUT, AV_ERR_UNKNOWN, "helper setup timeout");
     }
 
-    // helper已持有1个已订阅victim(整机数=1)。主进程填充high-2个使整机数=high-1,
-    // 再创建1个(边界实例)使整机数+1恰好==上水线
     std::vector<std::shared_ptr<VideoDecReclaimSample>> holders;
     auto createOne = [&codecName, &holders]() {
         auto instance = std::make_shared<VideoDecReclaimSample>();
@@ -240,16 +241,14 @@ ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t
                 "fill failed at " + std::to_string(holders.size()) + "/" + std::to_string(highWatermark - 2));
         }
     }
-    if (!createOne()) {  // 边界创建:整机数+1==high
+    if (!createOne()) {
         return abortRun(SCENARIO_ERR_FILL, AV_ERR_UNKNOWN, "boundary create failed");
     }
-    // 边界静置:严格大于才触发,此处不允许回收;窗口同时覆盖异步评估(TryEvaluateAsync)执行时间
     if (WaitFile(VICTIM_RESULT, BOUNDARY_NO_RECLAIM_GRACE_MS)) {
         return abortRun(SCENARIO_ERR_PREMATURE_RECLAIM, AV_ERR_UNKNOWN,
             "reclaimed at count == highWatermark");
     }
-    // 对照:再创建1个,整机数high+1>high应触发回收。异步评估按CAS去重(窗口内前序评估已结束),
-    // 逐次补创建兜底,确保至少一次评估发生在越线之后
+
     constexpr int32_t OVERFLOW_ATTEMPTS = 3;
     for (int32_t i = 0; i < OVERFLOW_ATTEMPTS && access(VICTIM_RESULT, F_OK) != 0; ++i) {
         if (!createOne()) { break; }
@@ -259,12 +258,11 @@ ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t
         return abortRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN, "reclaim not triggered over watermark");
     }
 
-    // 等helper完成basic场景校验(结果行尾部DONE)并解析
     for (int32_t i = 0; i < VICTIM_DONE_TIMEOUT_MS; ++i) {
         ScenarioResult parsed;
         if (ParseScenarioResult(ReadFile(VICTIM_RESULT), parsed)) {
             pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-            if (helperPid > 0) { kill(helperPid, SIGKILL); }  // kill兜底(helper已自行退出)
+            if (helperPid > 0) { kill(helperPid, SIGKILL); }
             unlink(VICTIM_READY);
             unlink(VICTIM_RESULT);
             unlink(VICTIM_CONTROL);
@@ -325,19 +323,22 @@ std::vector<int64_t> CollectLatencySamples(const std::function<int64_t()> &measu
     std::vector<int64_t> samples;
     for (int32_t i = 0; i < times; ++i) {
         int64_t us = measure();
-        if (us < 0) { break; }
+        if (us < 0) {
+            break;
+        }
         samples.push_back(us);
     }
     return samples;
 }
 
-std::vector<std::shared_ptr<VideoDecReclaimSample>> FillHwDecoders(const std::string &codecName,
-                                                                   int32_t maxCount)
+std::vector<std::shared_ptr<VideoDecReclaimSample>> FillHwDecoders(const std::string &codecName, int32_t maxCount)
 {
     std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
     for (int32_t i = 0; i < maxCount; ++i) {
         auto dec = std::make_shared<VideoDecReclaimSample>();
-        if (!dec->CreateByName(codecName)) { break; }
+        if (!dec->CreateByName(codecName)) {
+            break;
+        }
         fillers.push_back(dec);
     }
     if (!fillers.empty()) {
@@ -431,6 +432,5 @@ bool VideoDecReclaimTestBase::TriggerReclaim(std::vector<std::shared_ptr<VideoDe
 {
     return VideoDecReclaimSample::TriggerReclaimByCreatingInstances(codecName_, victims, TRIGGER_MAX_INSTANCES);
 }
-
 } // namespace MediaAVCodec
 } // namespace OHOS

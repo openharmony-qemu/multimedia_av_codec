@@ -229,7 +229,6 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
   resource_config_file = resource_configuration_file
 }
 
-# 服务端实例回收单元测试（水位/候选/重试/记账等），复用 vcodec_server_test 的服务端 mock 与 source_set
 videodec_reclaim_server_include_dirs = [
   "./",
   "./common",

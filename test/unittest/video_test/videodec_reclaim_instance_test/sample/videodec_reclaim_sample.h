@@ -63,8 +63,6 @@ public:
 
     bool IsValid() const;
 
-    // Trigger reclaim by creating instances until one of the victims is reclaimed.
-    // Returns true if a callback was received on any victim, false otherwise.
     static bool TriggerReclaimByCreatingInstances(const std::string &codecName,
                                                   std::vector<std::shared_ptr<VideoDecReclaimSample>> &victims,
                                                   int32_t maxInstances);
@@ -99,5 +97,4 @@ private:
 
 } // namespace MediaAVCodec
 } // namespace OHOS
-
 #endif // VIDEODEC_RECLAIM_SAMPLE_H
