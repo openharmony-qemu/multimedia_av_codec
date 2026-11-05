@@ -77,7 +77,7 @@ void SetupVictimCodec(const std::string &codecName)
 void FillBasicScenarioResult(const std::string &scenario, ScenarioResult &scenarioResult)
 {
     while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
-    if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
+    if (strcmp(scenario.c_str(), SCENARIO_TWOFLOOD) == 0) {
         for (int32_t i = 0; i < SECOND_FLOOD_WAIT_TIMES && access(VICTIM_CONTROL, F_OK) != 0; ++i) {
             usleep(SECOND_FLOOD_WAIT_MS * 1000);
         }
@@ -601,11 +601,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_DestroyChain_058, TestSize.Lev
 }
 
 /**
- * @tc.name      : VideoDecReclaim_CreateLatency_063
+ * @tc.name      : VideoDecReclaim_CreateLatencyBelow_063
  * @tc.desc      : Create latency below watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatency_063, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyBelow_063, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     std::vector<int64_t> samples =
@@ -615,11 +615,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatency_063, TestSize.Le
 }
 
 /**
- * @tc.name      : VideoDecReclaim_CreateLatency_063
+ * @tc.name      : VideoDecReclaim_CreateLatencyAt_063
  * @tc.desc      : Create latency at watermark including reclaim evaluation overhead
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatency_063, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyAt_063, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
@@ -630,11 +630,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatency_063, TestSize.Le
 }
 
 /**
- * @tc.name      : VideoDecReclaim_StartLatency_064
+ * @tc.name      : VideoDecReclaim_StartLatencyBelow_064
  * @tc.desc      : Start latency below DMA watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatency_064, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyBelow_064, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     std::vector<int64_t> samples =
@@ -644,11 +644,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatency_064, TestSize.Lev
 }
 
 /**
- * @tc.name      : VideoDecReclaim_StartLatency_064
+ * @tc.name      : VideoDecReclaim_StartLatencyAt_064
  * @tc.desc      : Start latency at DMA watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatency_064, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyAt_064, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
