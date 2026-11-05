@@ -157,7 +157,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_RegisterBeforePrepare_001, Te
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_InnerRegisterCallback_003, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
@@ -170,7 +170,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_InnerRegisterCallback_003, Te
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ReregisterAfterReclaim_007, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.register2) << reclaimScenario.message;
 }
 
@@ -212,7 +212,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_Reregister_009, TestSize.Leve
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiAfterReclaim_010, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.configure) << reclaimScenario.message;
     EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.prepare) << reclaimScenario.message;
     EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
@@ -234,7 +234,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiAfterReclaim_010, TestSize
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_HappensBefore_013, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_SLOWCB);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
     ASSERT_EQ(1, reclaimScenario.hb) << reclaimScenario.message;
 }
@@ -247,7 +247,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_HappensBefore_013, TestSize.L
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DispatchedNotExecuted_014, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_SLOWCB);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.startedBeforeApi) << reclaimScenario.message;
     ASSERT_EQ(0, reclaimScenario.finishedBeforeApi) << reclaimScenario.message;
     ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
@@ -261,7 +261,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DispatchedNotExecuted_014, Te
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiInCallback_015, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_DESTROYCB);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
 }
 
@@ -273,7 +273,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiInCallback_015, TestSize.L
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiAfterCallback_016, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.configure) << reclaimScenario.message;
     EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.prepare) << reclaimScenario.message;
     EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
@@ -306,7 +306,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_InnerRegisterInvalid_018, Tes
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ClosureContext_019, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
     ASSERT_EQ(CONTEXT_MARKER, reclaimScenario.contextMarker) << reclaimScenario.message;
 }
@@ -319,7 +319,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ClosureContext_019, TestSize.
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_IsReclaimedInCallback_020, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
     ASSERT_EQ(1, reclaimScenario.reclaimedInCallback) << reclaimScenario.message;
 }
@@ -332,7 +332,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_IsReclaimedInCallback_020, Te
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ReleaseInCallback_021, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_DESTROYCB);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
 }
 
@@ -344,7 +344,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ReleaseInCallback_021, TestSi
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateOverHighWatermark_022, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
 }
 
@@ -362,7 +362,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateAtHighWatermark_023, Te
     if (highWatermark < 2) { GTEST_SKIP() << "hwCap too small: " << hwCap; }
     auto reclaimScenario = RunReclaimBoundaryScenario(codecName_, highWatermark);
     if (reclaimScenario.err == SCENARIO_ERR_FILL) { GTEST_SKIP() << reclaimScenario.message; }
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
@@ -486,7 +486,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderLimit_034, TestS
 HWTEST_F(VideoDecReclaimInnerTest, ReclaimManager_ReclaimedExcluded_044, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_TWOFLOOD, true);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 
@@ -498,7 +498,7 @@ HWTEST_F(VideoDecReclaimInnerTest, ReclaimManager_ReclaimedExcluded_044, TestSiz
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DispatchThread_053, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(DISPATCH_THREAD_NAME, reclaimScenario.threadName) << reclaimScenario.message;
 }
 
@@ -510,7 +510,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DispatchThread_053, TestSize.
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CallbackOnce_054, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 
@@ -553,7 +553,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_UnreclaimedNoCallback_055, Te
 HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DestroyChain_058, TestSize.Level1)
 {
     auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_EQ(SCENARIO_OK, reclaimScenario.err) << reclaimScenario.message;
+    ASSERT_SCENARIO_OK(reclaimScenario);
     ASSERT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
 }
 

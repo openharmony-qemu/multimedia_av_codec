@@ -27,6 +27,7 @@
 #include <vector>
 #include <unistd.h>
 #include "codeclist_mock.h"
+#include "mem_mgr_client.h"
 #include "videodec_reclaim_sample.h"
 
 namespace OHOS {
@@ -131,13 +132,36 @@ ScenarioResult AbortScenarioRun(int32_t err, int32_t bizCode, const std::string 
     return scenarioResult;
 }
 
+bool CanReclaimVictimProcess(pid_t victimPid)
+{
+    std::vector<pid_t> pids = {getpid(), victimPid};
+    Memory::ProcessPriorityList result;
+    if (Memory::MemMgrClient::GetInstance().GetProcessPriority(pids, result) != 0) {
+        return false;
+    }
+    bool foundSelf = false;
+    bool foundVictim = false;
+    int32_t triggerPrio = 0;
+    int32_t victimPrio = 0;
+    for (const auto &item : result.GetList()) {
+        if (item.pid == getpid()) {
+            triggerPrio = item.prio;
+            foundSelf = true;
+        }
+        if (item.pid == victimPid) {
+            victimPrio = item.prio;
+            foundVictim = true;
+        }
+    }
+    return foundSelf && foundVictim && victimPrio > triggerPrio;
+}
+
 ScenarioErrCode StartVictimHelper(const std::string &codecName, const std::string &scenario)
 {
     unlink(VICTIM_READY);
     unlink(VICTIM_RESULT);
     unlink(VICTIM_CONTROL);
-    char selfPath[SELF_PATH_MAX_LEN] = { 0 };
-    setenv(ENV_CODEC_NAME, codecName.c_str(), 1);
+    char selfPath[SELF_PATH_MAX_LEN] = { 0 };    setenv(ENV_CODEC_NAME, codecName.c_str(), 1);
     setenv(ENV_SCENARIO, scenario.c_str(), 1);
     setenv(ENV_HELPER_MODE, "1", 1);
     if (readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1) <= 0) {
@@ -193,6 +217,11 @@ ScenarioResult RunReclaimScenario(const std::string &codecName, const std::strin
     if (err != SCENARIO_OK) {
         return AbortScenarioRun(err, bizCode, "victim helper setup failed");
     }
+    if (!CanReclaimVictimProcess(atoi(ReadFile(VICTIM_READY).c_str()))) {
+        return AbortScenarioRun(SCENARIO_ERR_PRIORITY, AV_ERR_UNKNOWN,
+            "victim process priority not lower than trigger process: reclaim trigger precondition "
+            "unsatisfiable in native process form (run as HAP)");
+    }
 
     std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
     auto flood = [&codecName, &fillers](bool stopOnResult) {
@@ -225,6 +254,11 @@ ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t
     err = WaitHelperReady(bizCode);
     if (err != SCENARIO_OK) {
         return AbortScenarioRun(err, bizCode, "victim helper setup failed");
+    }
+    if (!CanReclaimVictimProcess(atoi(ReadFile(VICTIM_READY).c_str()))) {
+        return AbortScenarioRun(SCENARIO_ERR_PRIORITY, AV_ERR_UNKNOWN,
+            "victim process priority not lower than trigger process: reclaim trigger precondition "
+            "unsatisfiable in native process form (run as HAP)");
     }
 
     std::vector<std::shared_ptr<VideoDecReclaimSample>> holders;

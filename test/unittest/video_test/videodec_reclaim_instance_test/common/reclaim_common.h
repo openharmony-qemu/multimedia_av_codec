@@ -92,7 +92,16 @@ enum ScenarioErrCode {
     SCENARIO_ERR_NO_DONE = -6,
     SCENARIO_ERR_PREMATURE_RECLAIM = -7,
     SCENARIO_ERR_FILL = -8,
+    SCENARIO_ERR_PRIORITY = -9,
 };
+
+#define ASSERT_SCENARIO_OK(scenario)                                           \
+    do {                                                                       \
+        if ((scenario).err == SCENARIO_ERR_PRIORITY) {                         \
+            GTEST_SKIP() << (scenario).message;                                \
+        }                                                                      \
+        ASSERT_EQ(SCENARIO_OK, (scenario).err) << (scenario).message;          \
+    } while (0)
 
 struct ScenarioResult {
     int32_t err = SCENARIO_OK;
