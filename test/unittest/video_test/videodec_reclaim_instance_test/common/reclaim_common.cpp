@@ -31,6 +31,14 @@
 
 namespace OHOS {
 namespace MediaAVCodec {
+constexpr int32_t RECLAIM_WAIT_MS = 3000;
+constexpr int32_t BOUNDARY_NO_RECLAIM_GRACE_MS = 500;
+constexpr int32_t VICTIM_SETUP_TIMEOUT_MS = 10000;
+constexpr int32_t VICTIM_DONE_TIMEOUT_MS = 15000;
+constexpr int32_t OVERFLOW_ATTEMPTS = 3;
+constexpr int32_t SELF_PATH_MAX_LEN = 4096;
+constexpr const char *RESULT_LINE_MARKER = "RESULT";
+
 __attribute__((format(printf, 1, 2))) void AppendResult(const char *fmt, ...)
 {
     va_list args;
@@ -67,7 +75,7 @@ bool ParseScenarioResult(const std::string &raw, ScenarioResult &scenarioResult)
     if (line == nullptr) {
         return false;
     }
-    char thread[16] = { 0 };
+    char thread[THREAD_NAME_LEN] = { 0 };
     unsigned long long userData = 0;
     const int32_t count = sscanf(line,
         "RESULT reclaimed=%d userData=%llu count=%d thread=%15s contextMarker=%d reclaimedInCb=%d"
@@ -107,49 +115,83 @@ std::string ReadFile(const char *path)
     fclose(file);
     return content;
 }
-
-ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario, bool secondFlood)
+ScenarioResult AbortScenarioRun(int32_t err, int32_t bizCode, const std::string &message)
 {
     ScenarioResult scenarioResult;
-    auto abortRun = [&scenarioResult](int32_t err, int32_t bizCode, const std::string &message) {
-        pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-        if (helperPid > 0) {
-            kill(helperPid, SIGKILL);
-        }
-        unlink(VICTIM_READY);
-        unlink(VICTIM_RESULT);
-        unlink(VICTIM_CONTROL);
-        scenarioResult.err = err;
-        scenarioResult.bizCode = bizCode;
-        scenarioResult.message = message;
-        return scenarioResult;
-    };
+    pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
+    if (helperPid > 0) {
+        kill(helperPid, SIGKILL);
+    }
     unlink(VICTIM_READY);
     unlink(VICTIM_RESULT);
     unlink(VICTIM_CONTROL);
-    char selfPath[4096] = { 0 };
+    scenarioResult.err = err;
+    scenarioResult.bizCode = bizCode;
+    scenarioResult.message = message;
+    return scenarioResult;
+}
+
+ScenarioErrCode StartVictimHelper(const std::string &codecName, const std::string &scenario)
+{
+    unlink(VICTIM_READY);
+    unlink(VICTIM_RESULT);
+    unlink(VICTIM_CONTROL);
+    char selfPath[SELF_PATH_MAX_LEN] = { 0 };
     setenv(ENV_CODEC_NAME, codecName.c_str(), 1);
     setenv(ENV_SCENARIO, scenario.c_str(), 1);
     setenv(ENV_HELPER_MODE, "1", 1);
     if (readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1) <= 0) {
-        return abortRun(SCENARIO_ERR_READLINK, AV_ERR_UNKNOWN, "readlink failed");
+        return SCENARIO_ERR_READLINK;
     }
     std::string cmd = std::string(selfPath) + " > /dev/null 2>&1 &";
     if (system(cmd.c_str()) != 0) {
-        return abortRun(SCENARIO_ERR_START_HELPER, AV_ERR_UNKNOWN, "start helper failed");
+        return SCENARIO_ERR_START_HELPER;
     }
+    return SCENARIO_OK;
+}
 
+ScenarioErrCode WaitHelperReady(int32_t &bizCode)
+{
     for (int32_t i = 0; i < VICTIM_SETUP_TIMEOUT_MS && access(VICTIM_READY, F_OK) != 0; ++i) {
         std::string early = ReadFile(VICTIM_RESULT);
         if (early.find(HELPER_FAIL_MARKER) != std::string::npos) {
-            int32_t bizCode = AV_ERR_UNKNOWN;
             (void)sscanf(early.c_str(), "register_failed=%d", &bizCode);
-            return abortRun(SCENARIO_ERR_REGISTER, bizCode, "helper register failed");
+            return SCENARIO_ERR_REGISTER;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (access(VICTIM_READY, F_OK) != 0) {
-        return abortRun(SCENARIO_ERR_SETUP_TIMEOUT, AV_ERR_UNKNOWN, "helper setup timeout");
+    return access(VICTIM_READY, F_OK) == 0 ? SCENARIO_OK : SCENARIO_ERR_SETUP_TIMEOUT;
+}
+
+ScenarioResult WaitVictimDone()
+{
+    for (int32_t i = 0; i < VICTIM_DONE_TIMEOUT_MS; ++i) {
+        ScenarioResult parsed;
+        if (ParseScenarioResult(ReadFile(VICTIM_RESULT), parsed)) {
+            pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
+            if (helperPid > 0) {
+                kill(helperPid, SIGKILL);
+            }
+            unlink(VICTIM_READY);
+            unlink(VICTIM_RESULT);
+            unlink(VICTIM_CONTROL);
+            return parsed;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return AbortScenarioRun(SCENARIO_ERR_NO_DONE, AV_ERR_UNKNOWN, "no DONE: " + ReadFile(VICTIM_RESULT));
+}
+
+ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario, bool secondFlood)
+{
+    ScenarioErrCode err = StartVictimHelper(codecName, scenario);
+    if (err != SCENARIO_OK) {
+        return AbortScenarioRun(err, AV_ERR_UNKNOWN, "start victim helper failed");
+    }
+    int32_t bizCode = AV_ERR_UNKNOWN;
+    err = WaitHelperReady(bizCode);
+    if (err != SCENARIO_OK) {
+        return AbortScenarioRun(err, bizCode, "victim helper setup failed");
     }
 
     std::vector<std::shared_ptr<VideoDecReclaimSample>> fillers;
@@ -163,69 +205,26 @@ ScenarioResult RunReclaimScenario(const std::string &codecName, const std::strin
     };
     flood(true);
     if (access(VICTIM_RESULT, F_OK) != 0 && !WaitFile(VICTIM_RESULT, RECLAIM_WAIT_MS)) {
-        return abortRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN, "reclaim not triggered");
+        return AbortScenarioRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN, "reclaim not triggered");
     }
     if (secondFlood) {
         flood(false);
         FILE *control = fopen(VICTIM_CONTROL, "w");
         if (control != nullptr) { fclose(control); }
     }
-
-    for (int32_t i = 0; i < VICTIM_DONE_TIMEOUT_MS; ++i) {
-        ScenarioResult parsed;
-        if (ParseScenarioResult(ReadFile(VICTIM_RESULT), parsed)) {
-            pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-            if (helperPid > 0) { kill(helperPid, SIGKILL); }
-            unlink(VICTIM_READY);
-            unlink(VICTIM_RESULT);
-            unlink(VICTIM_CONTROL);
-            return parsed;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return abortRun(SCENARIO_ERR_NO_DONE, AV_ERR_UNKNOWN, "no DONE: " + ReadFile(VICTIM_RESULT));
+    return WaitVictimDone();
 }
 
 ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t highWatermark)
 {
-    ScenarioResult scenarioResult;
-    auto abortRun = [&scenarioResult](int32_t err, int32_t bizCode, const std::string &message) {
-        pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-        if (helperPid > 0) { kill(helperPid, SIGKILL); }
-        unlink(VICTIM_READY);
-        unlink(VICTIM_RESULT);
-        unlink(VICTIM_CONTROL);
-        scenarioResult.err = err;
-        scenarioResult.bizCode = bizCode;
-        scenarioResult.message = message;
-        return scenarioResult;
-    };
-    unlink(VICTIM_READY);
-    unlink(VICTIM_RESULT);
-    unlink(VICTIM_CONTROL);
-    char selfPath[4096] = { 0 };
-    setenv(ENV_CODEC_NAME, codecName.c_str(), 1);
-    setenv(ENV_SCENARIO, SCENARIO_BASIC, 1);
-    setenv(ENV_HELPER_MODE, "1", 1);
-    if (readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1) <= 0) {
-        return abortRun(SCENARIO_ERR_READLINK, AV_ERR_UNKNOWN, "readlink failed");
+    ScenarioErrCode err = StartVictimHelper(codecName, SCENARIO_BASIC);
+    if (err != SCENARIO_OK) {
+        return AbortScenarioRun(err, AV_ERR_UNKNOWN, "start victim helper failed");
     }
-    std::string cmd = std::string(selfPath) + " > /dev/null 2>&1 &";
-    if (system(cmd.c_str()) != 0) {
-        return abortRun(SCENARIO_ERR_START_HELPER, AV_ERR_UNKNOWN, "start helper failed");
-    }
-
-    for (int32_t i = 0; i < VICTIM_SETUP_TIMEOUT_MS && access(VICTIM_READY, F_OK) != 0; ++i) {
-        std::string early = ReadFile(VICTIM_RESULT);
-        if (early.find(HELPER_FAIL_MARKER) != std::string::npos) {
-            int32_t bizCode = AV_ERR_UNKNOWN;
-            (void)sscanf(early.c_str(), "register_failed=%d", &bizCode);
-            return abortRun(SCENARIO_ERR_REGISTER, bizCode, "helper register failed");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    if (access(VICTIM_READY, F_OK) != 0) {
-        return abortRun(SCENARIO_ERR_SETUP_TIMEOUT, AV_ERR_UNKNOWN, "helper setup timeout");
+    int32_t bizCode = AV_ERR_UNKNOWN;
+    err = WaitHelperReady(bizCode);
+    if (err != SCENARIO_OK) {
+        return AbortScenarioRun(err, bizCode, "victim helper setup failed");
     }
 
     std::vector<std::shared_ptr<VideoDecReclaimSample>> holders;
@@ -237,42 +236,28 @@ ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t
     };
     for (uint32_t i = 0; i + 2 < highWatermark; ++i) {
         if (!createOne()) {
-            return abortRun(SCENARIO_ERR_FILL, AV_ERR_UNKNOWN,
+            return AbortScenarioRun(SCENARIO_ERR_FILL, AV_ERR_UNKNOWN,
                 "fill failed at " + std::to_string(holders.size()) + "/" + std::to_string(highWatermark - 2));
         }
     }
     if (!createOne()) {
-        return abortRun(SCENARIO_ERR_FILL, AV_ERR_UNKNOWN, "boundary create failed");
+        return AbortScenarioRun(SCENARIO_ERR_FILL, AV_ERR_UNKNOWN, "boundary create failed");
     }
     if (WaitFile(VICTIM_RESULT, BOUNDARY_NO_RECLAIM_GRACE_MS)) {
-        return abortRun(SCENARIO_ERR_PREMATURE_RECLAIM, AV_ERR_UNKNOWN,
+        return AbortScenarioRun(SCENARIO_ERR_PREMATURE_RECLAIM, AV_ERR_UNKNOWN,
             "reclaimed at count == highWatermark");
     }
 
-    constexpr int32_t OVERFLOW_ATTEMPTS = 3;
     for (int32_t i = 0; i < OVERFLOW_ATTEMPTS && access(VICTIM_RESULT, F_OK) != 0; ++i) {
         if (!createOne()) { break; }
         if (WaitFile(VICTIM_RESULT, RECLAIM_WAIT_MS)) { break; }
     }
     if (access(VICTIM_RESULT, F_OK) != 0 && !WaitFile(VICTIM_RESULT, RECLAIM_WAIT_MS)) {
-        return abortRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN, "reclaim not triggered over watermark");
+        return AbortScenarioRun(SCENARIO_ERR_NOT_TRIGGERED, AV_ERR_UNKNOWN,
+            "reclaim not triggered over watermark");
     }
-
-    for (int32_t i = 0; i < VICTIM_DONE_TIMEOUT_MS; ++i) {
-        ScenarioResult parsed;
-        if (ParseScenarioResult(ReadFile(VICTIM_RESULT), parsed)) {
-            pid_t helperPid = atoi(ReadFile(VICTIM_READY).c_str());
-            if (helperPid > 0) { kill(helperPid, SIGKILL); }
-            unlink(VICTIM_READY);
-            unlink(VICTIM_RESULT);
-            unlink(VICTIM_CONTROL);
-            return parsed;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return abortRun(SCENARIO_ERR_NO_DONE, AV_ERR_UNKNOWN, "no DONE: " + ReadFile(VICTIM_RESULT));
+    return WaitVictimDone();
 }
-
 void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples)
 {
     if (samples.empty()) {

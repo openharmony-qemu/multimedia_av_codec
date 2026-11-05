@@ -19,6 +19,7 @@ using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
 namespace {
+constexpr int32_t CONTEXT_MARKER = 0x5A;
 std::shared_ptr<VideoDecReclaimSample> g_helperSample = nullptr;
 std::atomic<int32_t> g_cbCount { 0 };
 std::atomic<bool> g_cbStarted { false };
@@ -37,13 +38,13 @@ void OnHelperReclaim()
     if (g_helperSample != nullptr) {
         g_reclaimedInCallback.store(g_helperSample->IsReclaimed() ? 1 : 0);
     }
-    char threadName[16] = { 0 };
+    char threadName[THREAD_NAME_LEN] = { 0 };
     pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
     g_cbThreadName = threadName;
     FILE *file = fopen(VICTIM_RESULT, "w");
     if (file != nullptr) { fprintf(file, "reclaimed=1\n"); fclose(file); }
     if (scenario != nullptr && strcmp(scenario, SCENARIO_SLOWCB) == 0) {
-        usleep(500 * 1000);
+        usleep(SLOWCB_DELAY_MS * 1000);
     } else if (scenario != nullptr && strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
         if (g_helperSample != nullptr) {
             g_destroyInCallback.store(g_helperSample->Release());
@@ -53,9 +54,8 @@ void OnHelperReclaim()
     g_cbFinished.store(true);
 }
 
-void RunVictimChild(const std::string &codecName)
+void SetupVictimSample(const std::string &codecName)
 {
-    const char *scenario = getenv(ENV_SCENARIO) != nullptr ? getenv(ENV_SCENARIO) : SCENARIO_BASIC;
     unlink(VICTIM_READY);
     unlink(VICTIM_RESULT);
     unlink(VICTIM_CONTROL);
@@ -71,7 +71,41 @@ void RunVictimChild(const std::string &codecName)
     }
     FILE *ready = fopen(VICTIM_READY, "w");
     if (ready != nullptr) { fprintf(ready, "%d", getpid()); fclose(ready); }
-    for (int32_t i = 0; i < 12000 && access(VICTIM_RESULT, F_OK) != 0; ++i) { usleep(10 * 1000); }
+}
+
+void FillBasicScenarioResult(const std::string &scenario, ScenarioResult &scenarioResult)
+{
+    while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
+    if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
+        for (int32_t i = 0; i < SECOND_FLOOD_WAIT_TIMES && access(VICTIM_CONTROL, F_OK) != 0; ++i) {
+            usleep(SECOND_FLOOD_WAIT_MS * 1000);
+        }
+        usleep(SECOND_FLOOD_SETTLE_MS * 1000);
+    } else {
+        usleep(RECLAIM_SETTLE_MS * 1000);
+    }
+    scenarioResult.cbCount = g_cbCount.load();
+    auto format = FormatMockFactory::CreateFormat();
+    scenarioResult.register2 = g_helperSample->RegisterReclaimCallback([]() {});
+    scenarioResult.configure = g_helperSample->Configure();
+    scenarioResult.prepare = g_helperSample->Prepare();
+    scenarioResult.start = g_helperSample->Start();
+    scenarioResult.stop = g_helperSample->Stop();
+    scenarioResult.flush = g_helperSample->Flush();
+    scenarioResult.reset = g_helperSample->Reset();
+    scenarioResult.setparam = g_helperSample->GetDecSample()->SetParameter(format);
+    scenarioResult.push = g_helperSample->GetDecSample()->PushInputBuffer(0);
+    scenarioResult.render = g_helperSample->GetDecSample()->RenderOutputBuffer(0);
+    scenarioResult.free = g_helperSample->GetDecSample()->FreeOutputBuffer(0);
+}
+
+void RunVictimChild(const std::string &codecName)
+{
+    const char *scenario = getenv(ENV_SCENARIO) != nullptr ? getenv(ENV_SCENARIO) : SCENARIO_BASIC;
+    SetupVictimSample(codecName);
+    for (int32_t i = 0; i < VICTIM_RECLAIM_POLL_TIMES && access(VICTIM_RESULT, F_OK) != 0; ++i) {
+        usleep(VICTIM_RECLAIM_POLL_MS * 1000);
+    }
     if (access(VICTIM_RESULT, F_OK) != 0) { _exit(2); }
 
     ScenarioResult scenarioResult;
@@ -81,38 +115,19 @@ void RunVictimChild(const std::string &codecName)
     scenarioResult.contextMarker = g_contextMarker.load();
     scenarioResult.reclaimedInCallback = g_reclaimedInCallback.load();
     if (strcmp(scenario, SCENARIO_SLOWCB) == 0) {
-        while (!g_cbStarted.load()) { usleep(1000); }
+        while (!g_cbStarted.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
         scenarioResult.startedBeforeApi = 1;
         scenarioResult.finishedBeforeApi = g_cbFinished.load() ? 1 : 0;
         scenarioResult.start = g_helperSample->Start();
         scenarioResult.hb = g_cbStarted.load() ? 1 : 0;
-        while (!g_cbFinished.load()) { usleep(1000); }
+        while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
     } else if (strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
-        while (!g_cbFinished.load()) { usleep(1000); }
+        while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
         scenarioResult.releaseInCallback = g_destroyInCallback.load();
     } else {
-        while (!g_cbFinished.load()) { usleep(1000); }
-        if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
-            for (int32_t i = 0; i < 100 && access(VICTIM_CONTROL, F_OK) != 0; ++i) { usleep(100 * 1000); }
-            usleep(500 * 1000);
-        } else {
-            usleep(200 * 1000);
-        }
-        scenarioResult.cbCount = g_cbCount.load();
-        auto format = FormatMockFactory::CreateFormat();
-        scenarioResult.register2 = g_helperSample->RegisterReclaimCallback([]() {});
-        scenarioResult.configure = g_helperSample->Configure();
-        scenarioResult.prepare = g_helperSample->Prepare();
-        scenarioResult.start = g_helperSample->Start();
-        scenarioResult.stop = g_helperSample->Stop();
-        scenarioResult.flush = g_helperSample->Flush();
-        scenarioResult.reset = g_helperSample->Reset();
-        scenarioResult.setparam = g_helperSample->GetDecSample()->SetParameter(format);
-        scenarioResult.push = g_helperSample->GetDecSample()->PushInputBuffer(0);
-        scenarioResult.render = g_helperSample->GetDecSample()->RenderOutputBuffer(0);
-        scenarioResult.free = g_helperSample->GetDecSample()->FreeOutputBuffer(0);
+        FillBasicScenarioResult(scenario, scenarioResult);
     }
-    if (strcmp(scenario, SCENARIO_DESTROYCB) != 0) {  // destroycb已在回调内Release
+    if (strcmp(scenario, SCENARIO_DESTROYCB) != 0) {
         scenarioResult.release1 = g_helperSample->Release();
     }
     WriteScenarioResult(scenarioResult);
@@ -371,7 +386,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SoftwareCreateNoReclaim_024, 
         ASSERT_FALSE(dec->IsReclaimed());
         swInstances.push_back(dec);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(SHORT_SETTLE_MS));
     for (const auto &dec : swInstances) {
         ASSERT_FALSE(dec->IsReclaimed());
     }
@@ -526,7 +541,7 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_UnreclaimedNoCallback_055, Te
     ASSERT_EQ(AV_ERR_OK, victim->Release());
     ASSERT_FALSE(invoked.load());
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(SHORT_SETTLE_MS));
     ASSERT_FALSE(invoked.load());
 }
 

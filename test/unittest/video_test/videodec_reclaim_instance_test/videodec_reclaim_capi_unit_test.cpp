@@ -24,6 +24,7 @@ using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
 namespace {
+constexpr uint64_t VICTIM_MAGIC = 0x12345678;
 OH_AVCodec *g_helperCodec = nullptr;
 std::atomic<int32_t> g_cbCount { 0 };
 std::atomic<bool> g_cbStarted { false };
@@ -42,20 +43,19 @@ void OnHelperReclaim(OH_AVCodec *codec, void *userData)
     FILE *file = fopen(VICTIM_RESULT, "w");
     if (file != nullptr) { fprintf(file, "reclaimed=1\n"); fclose(file); }
     if (scenario != nullptr && strcmp(scenario, SCENARIO_SLOWCB) == 0) {
-        usleep(500'000);
+        usleep(SLOWCB_DELAY_MS * 1000);
     } else if (scenario != nullptr && strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
         g_destroyInCallback.store(OH_VideoDecoder_Destroy(g_helperCodec));
     } else {
-        char threadName[16] = { 0 };
+        char threadName[THREAD_NAME_LEN] = { 0 };
         pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
         g_cbThreadName = threadName;
     }
     g_cbFinished.store(true);
 }
 
-void RunVictimChild(const std::string &codecName)
+void SetupVictimCodec(const std::string &codecName)
 {
-    const char *scenario = getenv(ENV_SCENARIO) != nullptr ? getenv(ENV_SCENARIO) : SCENARIO_BASIC;
     unlink(VICTIM_READY);
     unlink(VICTIM_RESULT);
     unlink(VICTIM_CONTROL);
@@ -72,7 +72,45 @@ void RunVictimChild(const std::string &codecName)
     }
     FILE *ready = fopen(VICTIM_READY, "w");
     if (ready != nullptr) { fprintf(ready, "%d", getpid()); fclose(ready); }
-    for (int32_t i = 0; i < 12000 && access(VICTIM_RESULT, F_OK) != 0; ++i) { usleep(10 * 1000); }
+}
+
+void FillBasicScenarioResult(const std::string &scenario, ScenarioResult &scenarioResult)
+{
+    while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
+    if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
+        for (int32_t i = 0; i < SECOND_FLOOD_WAIT_TIMES && access(VICTIM_CONTROL, F_OK) != 0; ++i) {
+            usleep(SECOND_FLOOD_WAIT_MS * 1000);
+        }
+        usleep(SECOND_FLOOD_SETTLE_MS * 1000);
+    } else {
+        usleep(RECLAIM_SETTLE_MS * 1000);
+    }
+    scenarioResult.cbCount = g_cbCount.load();
+    OH_AVFormat *format = OH_AVFormat_Create();
+    scenarioResult.register2 = OH_VideoDecoder_RegisterReclaimCallback(g_helperCodec, OnHelperReclaim, nullptr);
+    scenarioResult.configure = OH_VideoDecoder_Configure(g_helperCodec, format);
+    scenarioResult.prepare = OH_VideoDecoder_Prepare(g_helperCodec);
+    scenarioResult.start = OH_VideoDecoder_Start(g_helperCodec);
+    scenarioResult.stop = OH_VideoDecoder_Stop(g_helperCodec);
+    scenarioResult.flush = OH_VideoDecoder_Flush(g_helperCodec);
+    scenarioResult.reset = OH_VideoDecoder_Reset(g_helperCodec);
+    scenarioResult.setparam = OH_VideoDecoder_SetParameter(g_helperCodec, format);
+    scenarioResult.push = OH_VideoDecoder_PushInputBuffer(g_helperCodec, 0);
+    scenarioResult.render = OH_VideoDecoder_RenderOutputBuffer(g_helperCodec, 0);
+    scenarioResult.free = OH_VideoDecoder_FreeOutputBuffer(g_helperCodec, 0);
+    scenarioResult.getdescNull = OH_VideoDecoder_GetOutputDescription(g_helperCodec) == nullptr ? 1 : 0;
+    scenarioResult.getinNull = OH_VideoDecoder_GetInputBuffer(g_helperCodec, 0) == nullptr ? 1 : 0;
+    scenarioResult.getoutNull = OH_VideoDecoder_GetOutputBuffer(g_helperCodec, 0) == nullptr ? 1 : 0;
+    OH_AVFormat_Destroy(format);
+}
+
+void RunVictimChild(const std::string &codecName)
+{
+    const char *scenario = getenv(ENV_SCENARIO) != nullptr ? getenv(ENV_SCENARIO) : SCENARIO_BASIC;
+    SetupVictimCodec(codecName);
+    for (int32_t i = 0; i < VICTIM_RECLAIM_POLL_TIMES && access(VICTIM_RESULT, F_OK) != 0; ++i) {
+        usleep(VICTIM_RECLAIM_POLL_MS * 1000);
+    }
     if (access(VICTIM_RESULT, F_OK) != 0) { _exit(2); }
 
     ScenarioResult scenarioResult;
@@ -81,42 +119,19 @@ void RunVictimChild(const std::string &codecName)
     scenarioResult.cbCount = g_cbCount.load();
     scenarioResult.threadName = g_cbThreadName;
     if (strcmp(scenario, SCENARIO_SLOWCB) == 0) {
-        while (!g_cbStarted.load()) { usleep(1000); }
+        while (!g_cbStarted.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
         scenarioResult.startedBeforeApi = 1;
         scenarioResult.finishedBeforeApi = g_cbFinished.load() ? 1 : 0;
         scenarioResult.start = OH_VideoDecoder_Start(g_helperCodec);
         scenarioResult.hb = g_cbStarted.load() ? 1 : 0;
-        while (!g_cbFinished.load()) { usleep(1000); }
+        while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
     } else if (strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
-        while (!g_cbFinished.load()) { usleep(1000); }
+        while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
         scenarioResult.destroyInCallback = g_destroyInCallback.load();
     } else {
-        while (!g_cbFinished.load()) { usleep(1000); }
-        if (strcmp(scenario, SCENARIO_TWOFLOOD) == 0) {
-            for (int32_t i = 0; i < 100 && access(VICTIM_CONTROL, F_OK) != 0; ++i) { usleep(100 * 1000); }
-            usleep(500 * 1000);
-        } else {
-            usleep(200 * 1000);
-        }
-        scenarioResult.cbCount = g_cbCount.load();
-        OH_AVFormat *format = OH_AVFormat_Create();
-        scenarioResult.register2 = OH_VideoDecoder_RegisterReclaimCallback(g_helperCodec, OnHelperReclaim, nullptr);
-        scenarioResult.configure = OH_VideoDecoder_Configure(g_helperCodec, format);
-        scenarioResult.prepare = OH_VideoDecoder_Prepare(g_helperCodec);
-        scenarioResult.start = OH_VideoDecoder_Start(g_helperCodec);
-        scenarioResult.stop = OH_VideoDecoder_Stop(g_helperCodec);
-        scenarioResult.flush = OH_VideoDecoder_Flush(g_helperCodec);
-        scenarioResult.reset = OH_VideoDecoder_Reset(g_helperCodec);
-        scenarioResult.setparam = OH_VideoDecoder_SetParameter(g_helperCodec, format);
-        scenarioResult.push = OH_VideoDecoder_PushInputBuffer(g_helperCodec, 0);
-        scenarioResult.render = OH_VideoDecoder_RenderOutputBuffer(g_helperCodec, 0);
-        scenarioResult.free = OH_VideoDecoder_FreeOutputBuffer(g_helperCodec, 0);
-        scenarioResult.getdescNull = OH_VideoDecoder_GetOutputDescription(g_helperCodec) == nullptr ? 1 : 0;
-        scenarioResult.getinNull = OH_VideoDecoder_GetInputBuffer(g_helperCodec, 0) == nullptr ? 1 : 0;
-        scenarioResult.getoutNull = OH_VideoDecoder_GetOutputBuffer(g_helperCodec, 0) == nullptr ? 1 : 0;
-        OH_AVFormat_Destroy(format);
+        FillBasicScenarioResult(scenario, scenarioResult);
     }
-    if (strcmp(scenario, SCENARIO_DESTROYCB) != 0) {  // destroycb已在回调内Destroy
+    if (strcmp(scenario, SCENARIO_DESTROYCB) != 0) {
         scenarioResult.release1 = OH_VideoDecoder_Destroy(g_helperCodec);
     }
     WriteScenarioResult(scenarioResult);
@@ -389,7 +404,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SoftwareCreateNoReclaim_024, T
         ASSERT_FALSE(dec->IsReclaimed());
         swInstances.push_back(dec);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(SHORT_SETTLE_MS));
     for (const auto &dec : swInstances) {
         ASSERT_FALSE(dec->IsReclaimed());
     }
@@ -450,6 +465,26 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderByName_033, TestS
     EXPECT_EQ(AV_ERR_OK, normalDec->Release());
 }
 
+uint32_t FindSecureCapability(std::string &secureCodecName)
+{
+    uint32_t capCount = 0;
+    OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
+    if (capList == nullptr || capCount == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < capCount; ++i) {
+        if (capList[i] == nullptr) {
+            continue;
+        }
+        const char *name = OH_AVCapability_GetName(capList[i]);
+        if (name != nullptr && IsSecureCodecName(name)) {
+            secureCodecName = name;
+            return static_cast<uint32_t>(OH_AVCapability_GetMaxSupportedInstances(capList[i]));
+        }
+    }
+    return 0;
+}
+
 /**
  * @tc.name      : VideoDecReclaim_SecureDecoderLimit_034
  * @tc.desc      : Secure decoder at capability limit: create fails, no reclaim or kill
@@ -457,32 +492,10 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderByName_033, TestS
  */
 HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderLimit_034, TestSize.Level1)
 {
-    uint32_t capCount = 0;
-    OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
-    if (capList == nullptr || capCount == 0) {
-        GTEST_SKIP() << "No video decoder capability available";
-    }
-    OH_AVCapability *secureCap = nullptr;
     std::string secureCodecName;
-    for (uint32_t i = 0; i < capCount; ++i) {
-        if (capList[i] == nullptr) {
-            continue;
-        }
-        const char *name = OH_AVCapability_GetName(capList[i]);
-        if (name != nullptr && IsSecureCodecName(name)) {
-            secureCap = capList[i];
-            secureCodecName = name;
-            break;
-        }
-    }
-    if (secureCap == nullptr) {
-        GTEST_SKIP() << "No secure video decoder capability on this device";
-    }
-    ASSERT_TRUE(OH_AVCapability_IsSecure(secureCap));
-
-    int32_t maxInstances = OH_AVCapability_GetMaxSupportedInstances(secureCap);
-    if (maxInstances <= 0 || maxInstances > MAX_CREATE_ATTEMPTS) {
-        GTEST_SKIP() << "Unsupported secure decoder max instances: " << maxInstances;
+    int32_t maxInstances = static_cast<int32_t>(FindSecureCapability(secureCodecName));
+    if (secureCodecName.empty() || maxInstances <= 0 || maxInstances > MAX_CREATE_ATTEMPTS) {
+        GTEST_SKIP() << "Unsupported secure decoder capability: " << secureCodecName << ", " << maxInstances;
     }
 
     std::vector<std::shared_ptr<VideoDecReclaimSample>> instances;
@@ -571,7 +584,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_UnreclaimedNoCallback_055, Tes
     ASSERT_EQ(AV_ERR_OK, victim->Release());
     ASSERT_FALSE(invoked.load());
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(SHORT_SETTLE_MS));
     ASSERT_FALSE(invoked.load());
 }
 

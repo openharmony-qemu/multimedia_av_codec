@@ -45,25 +45,28 @@ namespace OHOS {
 namespace MediaAVCodec {
 class VideoDecReclaimSample;
 constexpr int32_t TRIGGER_MAX_INSTANCES = 64;
-constexpr int32_t RECLAIM_WAIT_MS = 3000;
 constexpr double HW_DECODER_HIGH_WATERMARK_RATIO = 0.9;
-constexpr int32_t BOUNDARY_NO_RECLAIM_GRACE_MS = 500;
 constexpr int32_t SW_INSTANCE_COUNT = TRIGGER_MAX_INSTANCES;
 constexpr int32_t MAX_CREATE_ATTEMPTS = 64;
 constexpr int32_t MEASURE_TIMES = 30;
-constexpr int32_t VICTIM_SETUP_TIMEOUT_MS = 10000;
-constexpr int32_t VICTIM_DONE_TIMEOUT_MS = 15000;
+constexpr int32_t VICTIM_RECLAIM_POLL_TIMES = 12000;
+constexpr int32_t VICTIM_RECLAIM_POLL_MS = 10;
+constexpr int32_t CALLBACK_WAIT_INTERVAL_US = 1000;
+constexpr int32_t SECOND_FLOOD_WAIT_TIMES = 100;
+constexpr int32_t SECOND_FLOOD_WAIT_MS = 100;
+constexpr int32_t SECOND_FLOOD_SETTLE_MS = 500;
+constexpr int32_t RECLAIM_SETTLE_MS = 200;
+constexpr int32_t SLOWCB_DELAY_MS = 500;
+constexpr int32_t THREAD_NAME_LEN = 16;
+constexpr int32_t SHORT_SETTLE_MS = 100;
 constexpr const char *SCENARIO_BASIC = "basic";
 constexpr const char *SCENARIO_SLOWCB = "slowcb";
 constexpr const char *SCENARIO_DESTROYCB = "destroycb";
 constexpr const char *SCENARIO_TWOFLOOD = "twoflood";
 constexpr const char *ENV_HELPER_MODE = "VICTIM_HELPER_MODE";
 constexpr const char *HELPER_FAIL_MARKER = "register_failed";
-constexpr const char *RESULT_LINE_MARKER = "RESULT";
 const std::string DISPATCH_THREAD_NAME = "AvcodecReclaim";
 constexpr int32_t SCENARIO_FIELD_INVALID = -1;
-constexpr uint64_t VICTIM_MAGIC = 0x12345678;
-constexpr int32_t CONTEXT_MARKER = 0x5A;
 
 #ifdef VIDEODEC_CAPI_UNIT_TEST
 constexpr const char *VICTIM_READY = "/data/test/media/reclaim_victim_ready";
@@ -131,6 +134,10 @@ std::string ReadFile(const char *path);
 ScenarioResult RunReclaimScenario(const std::string &codecName, const std::string &scenario,
     bool secondFlood = false);
 ScenarioResult RunReclaimBoundaryScenario(const std::string &codecName, uint32_t highWatermark);
+ScenarioErrCode StartVictimHelper(const std::string &codecName, const std::string &scenario);
+ScenarioErrCode WaitHelperReady(int32_t &bizCode);
+ScenarioResult AbortScenarioRun(int32_t err, int32_t bizCode, const std::string &message);
+ScenarioResult WaitVictimDone();
 void PrintLatencyStats(const std::string &tag, std::vector<int64_t> samples);
 int64_t MeasureCreateOnce(const std::string &codecName);
 int64_t MeasureStartOnce(const std::string &codecName);
