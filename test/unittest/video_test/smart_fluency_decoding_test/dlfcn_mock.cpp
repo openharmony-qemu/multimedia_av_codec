@@ -29,6 +29,7 @@ bool g_streamAuxInfoCalled = false;
 uint32_t g_lastVideoWidth = 0;
 uint32_t g_lastVideoHeight = 0;
 bool g_videoInfoCalled = false;
+bool g_suppressShouldDropSymbol = false;
 }
 
 #define NALU_MOCK_HANDLE (reinterpret_cast<void*>(0x9999))
@@ -68,6 +69,20 @@ extern "C" {
             uint8_t nalRefIdc = (naluHeader >> 5) & 0x03;
             return nalRefIdc == 0;
         }
+        return false;
+    }
+
+    bool FakeShouldDropFrame(void* analyzer, const uint8_t* bufferAddr, uint32_t bufferSize)
+    {
+        (void)analyzer;
+        if (bufferAddr == nullptr || bufferSize < MIN_VALID_NALU_SIZE) {
+            return false;
+        }
+        if (std::memcmp(bufferAddr, ANNEXB_START_CODE, START_CODE_LEN) == 0) {
+            // Keep H.264 IDR (nal_unit_type 5), drop everything else.
+            return (bufferAddr[START_CODE_LEN] & 0x1F) != 5;
+        }
+        // No start code: non-VCL payload, keep it.
         return false;
     }
 
@@ -145,6 +160,12 @@ extern "C" {
             if (sym == "IsNonReferenceFrame") {
                 return reinterpret_cast<void*>(FakeIsNonReferenceFrame);
             }
+            if (sym == "ShouldDropFrame") {
+                if (g_suppressShouldDropSymbol) {
+                    return nullptr;
+                }
+                return reinterpret_cast<void*>(FakeShouldDropFrame);
+            }
         } else if (handle == MV_MOCK_HANDLE) {
             if (sym == "CreateMvAnalyzer") {
                 return reinterpret_cast<void*>(FakeCreateMvAnalyzer);
@@ -219,4 +240,9 @@ void ResetTestMvGlobals()
     g_lastVideoWidth = 0;
     g_lastVideoHeight = 0;
     g_videoInfoCalled = false;
+}
+
+void SetTestSuppressShouldDropSymbol(bool suppress)
+{
+    g_suppressShouldDropSymbol = suppress;
 }

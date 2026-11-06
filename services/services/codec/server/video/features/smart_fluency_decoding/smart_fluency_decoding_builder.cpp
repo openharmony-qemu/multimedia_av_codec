@@ -86,6 +86,9 @@ SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Fo
     SmartFluencyDecoding::ParseRetentionConfig(format, parsedMode, parsedRatio);
     config_.initMode = parsedMode;
     config_.retentionRatio = parsedRatio;
+    int32_t onlyIFrame = 0;
+    config_.subFeature = (format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) &&
+        onlyIFrame != 0) ? SfdSubFeature::IFRAME_ONLY : SfdSubFeature::RATIO;
     double speed = DEFAULT_PLAYBACK_SPEED;
     if (format.GetDoubleValue(Tag::VIDEO_DECODER_SPEED, speed)) {
         UpdatePlaybackSpeed(speed);
@@ -98,7 +101,8 @@ std::unique_ptr<SmartFluencyDecoding> SmartFluencyDecodingBuilder::Build()
     if (!ValidateParams()) {
         return nullptr;
     }
-    if (config_.initMode == RetentionStrategyType::INVALID) {
+    if (config_.subFeature != SfdSubFeature::IFRAME_ONLY &&
+        config_.initMode == RetentionStrategyType::INVALID) {
         return nullptr;
     }
     auto instance = std::make_unique<SmartFluencyDecoding>();

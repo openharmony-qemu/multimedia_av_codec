@@ -76,7 +76,15 @@ enum class RetentionStrategyType : int32_t {
     FULL = 0,
     ADAPTIVE = 1,
     FIXED_RATIO = 2,
-    AUTO_RATIO = 3
+    AUTO_RATIO = 3,
+    // Internal only: never produced by ParseRetentionConfig nor by the strategy factory.
+    IFRAME_ONLY = 4
+};
+
+// Sub-feature selector inside the SFD engine.
+enum class SfdSubFeature : int32_t {
+    RATIO = 0,       // Default: use the retention strategies below.
+    IFRAME_ONLY = 1  // Decode I-frames only; all ratio strategies are disabled.
 };
 
 enum class SFDCodecType : int32_t {
@@ -92,6 +100,7 @@ struct SFDConfig {
     SFDCodecType codecType{SFDCodecType::INVALID};
     RetentionStrategyType initMode{RetentionStrategyType::INVALID};
     std::optional<double> retentionRatio{std::nullopt};
+    SfdSubFeature subFeature{SfdSubFeature::RATIO};
 };
 
 } // namespace SFD

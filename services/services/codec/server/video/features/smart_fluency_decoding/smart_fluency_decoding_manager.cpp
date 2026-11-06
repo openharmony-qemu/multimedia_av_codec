@@ -104,7 +104,9 @@ void SmartFluencyDecodingManager::Configure(const Media::Format& format)
     if (sfd_ != nullptr) {
         builder_->SetFromFormat(sfdFormat);
         sfd_->UpdateDynamicConfig(sfdFormat);
-        {
+        // In I-frame-only mode the analyzer receives CSD through ShouldDropFrame,
+        // so replaying the cached CSD would feed it twice.
+        if (!sfd_->IsIframeOnly()) {
             std::lock_guard<std::mutex> csdLock(csdMutex_);
             if (isCsdCached_ && !cachedCsdData_.empty()) {
                 sfd_->InjectCsdData(cachedCsdData_);
@@ -122,7 +124,7 @@ void SmartFluencyDecodingManager::Configure(const Media::Format& format)
     builder_->SetFromFormat(sfdFormat);
     auto sfd = builder_->Build();
     if (sfd) {
-        {
+        if (!sfd->IsIframeOnly()) {
             std::lock_guard<std::mutex> csdLock(csdMutex_);
             if (isCsdCached_ && !cachedCsdData_.empty()) {
                 sfd->InjectCsdData(cachedCsdData_);
@@ -275,7 +277,7 @@ bool SmartFluencyDecodingManager::ShouldReportDfx() const
 
 void SmartFluencyDecodingManager::EnableMVOutput(Media::Format& format)
 {
-    if (sfd_ != nullptr) {
+    if (sfd_ != nullptr && !sfd_->IsIframeOnly()) {
         format.PutIntValue(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, 1);
     }
 }

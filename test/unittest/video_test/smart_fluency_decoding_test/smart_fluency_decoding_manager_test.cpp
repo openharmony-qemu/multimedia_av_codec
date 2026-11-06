@@ -723,3 +723,23 @@ HWTEST_F(SFDManagerTest, EnableMVOutput_AutoRatio_SetsTag_040, TestSize.Level1)
     EXPECT_TRUE(mvFormat.GetIntValue(Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, val));
     EXPECT_EQ(val, 1);
 }
+
+/**
+ * @tc.name: EnableMVOutput_IframeOnly_027
+ * @tc.desc: MV upload must not be requested in I-frame-only mode.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SFDManagerTest, EnableMVOutput_IframeOnly_027, TestSize.Level1)
+{
+    SmartFluencyDecodingManager manager("video/avc", AVCODEC_TYPE_VIDEO_DECODER);
+    Format format;
+    format.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
+    format.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    format.PutIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, 1);
+    manager.Configure(format);
+
+    Format mvFormat;
+    manager.EnableMVOutput(mvFormat);
+    int32_t val = 0;
+    EXPECT_FALSE(mvFormat.GetIntValue(Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, val));
+}
