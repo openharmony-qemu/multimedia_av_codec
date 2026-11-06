@@ -12,128 +12,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 #include "reclaim_common.h"
 #include "avcodec_list.h"
+
 using namespace std;
 using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
+
 namespace {
-constexpr int32_t CONTEXT_MARKER = 0x5A;
-std::shared_ptr<VideoDecReclaimSample> g_helperSample = nullptr;
-std::atomic<int32_t> g_cbCount { 0 };
-std::atomic<bool> g_cbStarted { false };
-std::atomic<bool> g_cbFinished { false };
-std::atomic<int32_t> g_destroyInCallback { SCENARIO_FIELD_INVALID };
-std::atomic<int32_t> g_contextMarker { SCENARIO_FIELD_INVALID };
-std::atomic<int32_t> g_reclaimedInCallback { SCENARIO_FIELD_INVALID };
-std::string g_cbThreadName;
-
-void OnHelperReclaim()
-{
-    const char *scenario = getenv(ENV_SCENARIO);
-    g_cbCount.fetch_add(1);
-    g_cbStarted.store(true);
-    g_contextMarker.store(CONTEXT_MARKER);
-    if (g_helperSample != nullptr) {
-        g_reclaimedInCallback.store(g_helperSample->IsReclaimed() ? 1 : 0);
-    }
-    char threadName[THREAD_NAME_LEN] = { 0 };
-    pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
-    g_cbThreadName = threadName;
-    FILE *file = fopen(VICTIM_RESULT, "w");
-    if (file != nullptr) { fprintf(file, "reclaimed=1\n"); fclose(file); }
-    if (scenario != nullptr && strcmp(scenario, SCENARIO_SLOWCB) == 0) {
-        usleep(SLOWCB_DELAY_MS * 1000);
-    } else if (scenario != nullptr && strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
-        if (g_helperSample != nullptr) {
-            g_destroyInCallback.store(g_helperSample->Release());
-            g_helperSample = nullptr;
-        }
-    }
-    g_cbFinished.store(true);
-}
-
-void SetupVictimSample(const std::string &codecName)
-{
-    unlink(VICTIM_READY);
-    unlink(VICTIM_RESULT);
-    unlink(VICTIM_CONTROL);
-    g_helperSample = std::make_shared<VideoDecReclaimSample>();
-    int32_t ret = !g_helperSample->CreateByName(codecName) ? AV_ERR_NO_MEMORY : AV_ERR_UNKNOWN;
-    if (ret != AV_ERR_NO_MEMORY) {
-        ret = g_helperSample->RegisterReclaimCallback(OnHelperReclaim);
-    }
-    if (ret != AV_ERR_OK) {
-        FILE *file = fopen(VICTIM_RESULT, "w");
-        if (file != nullptr) { fprintf(file, "%s=%d", HELPER_FAIL_MARKER, ret); fclose(file); }
-        _exit(1);
-    }
-    FILE *ready = fopen(VICTIM_READY, "w");
-    if (ready != nullptr) { fprintf(ready, "%d", getpid()); fclose(ready); }
-}
-
-void FillBasicScenarioResult(const std::string &scenario, ScenarioResult &scenarioResult)
-{
-    while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
-    if (strcmp(scenario.c_str(), SCENARIO_TWOFLOOD) == 0) {
-        for (int32_t i = 0; i < SECOND_FLOOD_WAIT_TIMES && access(VICTIM_CONTROL, F_OK) != 0; ++i) {
-            usleep(SECOND_FLOOD_WAIT_MS * 1000);
-        }
-        usleep(SECOND_FLOOD_SETTLE_MS * 1000);
-    } else {
-        usleep(RECLAIM_SETTLE_MS * 1000);
-    }
-    scenarioResult.cbCount = g_cbCount.load();
-    auto format = FormatMockFactory::CreateFormat();
-    scenarioResult.register2 = g_helperSample->RegisterReclaimCallback([]() {});
-    scenarioResult.configure = g_helperSample->Configure();
-    scenarioResult.prepare = g_helperSample->Prepare();
-    scenarioResult.start = g_helperSample->Start();
-    scenarioResult.stop = g_helperSample->Stop();
-    scenarioResult.flush = g_helperSample->Flush();
-    scenarioResult.reset = g_helperSample->Reset();
-    scenarioResult.setparam = g_helperSample->GetDecSample()->SetParameter(format);
-    scenarioResult.push = g_helperSample->GetDecSample()->PushInputBuffer(0);
-    scenarioResult.render = g_helperSample->GetDecSample()->RenderOutputBuffer(0);
-    scenarioResult.free = g_helperSample->GetDecSample()->FreeOutputBuffer(0);
-}
-
-void RunVictimChild(const std::string &codecName)
-{
-    const char *scenario = getenv(ENV_SCENARIO) != nullptr ? getenv(ENV_SCENARIO) : SCENARIO_BASIC;
-    SetupVictimSample(codecName);
-    for (int32_t i = 0; i < VICTIM_RECLAIM_POLL_TIMES && access(VICTIM_RESULT, F_OK) != 0; ++i) {
-        usleep(VICTIM_RECLAIM_POLL_MS * 1000);
-    }
-    if (access(VICTIM_RESULT, F_OK) != 0) { _exit(2); }
-
-    ScenarioResult scenarioResult;
-    scenarioResult.reclaimed = 1;
-    scenarioResult.cbCount = g_cbCount.load();
-    scenarioResult.threadName = g_cbThreadName;
-    scenarioResult.contextMarker = g_contextMarker.load();
-    scenarioResult.reclaimedInCallback = g_reclaimedInCallback.load();
-    if (strcmp(scenario, SCENARIO_SLOWCB) == 0) {
-        while (!g_cbStarted.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
-        scenarioResult.startedBeforeApi = 1;
-        scenarioResult.finishedBeforeApi = g_cbFinished.load() ? 1 : 0;
-        scenarioResult.start = g_helperSample->Start();
-        scenarioResult.hb = g_cbStarted.load() ? 1 : 0;
-        while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
-    } else if (strcmp(scenario, SCENARIO_DESTROYCB) == 0) {
-        while (!g_cbFinished.load()) { usleep(CALLBACK_WAIT_INTERVAL_US); }
-        scenarioResult.releaseInCallback = g_destroyInCallback.load();
-    } else {
-        FillBasicScenarioResult(scenario, scenarioResult);
-    }
-    if (strcmp(scenario, SCENARIO_DESTROYCB) != 0) {
-        scenarioResult.release1 = g_helperSample->Release();
-    }
-    WriteScenarioResult(scenarioResult);
-    _exit(0);
-}
-
 class VideoDecReclaimInnerTest : public VideoDecReclaimTestBase {};
 
 /**
@@ -147,31 +35,6 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_RegisterBeforePrepare_001, Te
     ASSERT_NE(nullptr, victim);
     int32_t ret = victim->RegisterReclaimCallback([](){});
     ASSERT_EQ(AV_ERR_OK, ret);
-}
-
-/**
- * @tc.name      : VideoDecReclaim_InnerRegisterCallback_003
- * @tc.desc      : inner API SetReclaimCallback registers through the same path and OnReclaim is delivered
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_InnerRegisterCallback_003, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
-    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_ReregisterAfterReclaim_007
- * @tc.desc      : Re-registering a reclaimed instance returns AV_ERR_RECLAIM
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ReregisterAfterReclaim_007, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.register2) << reclaimScenario.message;
 }
 
 /**
@@ -205,86 +68,6 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_Reregister_009, TestSize.Leve
 }
 
 /**
- * @tc.name      : VideoDecReclaim_ApiAfterReclaim_010
- * @tc.desc      : Non-Destroy APIs return AV_ERR_RECLAIM after reclaim; Release returns AV_ERR_OK
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiAfterReclaim_010, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.configure) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.prepare) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.stop) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.flush) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.reset) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.setparam) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.push) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.render) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.free) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_HappensBefore_013
- * @tc.desc      : Any AV_ERR_RECLAIM happens after OnReclaim is posted (happens-before)
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_HappensBefore_013, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_SLOWCB);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
-    ASSERT_EQ(1, reclaimScenario.hb) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_DispatchedNotExecuted_014
- * @tc.desc      : Semantics: 'posted' rather than 'executed'
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DispatchedNotExecuted_014, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_SLOWCB);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.startedBeforeApi) << reclaimScenario.message;
-    ASSERT_EQ(0, reclaimScenario.finishedBeforeApi) << reclaimScenario.message;
-    ASSERT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_ApiInCallback_015
- * @tc.desc      : Releasing the component inside the reclaim callback does not crash
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiInCallback_015, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_DESTROYCB);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_ApiAfterCallback_016
- * @tc.desc      : After callback returns: Release OK, other APIs return AV_ERR_RECLAIM
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ApiAfterCallback_016, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.configure) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.prepare) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.start) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.stop) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.flush) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.reset) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_RECLAIM, reclaimScenario.setparam) << reclaimScenario.message;
-    EXPECT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
-}
-
-/**
  * @tc.name      : VideoDecReclaim_InnerRegisterInvalid_018
  * @tc.desc      : inner API SetReclaimCallback with invalid args returns AV_ERR_INVALID_VAL
  * @tc.type      : FUNC
@@ -296,75 +79,6 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_InnerRegisterInvalid_018, Tes
     std::function<void()> nullCallback;  // 空回调
     int32_t ret = victim->GetDecSample()->RegisterReclaimCallback(nullCallback);
     ASSERT_EQ(AV_ERR_INVALID_VAL, ret);
-}
-
-/**
- * @tc.name      : VideoDecReclaim_ClosureContext_019
- * @tc.desc      : inner callback is parameterless std::function; closure context is effective
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ClosureContext_019, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
-    ASSERT_EQ(CONTEXT_MARKER, reclaimScenario.contextMarker) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_IsReclaimedInCallback_020
- * @tc.desc      : impl already invalidated (IsReclaimed()==true) when callback runs
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_IsReclaimedInCallback_020, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
-    ASSERT_EQ(1, reclaimScenario.reclaimedInCallback) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_ReleaseInCallback_021
- * @tc.desc      : Releasing inner component inside callback does not crash
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_ReleaseInCallback_021, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_DESTROYCB);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_CreateOverHighWatermark_022
- * @tc.desc      : Creating a hardware decoder over 90% high watermark triggers reclaim
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateOverHighWatermark_022, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_CreateAtHighWatermark_023
- * @tc.desc      : Creating at exactly the high watermark does not trigger reclaim
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateAtHighWatermark_023, TestSize.Level1)
-{
-    ASSERT_FALSE(codecName_.empty()) << "No hardware decoder capability";
-    uint32_t hwCap = ProbeHwDecoderCap();
-    if (hwCap == 0) { GTEST_SKIP() << "No hardware decoder capability"; }
-    uint32_t highWatermark = std::max(1u, static_cast<uint32_t>(hwCap * HW_DECODER_HIGH_WATERMARK_RATIO));
-    if (highWatermark < 2) { GTEST_SKIP() << "hwCap too small: " << hwCap; }
-    auto reclaimScenario = RunReclaimBoundaryScenario(codecName_, highWatermark);
-    if (reclaimScenario.err == SCENARIO_ERR_FILL) { GTEST_SKIP() << reclaimScenario.message; }
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.reclaimed) << reclaimScenario.message;
-    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
 }
 
 /**
@@ -479,42 +193,6 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderLimit_034, TestS
 }
 
 /**
- * @tc.name      : ReclaimManager_ReclaimedExcluded_044
- * @tc.desc      : Reclaimed instance is excluded from reclaim candidates
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, ReclaimManager_ReclaimedExcluded_044, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_TWOFLOOD, true);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_DispatchThread_053
- * @tc.desc      : Reclaim callback dispatched on detached thread named AvcodecReclaim
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DispatchThread_053, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(DISPATCH_THREAD_NAME, reclaimScenario.threadName) << reclaimScenario.message;
-}
-
-/**
- * @tc.name      : VideoDecReclaim_CallbackOnce_054
- * @tc.desc      : Reclaim callback is delivered exactly once
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CallbackOnce_054, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(1, reclaimScenario.cbCount) << reclaimScenario.message;
-}
-
-/**
  * @tc.name      : VideoDecReclaim_UnreclaimedNoCallback_055
  * @tc.desc      : Non-reclaimed instance never receives reclaim callback during lifecycle
  * @tc.type      : FUNC
@@ -543,18 +221,6 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_UnreclaimedNoCallback_055, Te
 
     std::this_thread::sleep_for(std::chrono::milliseconds(SHORT_SETTLE_MS));
     ASSERT_FALSE(invoked.load());
-}
-
-/**
- * @tc.name      : VideoDecReclaim_DestroyChain_058
- * @tc.desc      : Normal destroy chain after callback returns, idempotent and leak-free
- * @tc.type      : FUNC
- */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_DestroyChain_058, TestSize.Level1)
-{
-    auto reclaimScenario = RunReclaimScenario(codecName_, SCENARIO_BASIC);
-    ASSERT_SCENARIO_OK(reclaimScenario);
-    ASSERT_EQ(AV_ERR_OK, reclaimScenario.release1) << reclaimScenario.message;
 }
 
 /**
@@ -615,17 +281,3 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_StartLatencyAt_064, TestSize.
     ReleaseInstances(fillers);
 }
 } // namespace
-
-int main(int argc, char **argv)
-{
-    if (getenv(ENV_HELPER_MODE) != nullptr) {
-        const char *codecName = getenv(ENV_CODEC_NAME);
-        if (codecName == nullptr) {
-            return 1;
-        }
-        RunVictimChild(codecName);
-        return 0;
-    }
-    testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}

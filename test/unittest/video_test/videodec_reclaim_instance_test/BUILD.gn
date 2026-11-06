@@ -15,10 +15,8 @@ import("//build/test.gni")
 import("//foundation/multimedia/av_codec/config.gni")
 
 module_output_path = "av_codec/AVCodec_Video/unittest"
-event_handler_dir =
-    "$av_codec_root_dir/services/services/common/event_manager/event_handler"
-resource_configuration_file =
-    "$av_codec_root_dir/test/unittest/resources/ohos_test.xml"
+event_handler_dir = "$av_codec_root_dir/services/services/common/event_manager/event_handler"
+resource_configuration_file = "$av_codec_root_dir/test/unittest/resources/ohos_test.xml"
 
 vcodec_unittest_cflags = [
   "-std=c++17",
@@ -57,6 +55,7 @@ av_codec_capi_deps = av_codec_client_deps + [
 av_codec_client_external_deps = [
   "bounds_checking_function:libsec_static",
   "c_utils:utils",
+  "googletest:gtest_main",
   "graphic_2d:libgraphic_utils",
   "graphic_2d:librender_service_client",
   "graphic_surface:surface",
@@ -68,7 +67,6 @@ av_codec_client_external_deps = [
   "ipc:ipc_single",
   "media_foundation:media_foundation",
   "media_foundation:native_media_core",
-  "memmgr:memmgrclient",
   "openssl:libcrypto_shared",
 ]
 
@@ -217,8 +215,6 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
 videodec_reclaim_server_include_dirs = [
   "./",
   "./common",
-  "$av_codec_root_dir/test/unittest/video_test/vcodec_framework_test/common/utils",
-  "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/include",
   "$av_codec_root_dir/interfaces/kits/c",
   "$av_codec_root_dir/interfaces/inner_api/native",
   "$av_codec_root_dir/services/dfx/include",
@@ -253,6 +249,9 @@ videodec_reclaim_server_include_dirs = [
   "$av_codec_root_dir/test/unittest/common/common_mock/avformat/capi",
   "$av_codec_root_dir/test/unittest/video_test/codeclist_test",
   "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi",
+  "$av_codec_root_dir/test/unittest/video_test/sa_avcodec_test/mock/include",
+  "$av_codec_root_dir/test/unittest/video_test/vcodec_framework_test/common/utils",
+  "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/include",
 ]
 
 ohos_unittest("videodec_reclaim_server_unit_test") {
@@ -261,12 +260,15 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   cflags = vcodec_unittest_cflags
   cflags_cc = cflags
   include_dirs = videodec_reclaim_server_include_dirs
+
   defines = av_codec_defines
+  defines += [ "SUPPORT_PRIORITY" ]
   if (av_codec_enable_special_codec) {
     defines += [ "AV_CODEC_AUDIO_SPECIAL_CAPACITY" ]
   }
 
   sources = [
+    "./mock/mem_mgr_priority_stub.cpp",
     "$av_codec_root_dir/frameworks/native/common/avcodec_errors.cpp",
     "$av_codec_root_dir/services/dfx/avcodec_dfx_component.cpp",
     "$av_codec_root_dir/services/services/codec/ipc/codec_listener_proxy.cpp",
@@ -284,13 +286,13 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
     "$av_codec_root_dir/services/services/sa_avcodec/ipc/codeclist_parcel.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock_factory.cpp",
-    "$event_handler_dir/background_event_handler/background_event_handler.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_framework_test/common/utils/unittest_utils.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_drm_decrypt_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codecbase_mock.cpp",
-    "./videodec_reclaim_server_unit_test.cpp",
     "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_ability_singleton_mock.cpp",
+    "$event_handler_dir/background_event_handler/background_event_handler.cpp",
+    "./videodec_reclaim_server_unit_test.cpp",
   ]
 
   deps = [
