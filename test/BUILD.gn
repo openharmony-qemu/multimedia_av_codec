@@ -63,6 +63,7 @@ group("av_codec_unit_test") {
         "unittest/audio_test:audio_cook_capi_decoder_unit_test",
         "unittest/audio_test:audio_sync_mode_cook_capi_unit_test",
         # "unittest/audio_test:audio_cook_capi_decoder_unit_stable_test",
+        "unittest/audio_test/audio_dsd_test:audio_dsd_decoder_plugin_unit_test",
         "unittest/audio_test:av_audio_capi_unit_test",
         "unittest/audio_test:av_audio_codecbase_unit_test",
         "unittest/audio_test:av_audio_decode_ability_unit_test",
@@ -140,6 +141,7 @@ group("av_codec_unit_test") {
         "unittest/subtitle_sink_unittest:subtitle_sink_unittest",
         "unittest/surface_encoder_adapter_unittest:surface_encoder_adapter_unittest",
         "unittest/video_resize_filter_test:video_resize_filter_test",
+        "unittest/video_resize_opengl_filter_test:video_resize_opengl_filter_test",
         "unittest/video_sink_unittest:video_sink_unittest",
         "unittest/video_capture_filter_unit_test:video_capture_filter_unit_test",
         "unittest/interstitial_unit_test:interstitial_controller_unittest",
@@ -207,6 +209,7 @@ group("av_codec_module_test") {
       "moduletest/vcodec/dvcpaldecoder:dvcpaldecoder_native_module_test",
       "moduletest/vcodec/encoder:encoder_native_module_test",
       "moduletest/vcodec/h263swdecoder:h263swdecoder_native_module_test",
+      "moduletest/vcodec/wmv1swdecoder:wmv1swdecoder_native_module_test",
       "moduletest/vcodec/wmv3swdecoder:wmv3swdecoder_native_module_test",
       "moduletest/vcodec/hdrcodec:hdrcodec_native_module_test",
       "moduletest/vcodec/avcswencoder:avcswencoder_native_module_test",
@@ -454,6 +457,7 @@ group("av_codec_fuzz_test") {
       "fuzztest/mpeg4swdecoderresource_fuzzer:Mpeg4SwdecoderResourceFuzzTest",
       "fuzztest/mpeg4swdecoderserver_fuzzer:Mpeg4SwdecoderServerFuzzTest",
       "fuzztest/mpeg4swdecodersetparameter_fuzzer:Mpeg4SwdecoderSetParameterFuzzTest",
+      "fuzztest/wmv1decoderconfigure_fuzzer:Wmv1decoderConfigureFuzzTest",
       "fuzztest/msvideo1decoderconfigure_fuzzer:MsVideo1decoderConfigureFuzzTest",
       "fuzztest/msvideo1decoderresource_fuzzer:MsVideo1decoderResourceFuzzTest",
       "fuzztest/msvideo1decodersetparameter_fuzzer:MsVideo1decoderSetParameterFuzzTest",
@@ -610,6 +614,7 @@ group("http_source_unit_test") {
       "unittest/http_source_test:media_cached_buffer_unit_test",
       "unittest/http_source_test:thread_safe_container_unit_test",
       "unittest/http_source_test:aes_decryptor_unit_test",
+      "unittest/http_source_test:sniffer_coordinator_unit_test",
     ]
   }
 }
@@ -640,6 +645,7 @@ group("video_codec_unit_test") {
         "unittest/video_test/drm_decryptor_test:drm_decryptor_coverage_unit_test",
         "unittest/video_test/event_manager_unit_test:video_event_manager_coverage_unit_test",
         "unittest/video_test/fcodec_test:videodec_fcodec_capi_unit_test",
+        "unittest/video_test/fcodec_test:videodec_fcodec_capability_unit_test",
         "unittest/video_test/fcodec_test:videodec_mjpeg_unit_test",
         "unittest/video_test/common_test:videodec_common_fsurface_memory_unit_test",
         "unittest/video_test/common_test:videodec_common_ffmpeg_converter_unit_test",

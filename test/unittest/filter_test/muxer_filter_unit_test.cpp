@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024 Huawei Device Co., Ltd.
+ * Copyright (C) 2024-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -53,8 +53,9 @@ void MuxerFilterUnitTest::TearDown(void)
 HWTEST_F(MuxerFilterUnitTest, MuxerFilter_GetCurrentPtsMs_0100, TestSize.Level1)
 {
     muxerFilter_->SetOutputParameter(0, 0, 0, 0);
+    // videoCodecMimeType_ is empty (audio-only mode), so GetCurrentPtsMs returns audio PTS
     muxerFilter_->lastVideoPts_.store(1000);
-    EXPECT_EQ(muxerFilter_->GetCurrentPtsMs(), muxerFilter_->lastVideoPts_.load() / 1000);
+    EXPECT_EQ(muxerFilter_->GetCurrentPtsMs(), muxerFilter_->lastAudioPts_.load() / 1000);
     muxerFilter_->lastVideoPts_.store(0);
     muxerFilter_->lastAudioPts_.store(1000);
     EXPECT_EQ(muxerFilter_->GetCurrentPtsMs(), muxerFilter_->lastAudioPts_.load() / 1000);
@@ -72,9 +73,9 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStart_0100, TestSize.Level1)
     EXPECT_CALL(*mockMediaMuxer, Start()).WillOnce(testing::Return(Status::NO_ERROR));
 
     EXPECT_EQ(muxerFilter_->DoStart(), Status::OK);
-    EXPECT_EQ(muxerFilter_->isStarted, true);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), true);
     EXPECT_EQ(muxerFilter_->DoStart(), Status::OK);
-    EXPECT_EQ(muxerFilter_->isStarted, true);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), true);
 }
 
 /**
@@ -88,24 +89,89 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStop_0100, TestSize.Level1)
     muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
     EXPECT_CALL(*mockMediaMuxer, Start()).WillOnce(testing::Return(Status::NO_ERROR));
     EXPECT_EQ(muxerFilter_->DoStart(), Status::OK);
-    EXPECT_EQ(muxerFilter_->isStarted, true);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), true);
     
     muxerFilter_->stopCount_.store(0);
-    muxerFilter_->preFilterCount_ = 2;
+    muxerFilter_->preFilterCount_.store(2);
 
     EXPECT_EQ(muxerFilter_->DoStop(), Status::OK);
-    EXPECT_EQ(muxerFilter_->isStarted, true);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), true);
     EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::NO_ERROR));
     EXPECT_EQ(muxerFilter_->DoStop(), Status::OK);
-    EXPECT_EQ(muxerFilter_->isStarted, false);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), false);
 
     muxerFilter_->stopCount_.store(0);
-    muxerFilter_->preFilterCount_ = 1;
+    muxerFilter_->preFilterCount_.store(1);
     EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::ERROR_WRONG_STATE));
     EXPECT_EQ(muxerFilter_->DoStop(), Status::OK);
 
     muxerFilter_->stopCount_.store(0);
-    muxerFilter_->preFilterCount_ = 1;
+    muxerFilter_->preFilterCount_.store(1);
+    EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::ERROR_UNKNOWN));
+    EXPECT_EQ(muxerFilter_->DoStop(), Status::ERROR_MUXER_STOP_FAILED);
+}
+
+/**
+ * @tc.name: MuxerFilter_DoStop_0200
+ * @tc.desc: DoStop if (newCount != preFilterCount_) TRUE branch - returns OK without calling Stop
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStop_0200, TestSize.Level1)
+{
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->isStarted.store(true);
+    muxerFilter_->stopCount_.store(0);
+    muxerFilter_->preFilterCount_.store(2);
+    EXPECT_EQ(muxerFilter_->DoStop(), Status::OK);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), true);
+}
+
+/**
+ * @tc.name: MuxerFilter_DoStop_0300
+ * @tc.desc: DoStop if#1 FALSE + if (ret == Status::OK) TRUE branch - sets isStarted false
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStop_0300, TestSize.Level1)
+{
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->isStarted.store(true);
+    muxerFilter_->stopCount_.store(0);
+    muxerFilter_->preFilterCount_.store(1);
+    EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::OK));
+    EXPECT_EQ(muxerFilter_->DoStop(), Status::OK);
+    EXPECT_EQ(muxerFilter_->isStarted.load(), false);
+}
+
+/**
+ * @tc.name: MuxerFilter_DoStop_0400
+ * @tc.desc: DoStop if#1 FALSE + else-if (ret == ERROR_WRONG_STATE) TRUE branch
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStop_0400, TestSize.Level1)
+{
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->isStarted.store(true);
+    muxerFilter_->stopCount_.store(0);
+    muxerFilter_->preFilterCount_.store(1);
+    EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::ERROR_WRONG_STATE));
+    EXPECT_EQ(muxerFilter_->DoStop(), Status::OK);
+}
+
+/**
+ * @tc.name: MuxerFilter_DoStop_0500
+ * @tc.desc: DoStop if#1 FALSE + else branch (ret is other error)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStop_0500, TestSize.Level1)
+{
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->isStarted.store(true);
+    muxerFilter_->stopCount_.store(0);
+    muxerFilter_->preFilterCount_.store(1);
     EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::ERROR_UNKNOWN));
     EXPECT_EQ(muxerFilter_->DoStop(), Status::ERROR_MUXER_STOP_FAILED);
 }
@@ -153,16 +219,16 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_0100, TestSize.Level1)
     muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->isTransCoderMode.store(false);
-    muxerFilter_->preFilterCount_ = 0;
+    muxerFilter_->preFilterCount_.store(0);
     inputBuffer->pts_ = 3000000000;
     muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
-    EXPECT_EQ(inputBuffer->flag_, 0);
+    EXPECT_EQ(muxerFilter_->bufferPtsMap_[trackIndex], inputBuffer->pts_);
     muxerFilter_->isTransCoderMode.store(true);
     muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
     muxerFilter_->isTransCoderMode.store(true);
     muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
     muxerFilter_->EventCompleteStopAsync();
-    EXPECT_EQ(inputBuffer->flag_, 0);
+    EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), inputBuffer->pts_);
 }
 
 /**
@@ -197,14 +263,14 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnTransCoderBufferFilled_0200, TestSiz
     int32_t trackIndex = 1;
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->eosCount_ = 0;
-    muxerFilter_->preFilterCount_ = 0;
+    muxerFilter_->preFilterCount_.store(0);
     muxerFilter_->videoIsEos.store(true);
     muxerFilter_->audioIsEos.store(false);
     StreamType streamType = StreamType::STREAMTYPE_ENCODED_AUDIO;
     muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
     inputBuffer->flag_ = 0;
     muxerFilter_->eosCount_ = 0;
-    muxerFilter_->preFilterCount_ = 1;
+    muxerFilter_->preFilterCount_.store(1);
     muxerFilter_->videoIsEos.store(true);
     muxerFilter_->audioIsEos.store(true);
     muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
@@ -230,15 +296,17 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnTransCoderBufferFilled_0300, TestSiz
     int32_t trackIndex = 1;
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->eosCount_ = 0;
-    muxerFilter_->preFilterCount_ = 0;
+    muxerFilter_->preFilterCount_.store(0);
     inputBuffer->flag_ = 0;
     muxerFilter_->videoIsEos.store(true);
     muxerFilter_->audioIsEos.store(true);
+    muxerFilter_->lastVideoPts_.store(1000);
+    inputBuffer->pts_ = 500;
     StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
     muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
     streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
     muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
-    EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), inputBuffer->pts_);
+    EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), 1000);
 }
 
 /**
@@ -253,7 +321,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnTransCoderBufferFilled_0400, TestSiz
     int32_t trackIndex = 1;
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->eosCount_ = 0;
-    muxerFilter_->preFilterCount_ = 0;
+    muxerFilter_->preFilterCount_.store(0);
     inputBuffer->flag_ = 1;
     StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
     muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
@@ -421,7 +489,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_MinOtherPts_0100, TestS
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
     muxerFilter_->isTransCoderMode.store(false);
-    muxerFilter_->preFilterCount_ = 2;
+    muxerFilter_->preFilterCount_.store(2);
     muxerFilter_->isReachMaxDuration_.store(false);
     muxerFilter_->maxDuration_ = INT32_MAX;
     // Set up bufferPtsMap_ with two other tracks: one with small pts, one with large pts
@@ -454,7 +522,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_MinOtherPts_0200, TestS
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
     muxerFilter_->isTransCoderMode.store(false);
-    muxerFilter_->preFilterCount_ = 1;
+    muxerFilter_->preFilterCount_.store(1);
     muxerFilter_->isReachMaxDuration_.store(false);
     muxerFilter_->maxDuration_ = INT32_MAX;
     inputBuffer->pts_ = 1000000;
@@ -480,7 +548,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_SameTrackInMap_0100, Te
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
     muxerFilter_->isTransCoderMode.store(false);
-    muxerFilter_->preFilterCount_ = 2;
+    muxerFilter_->preFilterCount_.store(2);
     muxerFilter_->isReachMaxDuration_.store(false);
     muxerFilter_->maxDuration_ = INT32_MAX;
     // Set up bufferPtsMap_ with same trackIndex and another track
@@ -495,6 +563,780 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_SameTrackInMap_0100, Te
         std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
         EXPECT_EQ(muxerFilter_->bufferPtsMap_[trackIndex], inputBuffer->pts_);
     }
+}
+
+/**
+ * @tc.name: MuxerFilter_SetClipStartTimeUs_0100
+ * @tc.desc: SetClipStartTimeUs sets the clip start time member
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_SetClipStartTimeUs_0100, TestSize.Level1)
+{
+    int64_t expected = 5000000;
+    muxerFilter_->SetClipStartTimeUs(expected);
+    EXPECT_EQ(muxerFilter_->clipStartTimeUs_, expected);
+}
+
+/**
+ * @tc.name: MuxerFilter_SetClipEndTimeUs_0100
+ * @tc.desc: SetClipEndTimeUs sets the clip end time member
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_SetClipEndTimeUs_0100, TestSize.Level1)
+{
+    int64_t expected = 5000000;
+    muxerFilter_->SetClipEndTimeUs(expected);
+    EXPECT_EQ(muxerFilter_->clipEndTimeUs_, expected);
+}
+
+/**
+ * @tc.name: MuxerFilter_GetCurrentPtsMs_AudioOnly_0100
+ * @tc.desc: GetCurrentPtsMs in audio-only mode uses audio PTS
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_GetCurrentPtsMs_AudioOnly_0100, TestSize.Level1)
+{
+    muxerFilter_->SetOutputParameter(0, 0, 0, 0);
+    muxerFilter_->videoCodecMimeType_.clear();
+    muxerFilter_->lastAudioPts_.store(2000);
+    EXPECT_EQ(muxerFilter_->GetCurrentPtsMs(), 2);
+    muxerFilter_->lastAudioPts_.store(0);
+    EXPECT_EQ(muxerFilter_->GetCurrentPtsMs(), 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_GetCurrentPtsMs_WithVideo_0100
+ * @tc.desc: GetCurrentPtsMs with video track uses video PTS even if audio PTS is non-zero
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_GetCurrentPtsMs_WithVideo_0100, TestSize.Level1)
+{
+    muxerFilter_->videoCodecMimeType_ = "video/hevc";
+    muxerFilter_->lastVideoPts_.store(3000);
+    muxerFilter_->lastAudioPts_.store(5000);
+    EXPECT_EQ(muxerFilter_->GetCurrentPtsMs(), 3);
+}
+
+/**
+ * @tc.name: MuxerFilter_FilterPreClipBuffers_0100
+ * @tc.desc: FilterPreClipBuffers discards audio frame before clip start
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_FilterPreClipBuffers_0100, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    // Frame before clip start: pts < clipStartTimeUs_ -> should be filtered
+    inputBuffer->flag_ = 0;
+    inputBuffer->pts_ = 500000;
+    bool consumed = muxerFilter_->FilterPreClipBuffers(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_TRUE(consumed);
+    EXPECT_EQ(muxerFilter_->audioClipFilteredCount_.load(), 1);
+}
+
+/**
+ * @tc.name: MuxerFilter_FilterPreClipBuffers_0200
+ * @tc.desc: FilterPreClipBuffers keeps CODEC_CONFIG frames (not filtered)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_FilterPreClipBuffers_0200, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    // CODEC_CONFIG frame (flag bit 3 = 1 = 0x08) should NOT be filtered
+    inputBuffer->flag_ = 0x08;
+    inputBuffer->pts_ = 500000;
+    bool consumed = muxerFilter_->FilterPreClipBuffers(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_FALSE(consumed);
+}
+
+/**
+ * @tc.name: MuxerFilter_FilterPreClipBuffers_0300
+ * @tc.desc: FilterPreClipBuffers keeps EOS frames (not filtered)
+ * @type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_FilterPreClipBuffers_0300, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    // EOS frame (flag bit 0 = 1 = 0x01) should NOT be filtered
+    inputBuffer->flag_ = 0x01;
+    inputBuffer->pts_ = 500000;
+    bool consumed = muxerFilter_->FilterPreClipBuffers(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_FALSE(consumed);
+}
+
+/**
+ * @tc.name: MuxerFilter_FilterPreClipBuffers_0400
+ * @tc.desc: FilterPreClipBuffers returns false when clipStartTimeUs_ is 0
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_FilterPreClipBuffers_0400, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 0;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->flag_ = 0;
+    inputBuffer->pts_ = 1000000;
+    bool consumed = muxerFilter_->FilterPreClipBuffers(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_FALSE(consumed);
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleClipEnd_0100
+ * @tc.desc: HandleClipEnd discards further buffers when track already EOS
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleClipEnd_0100, TestSize.Level1)
+{
+    muxerFilter_->clipEndTimeUs_ = 5000000;
+    muxerFilter_->videoIsEos.store(true);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 6000000;
+    bool consumed = muxerFilter_->HandleClipEnd(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, inputBufferQueue);
+    EXPECT_TRUE(consumed);
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleClipEnd_0200
+ * @tc.desc: HandleClipEnd discards data and sends EOS when pts > clipEndTime
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleClipEnd_0200, TestSize.Level1)
+{
+    muxerFilter_->clipEndTimeUs_ = 5000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 5010000;
+    bool consumed = muxerFilter_->HandleClipEnd(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, inputBufferQueue);
+    EXPECT_FALSE(consumed);
+    EXPECT_TRUE((inputBuffer->flag_ & 0x01) != 0);  // EOS flag set
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleClipEnd_0300
+ * @tc.desc: HandleClipEnd returns false when clipEndTimeUs_ is 0
+ * @type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleClipEnd_0300, TestSize.Level1)
+{
+    muxerFilter_->clipEndTimeUs_ = 0;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    bool consumed = muxerFilter_->HandleClipEnd(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_FALSE(consumed);
+}
+
+/**
+ * @tc.name: MuxerFilter_AdjustPtsForClip_0100
+ * @tc.desc: AdjustPtsForClip zeroes video CODEC_CONFIG frames
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_AdjustPtsForClip_0100, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->flag_ = 0x08;  // CODEC_CONFIG
+    inputBuffer->pts_ = 5000;
+    muxerFilter_->AdjustPtsForClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO);
+    EXPECT_EQ(inputBuffer->pts_, 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_AdjustPtsForClip_0200
+ * @tc.desc: AdjustPtsForClip offsets non-CODEC_CONFIG audio frame
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_AdjustPtsForClip_0200, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->flag_ = 0;
+    inputBuffer->pts_ = 1500000;
+    muxerFilter_->AdjustPtsForClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    EXPECT_EQ(inputBuffer->pts_, 500000);
+}
+
+/**
+ * @tc.name: MuxerFilter_AdjustPtsForClip_0300
+ * @tc.desc: AdjustPtsForClip returns early when clipStartTimeUs_ is 0
+ * @type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_AdjustPtsForClip_0300, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 0;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->flag_ = 0;
+    inputBuffer->pts_ = 1000000;
+    muxerFilter_->AdjustPtsForClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    EXPECT_EQ(inputBuffer->pts_, 1000000);  // unchanged
+}
+
+/**
+ * @tc.name: MuxerFilter_IsTrackEos_0100
+ * @tc.desc: IsTrackEos checks video and audio EOS state
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_IsTrackEos_0100, TestSize.Level1)
+{
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+    EXPECT_FALSE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_ENCODED_VIDEO));
+    EXPECT_FALSE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_ENCODED_AUDIO));
+
+    muxerFilter_->videoIsEos.store(true);
+    EXPECT_TRUE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_ENCODED_VIDEO));
+
+    muxerFilter_->audioIsEos.store(true);
+    EXPECT_TRUE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_ENCODED_AUDIO));
+
+    // Unknown stream type never reports EOS
+    EXPECT_FALSE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_RAW_AUDIO));
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleTransCoderEos_0100
+ * @tc.desc: HandleTransCoderEos sets isCompleted when both tracks are EOS
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleTransCoderEos_0100, TestSize.Level1)
+{
+    muxerFilter_->preFilterCount_.store(2);
+    muxerFilter_->eosCount_ = 0;
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->flag_ = 0x01;  // BUFFER_IS_EOS set so HandleTransCoderEos proceeds
+
+    // Audio EOS: not completed (video not yet)
+    bool isCompleted = false;
+    muxerFilter_->HandleTransCoderEos(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, isCompleted);
+    EXPECT_FALSE(isCompleted);
+    EXPECT_TRUE(muxerFilter_->audioIsEos.load());
+
+    // Video EOS: should be completed
+    isCompleted = false;
+    muxerFilter_->HandleTransCoderEos(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, isCompleted);
+    EXPECT_TRUE(isCompleted);
+    EXPECT_TRUE(muxerFilter_->videoIsEos.load());
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleTransCoderEos_0200
+ * @tc.desc: HandleTransCoderEos sets isCompleted when eosCount equals preFilterCount
+ * @type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleTransCoderEos_0200, TestSize.Level1)
+{
+    muxerFilter_->preFilterCount_.store(1);
+    muxerFilter_->eosCount_ = 0;
+    muxerFilter_->videoIsEos.store(true);
+    muxerFilter_->audioIsEos.store(false);
+
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->flag_ = 0x01;  // BUFFER_IS_EOS set so HandleTransCoderEos proceeds
+
+    bool isCompleted = false;
+    muxerFilter_->HandleTransCoderEos(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, isCompleted);
+    EXPECT_TRUE(isCompleted);
+}
+
+/**
+ * @tc.name: MuxerFilter_WriteTransCoderBuffer_0100
+ * @tc.desc: WriteTransCoderBuffer writes audio buffer in audio-only mode (videoCodecMimeType_ is empty)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0100, TestSize.Level1)
+{
+    muxerFilter_->videoCodecMimeType_.clear();
+    muxerFilter_->lastVideoPts_.store(0);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 2000000;
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_EQ(muxerFilter_->lastAudioPts_.load(), 2000000);
+}
+
+/**
+ * @tc.name: MuxerFilter_WriteTransCoderBuffer_0200
+ * @tc.desc: WriteTransCoderBuffer returns early when streamType is neither audio nor video
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0200, TestSize.Level1)
+{
+    muxerFilter_->lastAudioPts_.store(0);
+    muxerFilter_->lastVideoPts_.store(0);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 1000000;
+    // STREAMTYPE_RAW_AUDIO is neither ENCODED_AUDIO nor ENCODED_VIDEO
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_RAW_AUDIO, inputBufferQueue);
+    // Neither lastAudioPts_ nor lastVideoPts_ should be updated for unknown stream type
+    EXPECT_EQ(muxerFilter_->lastAudioPts_.load(), 0);
+    EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_OnTransCoderBufferFilled_0500
+ * @tc.desc: OnTransCoderBufferFilled returns early when inputBuffer is nullptr (null guard)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnTransCoderBufferFilled_0500, TestSize.Level1)
+{
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    std::shared_ptr<AVBuffer> nullBuffer = nullptr;
+    // Should return early without crash due to null guard
+    muxerFilter_->OnTransCoderBufferFilled(nullBuffer, trackIndex, streamType, inputBufferQueue);
+    // No crash, no side effects — eosCount unchanged
+    EXPECT_EQ(muxerFilter_->eosCount_.load(), 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_OnTransCoderBufferFilled_0600
+ * @tc.desc: OnTransCoderBufferFilled returns early when inputBufferQueue is nullptr (null guard)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnTransCoderBufferFilled_0600, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<AVBufferQueueProducer> nullQueue = nullptr;
+    // Should return early without crash due to null guard
+    muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, nullQueue);
+    // No crash, no side effects — eosCount unchanged
+    EXPECT_EQ(muxerFilter_->eosCount_.load(), 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_WriteTransCoderBuffer_0300
+ * @tc.desc: WriteTransCoderBuffer writes video buffer and updates lastVideoPts_
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0300, TestSize.Level1)
+{
+    muxerFilter_->videoIsEos.store(false);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 5000000;
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, inputBufferQueue);
+    EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), 5000000);
+}
+
+/**
+ * @tc.name: MuxerFilter_WriteTransCoderBuffer_0400
+ * @tc.desc: WriteTransCoderBuffer video does not update lastVideoPts_ when videoIsEos is true
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0400, TestSize.Level1)
+{
+    muxerFilter_->videoIsEos.store(true);
+    muxerFilter_->lastVideoPts_.store(3000000);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 9000000;
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, inputBufferQueue);
+    // lastVideoPts_ should remain unchanged because videoIsEos is true
+    EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), 3000000);
+    muxerFilter_->videoIsEos.store(false);
+}
+
+/**
+ * @tc.name: MuxerFilter_WriteTransCoderBuffer_0500
+ * @tc.desc: WriteTransCoderBuffer audio in video+audio mode returns buffer when pts <= lastVideoPts
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0500, TestSize.Level1)
+{
+    muxerFilter_->videoCodecMimeType_ = "video/avc";
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->lastVideoPts_.store(5000000);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 3000000; // audio pts <= lastVideoPts + SYNC_THRESHOLD_US
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_EQ(muxerFilter_->lastAudioPts_.load(), 3000000);
+    muxerFilter_->videoCodecMimeType_.clear();
+}
+
+/**
+ * @tc.name: MuxerFilter_WriteTransCoderBuffer_0600
+ * @tc.desc: WriteTransCoderBuffer audio returns buffer when videoIsEos is true (no wait)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0600, TestSize.Level1)
+{
+    muxerFilter_->videoCodecMimeType_ = "video/avc";
+    muxerFilter_->videoIsEos.store(true);
+    muxerFilter_->lastVideoPts_.store(0);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 8000000; // audio ahead, but videoIsEos so no wait
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_EQ(muxerFilter_->lastAudioPts_.load(), 8000000);
+    muxerFilter_->videoCodecMimeType_.clear();
+    muxerFilter_->videoIsEos.store(false);
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleTransCoderEos_0300
+ * @tc.desc: HandleTransCoderEos returns early when EOS flag is not set
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleTransCoderEos_0300, TestSize.Level1)
+{
+    muxerFilter_->preFilterCount_.store(2);
+    muxerFilter_->eosCount_ = 0;
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->flag_ = 0; // No EOS flag — should return early
+    bool isCompleted = false;
+    muxerFilter_->HandleTransCoderEos(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, isCompleted);
+    // isCompleted unchanged (FALSE_RETURN_NOLOG does not modify it), eosCount unchanged
+    EXPECT_FALSE(isCompleted);
+    EXPECT_EQ(muxerFilter_->eosCount_.load(), 0);
+    EXPECT_FALSE(muxerFilter_->audioIsEos.load());
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleClipEnd_0400
+ * @tc.desc: HandleClipEnd audio discards data and sets EOS when pts > clipEndTime
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleClipEnd_0400, TestSize.Level1)
+{
+    muxerFilter_->clipEndTimeUs_ = 5000000;
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 6000000; // pts > clipEndTimeUs_
+    inputBuffer->flag_ = 0;
+    bool consumed = muxerFilter_->HandleClipEnd(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, inputBufferQueue);
+    EXPECT_FALSE(consumed); // Returns false (does not consume — sends EOS-tagged buffer downstream)
+    EXPECT_TRUE((inputBuffer->flag_ & 0x01) != 0); // BUFFER_IS_EOS flag set
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleClipEnd_0500
+ * @tc.desc: HandleClipEnd sets EOS on buffer with null memory_ (no crash)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleClipEnd_0500, TestSize.Level1)
+{
+    muxerFilter_->clipEndTimeUs_ = 5000000;
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 6000000;
+    inputBuffer->flag_ = 0;
+    inputBuffer->memory_ = nullptr; // null memory_ — should not crash
+    bool consumed = muxerFilter_->HandleClipEnd(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, inputBufferQueue);
+    EXPECT_FALSE(consumed);
+    EXPECT_TRUE((inputBuffer->flag_ & 0x01) != 0); // BUFFER_IS_EOS flag set
+}
+
+/**
+ * @tc.name: MuxerFilter_AdjustPtsForClip_0400
+ * @tc.desc: AdjustPtsForClip audio frame with CODEC_CONFIG flag still offsets PTS (not zeroed)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_AdjustPtsForClip_0400, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->pts_ = 3000000;
+    inputBuffer->flag_ = 0x02; // BUFFER_IS_CODEC_CONFIG — audio should still offset, not zero
+    muxerFilter_->AdjustPtsForClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    // Audio CODEC_CONFIG is a data frame with valid PTS — should be offset, not zeroed
+    EXPECT_EQ(inputBuffer->pts_, 2000000); // 3000000 - 1000000
+}
+
+/**
+ * @tc.name: MuxerFilter_AdjustPtsForClip_0500
+ * @tc.desc: AdjustPtsForClip clamps PTS to 0 when pts < clipStartTimeUs_
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_AdjustPtsForClip_0500, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 5000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->pts_ = 2000000; // pts < clipStartTimeUs_ → std::max(2000000-5000000, 0) = 0
+    inputBuffer->flag_ = 0;
+    muxerFilter_->AdjustPtsForClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    EXPECT_EQ(inputBuffer->pts_, 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_FilterPreClipBuffers_0500
+ * @tc.desc: FilterPreClipBuffers discards video frame before clip start (non-audio else branch)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_FilterPreClipBuffers_0500, TestSize.Level1)
+{
+    muxerFilter_->clipStartTimeUs_ = 1000000;
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    inputBuffer->pts_ = 500000; // pts < clipStartTimeUs_
+    inputBuffer->flag_ = 0;
+    bool consumed = muxerFilter_->FilterPreClipBuffers(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO, inputBufferQueue);
+    EXPECT_TRUE(consumed); // Filtered (discarded)
+}
+
+/**
+ * @tc.name: MuxerFilter_LogFirstAudioAfterClip_0100
+ * @tc.desc: LogFirstAudioAfterClip increments passedCount and returns early for non-audio
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_LogFirstAudioAfterClip_0100, TestSize.Level1)
+{
+    muxerFilter_->audioClipPassedCount_.store(0);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->pts_ = 1000000;
+    // Non-audio streamType — should return early, passedCount unchanged
+    muxerFilter_->LogFirstAudioAfterClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO);
+    EXPECT_EQ(muxerFilter_->audioClipPassedCount_.load(), 0);
+    // Audio streamType — passedCount increments
+    muxerFilter_->LogFirstAudioAfterClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    EXPECT_EQ(muxerFilter_->audioClipPassedCount_.load(), 1);
+    // Second call — passed > 1, no first-frame log but count still increments
+    muxerFilter_->LogFirstAudioAfterClip(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    EXPECT_EQ(muxerFilter_->audioClipPassedCount_.load(), 2);
+}
+
+/**
+ * @tc.name: MuxerFilter_UpdateTrackEosState_0100
+ * @tc.desc: UpdateTrackEosState sets videoIsEos and audioIsEos correctly
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_UpdateTrackEosState_0100, TestSize.Level1)
+{
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    inputBuffer->pts_ = 5000000;
+    muxerFilter_->UpdateTrackEosState(inputBuffer, StreamType::STREAMTYPE_ENCODED_VIDEO);
+    EXPECT_TRUE(muxerFilter_->videoIsEos.load());
+    EXPECT_FALSE(muxerFilter_->audioIsEos.load());
+    muxerFilter_->UpdateTrackEosState(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
+    EXPECT_TRUE(muxerFilter_->audioIsEos.load());
+    // Unknown stream type — no state change, no crash
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->UpdateTrackEosState(inputBuffer, StreamType::STREAMTYPE_RAW_AUDIO);
+    EXPECT_FALSE(muxerFilter_->videoIsEos.load());
+}
+
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_PtsInterval_0100
+ * @tc.desc: OnBufferFilled if (preFilterCount_ != 1 && abs(pts diff) >= WAIT_TIME_OUT_NS) TRUE branch
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_PtsInterval_0100, TestSize.Level1)
+{
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(2);
+    muxerFilter_->isReachMaxDuration_.store(false);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_[0] = 0;
+    }
+    inputBuffer->pts_ = 4000000000; // 4s, diff from track 0 (0) = 4s >= 3s (WAIT_TIME_OUT_NS)
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        EXPECT_EQ(muxerFilter_->bufferPtsMap_[trackIndex], inputBuffer->pts_);
+    }
+}
+ 
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_PtsInterval_0200
+ * @tc.desc: OnBufferFilled if (preFilterCount_ != 1 && abs(pts diff) >= WAIT_TIME_OUT_NS) FALSE branch
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_PtsInterval_0200, TestSize.Level1)
+{
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(2);
+    muxerFilter_->isReachMaxDuration_.store(false);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_[0] = 0;
+    }
+    inputBuffer->pts_ = 1000000000; // 1s, diff from track 0 (0) = 1s < 3s (WAIT_TIME_OUT_NS)
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        EXPECT_EQ(muxerFilter_->bufferPtsMap_[trackIndex], inputBuffer->pts_);
+    }
+}
+
+// Counting AVBufferQueueProducer to verify whether ReturnBuffer is called (evidence of early-return guard)
+class CountingAVBufferQueueProducer : public OHOS::Media::Pipeline::MyAVBufferQueueProducer {
+public:
+    int32_t returnBufferCount_ = 0;
+    Status ReturnBuffer(const std::shared_ptr<AVBuffer>& inBuffer, bool available) override
+    {
+        returnBufferCount_++;
+        return Status::OK;
+    }
+};
+
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_InputBufferNull_0200
+ * @tc.desc: OnBufferFilled L424 inputBuffer==nullptr guard hits early return: no new key in bufferPtsMap_,
+ *           counting queue ReturnBuffer not called. Safety remediation null guard blocks L432-456 main path —
+ *           otherwise L449 would write bufferPtsMap_[trackIndex] and L455 would call ReturnBuffer.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_InputBufferNull_0200, TestSize.Level1)
+{
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    std::shared_ptr<AVBuffer> inputBuffer = nullptr;
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<CountingAVBufferQueueProducer> inputBufferQueue = new CountingAVBufferQueueProducer();
+    muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(1);
+    muxerFilter_->isReachMaxDuration_.store(false);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_.clear();
+    }
+    // Pass counting queue (non-null), but inputBuffer==nullptr hits L424 guard, L455 ReturnBuffer not called
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+    EXPECT_EQ(static_cast<int32_t>(muxerFilter_->bufferPtsMap_.size()), 0);
+    EXPECT_EQ(inputBufferQueue->returnBufferCount_, 0);
+}
+
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_QueueNull_0200
+ * @tc.desc: OnBufferFilled L428 inputBufferQueue==nullptr guard hits early return (inputBuffer non-null passes L424):
+ *           In non-transcoder mode, if guard missed, L449 would write bufferPtsMap_[trackIndex].
+ *           So no new trackIndex key + pre-set otherTrack key unchanged = guard indeed returns early
+ *           (distinct from L424 guard: inputBuffer is non-null here, proving L428 is hit not L424).
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_QueueNull_0200, TestSize.Level1)
+{
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    ASSERT_NE(inputBuffer, nullptr);
+    int32_t trackIndex = 1;
+    int32_t otherTrack = 0;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(1);
+    muxerFilter_->isReachMaxDuration_.store(false);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    inputBuffer->pts_ = 5000000;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_.clear();
+        muxerFilter_->bufferPtsMap_[otherTrack] = 0;  // pre-set otherTrack key, verify L449 won't add trackIndex key
+    }
+    // Intentionally pass nullptr queue to trigger L428 guard
+    sptr<AVBufferQueueProducer> nullQueue = nullptr;
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, nullQueue);
+    std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+    // Guard hit: trackIndex key absent, map size stays 1
+    EXPECT_EQ(static_cast<int32_t>(muxerFilter_->bufferPtsMap_.count(trackIndex)), 0);
+    EXPECT_EQ(static_cast<int32_t>(muxerFilter_->bufferPtsMap_.size()), 1);
+}
+
+/**
+ * @tc.name: MuxerFilter_SetParameter_Null_0100
+ * @tc.desc: SetParameter nullptr guard (L219) — early return, mediaMuxer_->SetParameter not called;
+ *           positive control — non-null parameter is forwarded verbatim (same object + content)
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_SetParameter_Null_0100, TestSize.Level1)
+{
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    // Guard path: nullptr triggers SUT L219 FALSE_RETURN_MSG, mediaMuxer_->SetParameter must not be called
+    EXPECT_CALL(*mockMediaMuxer, SetParameter(testing::_)).Times(0);
+    muxerFilter_->SetParameter(nullptr);
+
+    // Positive control: non-null parameter is forwarded to mediaMuxer_->SetParameter verbatim
+    const std::string testMime = "video/avc";
+    std::shared_ptr<Meta> param = std::make_shared<Meta>();
+    param->SetData(Tag::MIME_TYPE, testMime);
+    std::shared_ptr<Meta> capturedParam;
+    EXPECT_CALL(*mockMediaMuxer, SetParameter(testing::_))
+        .Times(1)
+        .WillOnce(testing::DoAll(testing::SaveArg<0>(&capturedParam), testing::Return(Status::OK)));
+    muxerFilter_->SetParameter(param);
+    EXPECT_EQ(capturedParam.get(), param.get());
+    std::string forwardedMime;
+    ASSERT_TRUE(capturedParam != nullptr);
+    EXPECT_TRUE(capturedParam->GetData(Tag::MIME_TYPE, forwardedMime));
+    EXPECT_EQ(forwardedMime, testMime);
+}
+
+/**
+ * @tc.name: MuxerFilter_SetUserMeta_Null_0100
+ * @tc.desc: SetUserMeta nullptr guard (L228) — returns ERROR_INVALID_PARAMETER
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_SetUserMeta_Null_0100, TestSize.Level1)
+{
+    muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
+    Status ret = muxerFilter_->SetUserMeta(nullptr);
+    EXPECT_EQ(ret, Status::ERROR_INVALID_PARAMETER);
+}
+
+/**
+ * @tc.name: MuxerFilter_HandleTransCoderComplete_0100
+ * @tc.desc: OnTransCoderBufferFilled triggers HandleTransCoderComplete when eosCount_==preFilterCount_
+ *           covers L512 stopCount_.store(preFilterCount_.load())
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleTransCoderComplete_0100, TestSize.Level1)
+{
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
+    muxerFilter_->eosCount_ = 0;
+    muxerFilter_->preFilterCount_.store(1);
+    muxerFilter_->videoIsEos.store(false);
+    muxerFilter_->audioIsEos.store(false);
+    inputBuffer->flag_ = 1; // EOS flag
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    EXPECT_CALL(*mockMediaMuxer, Stop()).WillOnce(testing::Return(Status::OK));
+    muxerFilter_->OnTransCoderBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    // After EOS on video with preFilterCount_=1, eosCount_ becomes 1 == preFilterCount_,
+    // HandleTransCoderComplete runs, stopCount_ should be set to preFilterCount_ (1)
+    EXPECT_EQ(muxerFilter_->stopCount_.load(), muxerFilter_->preFilterCount_.load());
 }
 }  // namespace Pipeline
 }  // namespace Media

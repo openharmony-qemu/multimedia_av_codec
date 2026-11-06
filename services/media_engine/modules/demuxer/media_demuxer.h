@@ -60,7 +60,7 @@ class InterstitialScheduler;
 using MediaSource = OHOS::Media::Plugins::MediaSource;
 using MediaSyncManager = OHOS::Media::Pipeline::MediaSyncManager;
 using FileType = OHOS::Media::Plugins::FileType;
-using funcPreReadSample = std::function<int64_t(int32_t trackId)>;
+using FuncPreReadSample = std::function<int64_t(int32_t trackId)>;
 using CachePressureCallback = std::function<void(uint32_t trackId, uint32_t cachedBytes)>;
 
 extern std::unordered_set<FileType> ptsManagedFileTypes;
@@ -258,6 +258,7 @@ public:
     std::shared_ptr<InterstitialScheduler> GetInterstitialScheduler() const;
     bool HasVideo();
     bool HasAudio();
+    int64_t GetTranscoderStartPtsValue() const { return transcoderStartPts_ > 0 ? transcoderStartPts_ : 0; }
     bool IsSeekToTimeSupported();
     const std::string& GetOriginalCodecName() const;
 
@@ -282,10 +283,17 @@ public:
     Status SetPlayStrategy(const std::shared_ptr<PlayStrategy> playStrategy);
     bool IsCloudFd();
     void SetCodecList(const std::shared_ptr<MediaAVCodec::AVCodecList> &codecList);
+    using CodecListCreator = std::function<std::shared_ptr<MediaAVCodec::AVCodecList>()>;
+    void SetCodecListCreator(CodecListCreator creator);
     void OnNewTrackRender(uint64_t renderSeqNum);
     bool IsNeedSelectTrack(int32_t trackId);
     int32_t GetBuiltInSubtitleNum();
     bool IsBuiltInSubtitleTrackId(int32_t trackId);
+    void UpdateAudioTrack(int32_t trackId);
+    void ResetForSeek(int64_t seekTime);
+
+    static constexpr int32_t TRACK_ID_INVALID = -1;
+
 private:
     class AVBufferQueueProducerListener;
     class TrackWrapper;
@@ -372,7 +380,6 @@ private:
     std::string audioMime_{};
     std::string originalCodecName_{};
 
-    static constexpr int32_t TRACK_ID_INVALID = -1;
     static constexpr int32_t DEFAULT_DECODE_FRAMERATE_UPPER_LIMIT = 120;
     static inline bool IsValidTrackId(const int32_t trackId) { return trackId >= 0; }
 
@@ -595,6 +602,9 @@ private:
     Status PauseConsumerTaskByTrackId(int32_t trackId);
     void InitBuiltInSubtitleTrack();
     Status InitBuiltInSubtitleBufferQueue(int32_t trackId, const sptr<AVBufferQueueProducer>& producer);
+    void CorrectVideoPtsIfMissing(int32_t trackId, const std::shared_ptr<AVBuffer> &sample);
+    void RestoreSamplePtsDtsIfInvalid(int32_t trackId, const std::shared_ptr<AVBuffer> &sample);
+    void CacheAndInvalidateVideoSample(int32_t trackId, const std::shared_ptr<AVBuffer> &sample);
 
     std::atomic<bool> isFlvLiveSelectingBitRate_ = false;
     uint64_t demuxerCacheDuration_ = 0;
@@ -615,7 +625,7 @@ private:
     std::unordered_map<uint32_t, uint32_t> trackMemoryUsages_; // Event parameter
     std::mutex memoryReportLimitMutex_ {};
     std::unordered_map<int32_t, uint32_t> memoryReportLimitCount_;
-    std::unordered_map<uint32_t, funcPreReadSample> funcBeforeReadSampleMap_;
+    std::unordered_map<uint32_t, FuncPreReadSample> funcBeforeReadSampleMap_;
 
     std::map<int32_t, std::shared_ptr<SampleQueue>> sampleQueueMap_;
     std::map<int32_t, bool> hlsSegmentEosMap_;
@@ -778,6 +788,7 @@ private:
     int64_t lastCheckAutoSelectTimeMs_ {0};
     uint32_t lastAutoSelectBitRate_ {0};
     std::shared_ptr<MediaAVCodec::AVCodecList> codecList_ {nullptr};
+    CodecListCreator codecListCreator_ {nullptr};
     std::unique_ptr<FilteredStreamMap> filteredStreamMap_;
     int64_t videoAudioBasePtsDiff = -1;
 
@@ -797,6 +808,10 @@ private:
     std::string lastReportedOriginCodecs_;
     int32_t lastReportedVideoType_{0};
     std::map<int32_t, int64_t> lastSubtitlePtsMap_;
+    std::atomic<int64_t> lastVideoDts_ {HST_TIME_NONE};
+    std::atomic<int64_t> seekTime_ {0};
+    std::atomic<int64_t> currentVideoPts_ {0};
+    std::atomic<int64_t> currentVideoDts_ {0};
     
     void RecordMediaChange(const MediaChangeParams& params);
     bool IsBackToOriginalStream(const MediaChangeRecord& firstRecord, const MediaChangeRecord& lastRecord);

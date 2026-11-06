@@ -18,6 +18,7 @@
 #include <limits>
 #include "meta/mime_type.h"
 #include "common/log.h"
+#include "mpeg4_format_checker.h"
 #include "mpeg4_sample_helper.h"
 
 namespace {
@@ -46,8 +47,22 @@ constexpr uint32_t BYTE_BITS = 8;
 constexpr uint32_t DUL_BYTE_BITS = 16;
 constexpr uint32_t HALF_BYTE_NUMBER = 2;
 constexpr size_t PREVIOUS_ENTRY_INDEX_OFFSET = 2;
+constexpr size_t SINGLE_MEDIA_EDIT_COUNT = 1;
 // Match FFmpeg's default max_stts_delta: allow a negative correction up to 10 seconds at 48 kHz.
 constexpr uint32_t MAX_STTS_DELTA = std::numeric_limits<uint32_t>::max() - 48000U * 10U;
+
+static bool ShouldKeepRawTimelineForZeroDurationMediaEdit(
+    const std::vector<MPEG4SampleHelper::EditListEntry>& editListEntries, TrackType trackType,
+    const std::string& mimeType, int64_t rawTotalDuration)
+{
+    if (editListEntries.size() != SINGLE_MEDIA_EDIT_COUNT || editListEntries.front().mediaTime < 0 ||
+        editListEntries.front().duration != 0 || rawTotalDuration <= 0) {
+        return false;
+    }
+    const bool isVideoLike = trackType == VIDEO_TYPE ||
+        (trackType == AUXILIARY_TYPE && IsVideoMimeType(mimeType));
+    return isVideoLike || (trackType == AUDIO_TYPE && editListEntries.front().mediaTime == 0);
+}
 
 static int64_t SaturatingAdd(int64_t left, int64_t right)
 {
@@ -697,9 +712,7 @@ Status MPEG4SampleHelper::SetTimeToSampleParams(int64_t dataOffset, size_t dataS
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read header failed");
     uint8_t version = header[0];
     uint32_t flags = GetU32Value(header, sizeof(header)) & 0x00FFFFFF;
-    if ((version != 0 && version != 1) || flags != 0) {
-        return Status::ERROR_INVALID_DATA;
-    }
+    FALSE_RETURN_V_NOLOG((version == 0 || version == 1) && flags == 0, Status::ERROR_INVALID_DATA);
 
     uint32_t numSttsEntries = GetU32Value(&header[4]);
     FALSE_RETURN_V_MSG_E(numSttsEntries <= MAX_TIMING_TABLE_ENTRY_COUNT, Status::ERROR_INVALID_DATA,
@@ -723,7 +736,13 @@ Status MPEG4SampleHelper::SetTimeToSampleParams(int64_t dataOffset, size_t dataS
     int64_t correctedDts = 0;
     for (uint32_t i = 0; i < numSttsEntries; ++i) {
         uint32_t sampleCount = GetU32Value(data.get() + i * sizeof(SttsEntry));
-        FALSE_RETURN_V_MSG_E(sampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid stts sample count");
+        if (sampleCount == 0) {
+            // Aligned with FFmpeg mov_read_stts(): a zero-count entry contributes no samples and
+            // is skipped instead of failing, so the track keeps parsing until the codec/sample
+            // entry check (e.g. ulaw audio unsupported by the mpeg4 demuxer) can decide.
+            MEDIA_LOG_D("Ignore zero-count stts entry " PUBLIC_LOG_U32, i);
+            continue;
+        }
         sttsEntry_.emplace_back(SttsEntry{
             .count = sampleCount,
             .delta = GetU32Value(data.get() + 4 + i * sizeof(SttsEntry))
@@ -778,9 +797,7 @@ Status MPEG4SampleHelper::SetCompositionTimeToSampleParams(int64_t dataOffset, s
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read header failed");
     uint8_t version = header[0];
     uint32_t flags = GetU32Value(header, sizeof(header)) & 0x00FFFFFF;
-    if ((version != 0 && version != 1) || flags != 0) {
-        return Status::ERROR_INVALID_DATA;
-    }
+    FALSE_RETURN_V_NOLOG((version == 0 || version == 1) && flags == 0, Status::ERROR_INVALID_DATA);
 
     uint32_t numCttsEntries = GetU32Value(&header[4]);
     FALSE_RETURN_V_MSG_E(numCttsEntries <= MAX_TIMING_TABLE_ENTRY_COUNT, Status::ERROR_INVALID_DATA,
@@ -885,7 +902,7 @@ Status MPEG4SampleHelper::SetFieldSize(uint32_t atomType, int64_t &currentOffset
         uint8_t sizeBuffer[4];
         Status ret = dataReader_->ReadUintData(currentOffset, sizeBuffer, sizeof(sizeBuffer));
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read sizeBuffer failed");
-        fieldSize = GetU32Value(sizeBuffer);
+        fieldSize = GetU32Value(sizeBuffer, sizeof(sizeBuffer));
         currentOffset += sizeof(uint32_t);
 
         FALSE_RETURN_V_NOLOG(fieldSize == HALF_BYTE_BITS || fieldSize == BYTE_BITS || fieldSize == DUL_BYTE_BITS,
@@ -968,7 +985,7 @@ Status MPEG4SampleHelper::SetSampleSizeParams(uint32_t atomType, int64_t dataOff
     uint8_t entryBuffer[4];
     ret = dataReader_->ReadUintData(currentOffset, entryBuffer, sizeof(entryBuffer));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read entryBuffer failed");
-    uint32_t numSampleSizes = GetU32Value(entryBuffer);
+    uint32_t numSampleSizes = GetU32Value(entryBuffer, sizeof(entryBuffer));
     sampleSizeCount_ = numSampleSizes;
     currentOffset += sizeof(uint32_t);
     if (!numSampleSizes) {
@@ -1887,7 +1904,10 @@ bool MPEG4SampleHelper::IsSyncSample(const std::vector<StssEntry>& syncSamples, 
     uint32_t sampleIndex) const
 {
     if (emptyStss_) {
-        return sampleIndex == 0;
+        // FFmpeg mov_read_stss sets keyframe_absent for an empty stss (entries == 0); mov_build_index
+        // then marks every sample of an audio track (need_parse_audio_info: AUDIO or AUXILIARY + audio
+        // mime) as keyframe, while other tracks fall back to the first sample only.
+        return NeedParseAudioInfo(mimeType_, trackType_) || sampleIndex == 0;
     }
     if (allSamplesSync) {
         return true;
@@ -1904,12 +1924,16 @@ int64_t MPEG4SampleHelper::FindPrevClosestIndex(const std::vector<SampleIndexEnt
         timestampPts -= dtsShift_;
     }
     int64_t found = -1;
+    int64_t foundDts = std::numeric_limits<int64_t>::min();
     for (size_t i = 0; i < entries.size(); ++i) {
         if (entries[i].dts > timestampPts) {
             break;
         }
-        if (anyFrame || IsSyncSample(syncSamples, allSamplesSync, static_cast<uint32_t>(i))) {
+        bool isCandidate = anyFrame || IsSyncSample(syncSamples, allSamplesSync, static_cast<uint32_t>(i));
+        bool isNewerDts = found < 0 || entries[i].dts > foundDts;
+        if (isCandidate && isNewerDts) {
             found = static_cast<int64_t>(i);
+            foundDts = entries[i].dts;
         }
     }
     while (!cttsEntry_.empty() && found >= 0) {
@@ -2087,7 +2111,9 @@ void MPEG4SampleHelper::FinalizeAppliedEditList(EditListBuildContext& buildCtx)
 {
     if (buildCtx.minCorrectedPts >= 0) {
         buildCtx.minCorrectedPts -= buildCtx.emptyEditsDuration;
-        if (trackType_ == VIDEO_TYPE && buildCtx.minCorrectedPts > 0) {
+        bool isVideoLike = trackType_ == VIDEO_TYPE ||
+            (trackType_ == AUXILIARY_TYPE && IsVideoMimeType(mimeType_));
+        if (isVideoLike && buildCtx.minCorrectedPts > 0) {
             for (auto& entry : buildCtx.newEntries) {
                 entry.dts -= buildCtx.minCorrectedPts;
             }
@@ -2135,6 +2161,12 @@ MPEG4SampleHelper::EditListRestoreGuard::~EditListRestoreGuard()
 Status MPEG4SampleHelper::ApplyEditList()
 {
     if (editListEntries_.empty() || sampleIndexEntry_.empty()) {
+        return Status::OK;
+    }
+    if (ShouldKeepRawTimelineForZeroDurationMediaEdit(editListEntries_, trackType_, mimeType_, rawTotalDuration_)) {
+        // FFmpeg mov_fix_index projects this malformed zero-duration edit to an empty index. Deliberately
+        // preserve the positive native media timeline for playback recovery; editListApplied_ prevents seek shifts.
+        editListApplied_ = true;
         return Status::OK;
     }
     FALSE_RETURN_V_MSG_E(movieTimeScale_ > 0 && trackTimeScale_ > 0, Status::ERROR_INVALID_DATA,

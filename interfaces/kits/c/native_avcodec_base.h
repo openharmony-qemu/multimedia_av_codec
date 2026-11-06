@@ -584,6 +584,13 @@ extern const char *OH_AVCODEC_MIMETYPE_AUDIO_DTS;
 extern const char *OH_AVCODEC_MIMETYPE_AUDIO_COOK;
 
 /**
+ * @brief MIME type of the DSD audio decoder.
+ * @syscap SystemCapability.Multimedia.Media.CodecBase
+ * @since 26.2.0
+ */
+extern const char *OH_AVCODEC_MIMETYPE_AUDIO_DSD;
+
+/**
  * @brief Key for timeStamp in surfacebuffer, value type is int64_t.
  * @syscap SystemCapability.Multimedia.Media.CodecBase
  * @since 9
@@ -1253,6 +1260,15 @@ extern const char *OH_MD_KEY_ENABLE_MOOV_FRONT;
  * @since 20
 */
 extern const char *OH_MD_KEY_VIDEO_ENCODER_ENABLE_B_FRAME;
+
+/**
+ * @brief Key for enabling open GOP encoding for video encoder.
+ * The value type is int32_t (0 or 1): 1 is enabled, 0 otherwise.
+ *
+ * @syscap SystemCapability.Multimedia.Media.CodecBase
+ * @since 26.1.0
+ */
+extern const char *OH_MD_KEY_VIDEO_ENCODER_ENABLE_OPEN_GOP;
 
 /**
  * @brief Key for describing the maximum B-frame count of video encoder, value type is int32_t.

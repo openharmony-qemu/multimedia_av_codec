@@ -16,6 +16,9 @@
 #define MEDIA_PLUGIN
 #define HST_LOG_TAG "MPEG4DemuxerPlugin"
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <numeric>
 #include <string>
 #include <sstream>
 #include <iomanip>
@@ -24,6 +27,7 @@
 #include <deque>
 
 #include "avcodec_trace.h"
+#include "avc_parser_impl.h"
 #include "demuxer_utils.h"
 #include "securec.h"
 #include "converter.h"
@@ -62,6 +66,13 @@ constexpr int32_t RANK_MAX = 100 + 1; // 适配自研优先
 constexpr int32_t READ_LEN = 8;
 constexpr int32_t MIN_ATOM_SIZE = 16;
 constexpr int64_t SNIFF_DATA_SIZE = 2048;
+constexpr uint32_t H264_MACROBLOCK_ALIGN_SIZE = 16;
+
+uint32_t AlignToH264MacroBlock(uint32_t value)
+{
+    return (value + H264_MACROBLOCK_ALIGN_SIZE - 1) / H264_MACROBLOCK_ALIGN_SIZE *
+        H264_MACROBLOCK_ALIGN_SIZE;
+}
 
 static const std::set<SeekMode>  g_seekMode = {
     SeekMode::SEEK_PREVIOUS_SYNC,
@@ -103,6 +114,47 @@ constexpr uint32_t NON_UNIFORM_STTS_SAMPLE_RATIO = 10;
 // frameRateDen * CODEC_FRAME_RATE_PLAUSIBILITY_FACTOR > frameRateNum (a plausible rate below 1000 fps);
 // bogus rates such as 90000/1 leave the duration at 0.
 constexpr uint64_t CODEC_FRAME_RATE_PLAUSIBILITY_FACTOR = 1000;
+// FFmpeg ff_rfps_calculate estimates r_frame_rate from the first RFPS_ANALYZE_FRAME_LIMIT sample
+// timestamps (mov_build_index feeds ff_rfps_add_frame for the first 100 samples only), matching the
+// container-derived standard frame rate list built by get_std_framerate (demux.c). H.264/HEVC are
+// always considered to have an unreliable time base (tb_unreliable), so only these branches apply.
+constexpr uint32_t RFPS_ANALYZE_FRAME_LIMIT = 100;
+constexpr uint32_t RFPS_STD_RATE_FIRST_SEGMENT = 30 * 12; // 360 rates: (i + 1) * 1001
+constexpr uint32_t RFPS_STD_RATE_SECOND_SEGMENT = 30; // 30 rates: (i + 31) * 1001 * 12
+constexpr uint32_t RFPS_STD_RATE_SECOND_SEGMENT_START = 31; // FFmpeg get_std_framerate offset
+constexpr uint32_t RFPS_STD_RATE_THIRD_SEGMENT = 3; // 3 rates: {80, 120, 240} * 1001 * 12
+constexpr uint32_t RFPS_STD_RATE_FOURTH_SEGMENT = 6; // 6 rates: {24, 30, 60, 12, 15, 48} * 1000 * 12
+constexpr std::array<uint32_t, RFPS_STD_RATE_THIRD_SEGMENT> RFPS_STD_RATE_THIRD_SEGMENT_FACTORS = {
+    80, 120, 240,
+};
+constexpr std::array<uint32_t, RFPS_STD_RATE_FOURTH_SEGMENT> RFPS_STD_RATE_FOURTH_SEGMENT_FACTORS = {
+    24, 30, 60, 12, 15, 48,
+};
+constexpr uint32_t RFPS_STD_RATE_ENTRY_COUNT = RFPS_STD_RATE_FIRST_SEGMENT + RFPS_STD_RATE_SECOND_SEGMENT +
+    RFPS_STD_RATE_THIRD_SEGMENT + RFPS_STD_RATE_FOURTH_SEGMENT;
+constexpr uint32_t RFPS_PHASE_COUNT = 2; // FFmpeg tracks two 1/2-tick phases per standard rate
+constexpr uint32_t RFPS_STD_RATE_FINAL_SEGMENT_SCALE = 1000;
+constexpr int64_t RFPS_STD_TIMEBASE_NUM = 1001;
+constexpr int64_t RFPS_STD_TIMEBASE_DEN = 12;
+constexpr int64_t RFPS_STD_TIMEBASE = RFPS_STD_TIMEBASE_NUM * RFPS_STD_TIMEBASE_DEN;
+constexpr double RFPS_HALF_TICK_DOUBLE = 0.5;
+constexpr double RFPS_INVALID_ERROR = 1e10; // duration_error entries above this are rejected
+constexpr double RFPS_ERROR_REJECT_THRESHOLD = 0.04;
+constexpr double RFPS_INITIAL_BEST_ERROR = 0.01;
+constexpr double RFPS_BEST_ERROR_FLOOR = 1e-9;
+constexpr uint32_t RFPS_ERROR_REFRESH_INTERVAL = 10;
+constexpr uint32_t RFPS_GCD_MIN_GAP_COUNT = 3; // ignore the first 4 duration values (duration_count > 3)
+constexpr uint32_t RFPS_GCD_MIN_FRAME_COUNT = 15; // duration_count > 15 for the gcd branch
+constexpr uint32_t RFPS_STD_MIN_GAP_COUNT = 1; // duration_count > 1 for the standard-rate branch
+constexpr int64_t RFPS_TIME_BASE_GRANULARITY = 500;
+constexpr double RFPS_AVG_DURATION_MIN_RATIO = 0.8; // skip rates slower than 80% of the average duration
+constexpr double RFPS_RATE_ACCEPT_RATIO = 1.01; // accept at most 1% above the reference rate
+constexpr double RFPS_INVALID_ERROR_MARK = RFPS_INVALID_ERROR * RFPS_PHASE_COUNT;
+constexpr uint64_t REDUCE_MAX_RATIONAL = std::numeric_limits<int>::max();
+constexpr uint64_t REDUCE_MEDIAN_TERM = 2; // continued-fraction median check, mirrors FFmpeg av_reduce
+// FFmpeg compute_frame_duration uses 2 ticks per frame for field-capable codecs (AV_CODEC_PROP_FIELDS,
+// H.264) when deriving the duration from the SPS codec framerate.
+constexpr uint32_t VIDEO_TICKS_PER_FIELD_FRAME = 2;
 
 struct MpegAudioFrameInfo {
     int32_t size = 0;
@@ -320,10 +372,23 @@ constexpr uint8_t AVC_NAL_LENGTH_SIZE_OFFSET = 4;
 constexpr uint8_t AVC_NAL_LENGTH_SIZE_MASK = 0x03;
 constexpr uint8_t AVC_NAL_TYPE_MASK = 0x1F;
 constexpr uint8_t AVC_IDR_NAL_TYPE = 5;
+constexpr uint8_t AVC_SLICE_NAL_TYPE = 1;
+// AVC Prefix NALs can carry Annex-B units in malformed NALFF samples.
+constexpr uint8_t AVC_PREFIX_NAL_TYPE = 14;
 constexpr uint8_t AVC_MIN_NAL_LENGTH_SIZE = 1;
 constexpr uint8_t AVC_MAX_NAL_LENGTH_SIZE = 4;
+constexpr size_t AVC_ANNEXB_SCAN_BUFFER_SIZE = 4 * 1024;
+constexpr uint8_t AVC_ANNEXB_START_CODE_ZERO_COUNT = 2;
 constexpr uint8_t BITS_PER_BYTE = 8;
+constexpr uint32_t AVC_SLICE_TYPE_MODULUS = 5; // H.264 slice_type 0~9 mapped by %5: 0/5=P, 1/6=B, 2/7=I, 3/8=SP, 4/9=SI
+constexpr uint32_t AVC_SLICE_TYPE_I = 2; // slice_type %% AVC_SLICE_TYPE_MODULUS == 2 maps to an I slice
+constexpr uint32_t AVC_SLICE_HEADER_SCAN_SIZE = 64;
 constexpr int64_t MAX_AVC_IDR_SCAN_SIZE = 64 * 1024 * 1024;
+
+struct AvcSliceHeaderInfo {
+    uint32_t ppsId = 0;
+    uint32_t pictType = 0;
+};
 
 struct ReadSamplePacketAttr {
     int64_t ptsUs = 0;
@@ -449,6 +514,290 @@ bool NeedsCttsFrameRateDuration(const std::shared_ptr<MPEG4AtomParser::Track>& t
     return IsVideoLikeTrackForDuration(track) && !track->sampleHelper->cttsEntry_.empty();
 }
 
+uint32_t GetStdFramerate(int32_t index)
+{
+    if (index < static_cast<int32_t>(RFPS_STD_RATE_FIRST_SEGMENT)) {
+        return static_cast<uint32_t>(index + 1) * RFPS_STD_TIMEBASE_NUM;
+    }
+    index -= static_cast<int32_t>(RFPS_STD_RATE_FIRST_SEGMENT);
+    if (index < static_cast<int32_t>(RFPS_STD_RATE_SECOND_SEGMENT)) {
+        return static_cast<uint32_t>(index + RFPS_STD_RATE_SECOND_SEGMENT_START) * RFPS_STD_TIMEBASE;
+    }
+    index -= static_cast<int32_t>(RFPS_STD_RATE_SECOND_SEGMENT);
+    if (index < static_cast<int32_t>(RFPS_STD_RATE_THIRD_SEGMENT)) {
+        return RFPS_STD_RATE_THIRD_SEGMENT_FACTORS[index] * RFPS_STD_TIMEBASE;
+    }
+    index -= static_cast<int32_t>(RFPS_STD_RATE_THIRD_SEGMENT);
+    return RFPS_STD_RATE_FOURTH_SEGMENT_FACTORS[index] * RFPS_STD_RATE_FINAL_SEGMENT_SCALE *
+        RFPS_STD_TIMEBASE_DEN;
+}
+
+double DivideByTimeScale(int64_t value, int32_t timeScale)
+{
+    return timeScale > 0 ? static_cast<double>(value) / timeScale : 0.0;
+}
+
+bool ReduceRational(uint64_t num, uint64_t den, uint64_t max, uint32_t& outNum, uint32_t& outDen)
+{
+    FALSE_RETURN_V_NOLOG(num > 0 && den > 0 && max > 0, false);
+    uint64_t gcd = std::gcd(num, den);
+    FALSE_RETURN_V_NOLOG(gcd > 0, false);
+    num /= gcd;
+    den /= gcd;
+    uint64_t a0Num = 0;
+    uint64_t a0Den = 1;
+    uint64_t a1Num = 1;
+    uint64_t a1Den = 0;
+    if (num <= max && den <= max) {
+        a1Num = num;
+        a1Den = den;
+        den = 0;
+    }
+    while (den != 0) {
+        uint64_t x = num / den;
+        uint64_t nextDen = num - den * x;
+        uint64_t a2Num = x * a1Num + a0Num;
+        uint64_t a2Den = x * a1Den + a0Den;
+        if (a2Num > max || a2Den > max) {
+            if (a1Num != 0) {
+                x = (max - a0Num) / a1Num;
+            }
+            if (a1Den != 0) {
+                x = std::min(x, (max - a0Den) / a1Den);
+            }
+            if (den * (REDUCE_MEDIAN_TERM * x * a1Den + a0Den) > num * a1Den) {
+                a1Num = x * a1Num + a0Num;
+                a1Den = x * a1Den + a0Den;
+            }
+            break;
+        }
+        a0Num = a1Num;
+        a0Den = a1Den;
+        a1Num = a2Num;
+        a1Den = a2Den;
+        num = den;
+        den = nextDen;
+    }
+    FALSE_RETURN_V_NOLOG(a1Num <= max && a1Den <= max, false);
+    outNum = static_cast<uint32_t>(a1Num);
+    outDen = static_cast<uint32_t>(a1Den);
+    return true;
+}
+
+struct RfpsAnalyzer {
+    std::array<std::array<double, RFPS_STD_RATE_ENTRY_COUNT>, RFPS_PHASE_COUNT> errorSum{};
+    std::array<std::array<double, RFPS_STD_RATE_ENTRY_COUNT>, RFPS_PHASE_COUNT> errorSq{};
+    int64_t durationSum = 0;
+    uint32_t durationCount = 0;
+    uint64_t durationGcd = 0;
+};
+
+void RfpsAddFrame(RfpsAnalyzer& analyzer, int64_t dts, int64_t lastDts, int32_t timeScale)
+{
+    if (timeScale <= 0) {
+        return;
+    }
+    double dtsSeconds = DivideByTimeScale(dts, timeScale);
+    uint64_t duration = static_cast<uint64_t>(dts - lastDts);
+    for (uint32_t i = 0; i < RFPS_STD_RATE_ENTRY_COUNT; ++i) {
+        if (analyzer.errorSq[0][i] >= RFPS_INVALID_ERROR) {
+            continue;
+        }
+        double frameRate = static_cast<double>(GetStdFramerate(i));
+        double sdts = dtsSeconds * frameRate / RFPS_STD_TIMEBASE;
+        for (uint32_t j = 0; j < RFPS_PHASE_COUNT; ++j) {
+            double halfTick = static_cast<double>(j) * RFPS_HALF_TICK_DOUBLE;
+            int64_t ticks = static_cast<int64_t>(std::llrint(sdts + halfTick));
+            double error = sdts - static_cast<double>(ticks) + halfTick;
+            analyzer.errorSum[j][i] += error;
+            analyzer.errorSq[j][i] += error * error;
+        }
+    }
+    if (analyzer.durationSum <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(duration)) {
+        ++analyzer.durationCount;
+        analyzer.durationSum += static_cast<int64_t>(duration);
+    }
+    if (analyzer.durationCount % RFPS_ERROR_REFRESH_INTERVAL == 0) {
+        double count = static_cast<double>(analyzer.durationCount);
+        for (uint32_t i = 0; i < RFPS_STD_RATE_ENTRY_COUNT; ++i) {
+            if (analyzer.errorSq[0][i] >= RFPS_INVALID_ERROR) {
+                continue;
+            }
+            double mean0 = analyzer.errorSum[0][i] / count;
+            double error0 = analyzer.errorSq[0][i] / count - mean0 * mean0;
+            double mean1 = analyzer.errorSum[1][i] / count;
+            double error1 = analyzer.errorSq[1][i] / count - mean1 * mean1;
+            if (error0 > RFPS_ERROR_REJECT_THRESHOLD && error1 > RFPS_ERROR_REJECT_THRESHOLD) {
+                analyzer.errorSq[0][i] = RFPS_INVALID_ERROR_MARK;
+                analyzer.errorSq[1][i] = RFPS_INVALID_ERROR_MARK;
+            }
+        }
+    }
+    if (analyzer.durationCount > RFPS_GCD_MIN_GAP_COUNT) {
+        analyzer.durationGcd = std::gcd(analyzer.durationGcd, duration);
+    }
+}
+
+void RfpsEstimateFrameRate(const RfpsAnalyzer& analyzer, int32_t timeScale, uint32_t& rateNum,
+    uint32_t& rateDen)
+{
+    rateNum = 0;
+    rateDen = 0;
+    if (timeScale <= 0) {
+        return;
+    }
+    uint64_t timeScaleU = static_cast<uint64_t>(timeScale);
+    if (analyzer.durationCount > RFPS_GCD_MIN_FRAME_COUNT &&
+        analyzer.durationGcd > std::max<uint64_t>(1, timeScaleU / RFPS_TIME_BASE_GRANULARITY) &&
+        analyzer.durationGcd < static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        if (ReduceRational(timeScaleU, analyzer.durationGcd, REDUCE_MAX_RATIONAL, rateNum, rateDen) &&
+            rateNum != 0) {
+            return;
+        }
+    }
+    if (analyzer.durationCount <= RFPS_STD_MIN_GAP_COUNT || rateNum != 0) {
+        return;
+    }
+    double bestError = RFPS_INITIAL_BEST_ERROR;
+    uint32_t bestRate = 0;
+    double refRate = static_cast<double>(timeScale);
+    double avgDuration = DivideByTimeScale(analyzer.durationSum, timeScale) /
+        static_cast<double>(analyzer.durationCount);
+    for (uint32_t i = 0; i < RFPS_STD_RATE_ENTRY_COUNT; ++i) {
+        uint32_t rate = GetStdFramerate(i);
+        if (rate == 0) {
+            continue;
+        }
+        // FFmpeg runs the estimate at header time with codec_info_duration == 0, which skips
+        // standard rates below 1001 * 12 (demux.c: "if (!codec_info_duration && framerate < 1001*12)").
+        if (rate < RFPS_STD_TIMEBASE) {
+            continue;
+        }
+        double minDuration = RFPS_STD_TIMEBASE * RFPS_AVG_DURATION_MIN_RATIO / rate;
+        if (avgDuration < minDuration) {
+            continue;
+        }
+        for (uint32_t j = 0; j < RFPS_PHASE_COUNT; ++j) {
+            double count = static_cast<double>(analyzer.durationCount);
+            double mean = analyzer.errorSum[j][i] / count;
+            double error = analyzer.errorSq[j][i] / count - mean * mean;
+            if (error < bestError && bestError > RFPS_BEST_ERROR_FLOOR) {
+                bestError = error;
+                bestRate = rate;
+            }
+        }
+    }
+    if (bestRate != 0 &&
+        static_cast<double>(bestRate) / RFPS_STD_TIMEBASE < RFPS_RATE_ACCEPT_RATIO * refRate) {
+        (void)ReduceRational(bestRate, RFPS_STD_TIMEBASE, REDUCE_MAX_RATIONAL, rateNum, rateDen);
+    }
+}
+
+void CalculateTrackRFrameRate(const std::shared_ptr<MPEG4AtomParser::Track>& track)
+{
+    if (track == nullptr || track->sampleHelper == nullptr || track->timeScale <= 0 ||
+        track->codecParms.trackType != VIDEO_TYPE) {
+        return;
+    }
+    const std::string& mime = track->sampleHelper->mimeType_;
+    if (mime != MimeType::VIDEO_AVC && mime != MimeType::VIDEO_HEVC) {
+        return;
+    }
+    uint32_t entryCount = track->sampleHelper->GetSttsEntryCount();
+    if (entryCount == 0) {
+        return;
+    }
+    // FFmpeg mov_build_index feeds ff_rfps_add_frame the first 100 sample timestamps (raw stts
+    // accumulation with advanced_editlist keeping current_dts starting at 0).
+    RfpsAnalyzer analyzer;
+    int64_t dts = 0;
+    int64_t lastDts = 0;
+    bool hasLastDts = false;
+    uint32_t frames = 0;
+    bool limitReached = false;
+    for (uint32_t i = 0; i < entryCount && !limitReached; ++i) {
+        uint32_t count = track->sampleHelper->GetSampleCountOfSttsEntry(i);
+        int64_t delta = static_cast<int64_t>(track->sampleHelper->GetSampleDeltaOfSttsEntry(i));
+        for (uint32_t k = 0; k < count; ++k) {
+            if (frames >= RFPS_ANALYZE_FRAME_LIMIT) {
+                limitReached = true;
+                break;
+            }
+            ++frames;
+            int64_t sampleDts = dts;
+            dts += delta;
+            if (hasLastDts && sampleDts > lastDts &&
+                sampleDts - lastDts < std::numeric_limits<int64_t>::max()) {
+                RfpsAddFrame(analyzer, sampleDts, lastDts, track->timeScale);
+            }
+            lastDts = sampleDts;
+            hasLastDts = true;
+        }
+    }
+    uint32_t rateNum = 0;
+    uint32_t rateDen = 0;
+    RfpsEstimateFrameRate(analyzer, track->timeScale, rateNum, rateDen);
+    track->rFrameRateNum = rateNum;
+    track->rFrameRateDen = rateDen;
+    track->rFrameRateParsed = rateNum != 0 && rateDen != 0;
+}
+
+bool GetVideoFrameDurationFraction(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+    uint64_t& num, uint64_t& den)
+{
+    FALSE_RETURN_V_NOLOG(IsValidTrack(track), false);
+    const std::string& mime = track->sampleHelper->mimeType_;
+    if (mime == MimeType::VIDEO_HEVC) {
+        // FFmpeg has no HEVC parser (pc == NULL), so compute_frame_duration branch 1
+        // (r_frame_rate) applies whenever a rate was estimated.
+        if (track->rFrameRateParsed) {
+            num = track->rFrameRateDen;
+            den = track->rFrameRateNum;
+            return num > 0 && den > 0;
+        }
+        return false;
+    }
+    if (mime == MimeType::VIDEO_AVC) {
+        // H.264 always has the h264 parser (pc != NULL): compute_frame_duration branch 1
+        // (r_frame_rate) only applies when no SPS codec framerate exists; otherwise branch 4
+        // derives the duration from the codec framerate with 2 ticks per frame
+        // (AV_CODEC_PROP_FIELDS), and a bogus rate (frameRateDen * 1000 <= frameRateNum) leaves
+        // the duration undefined instead of falling back to r_frame_rate.
+        if (track->codecFrameRateParsed) {
+            if (track->codecFrameRateNum > 0 && track->codecFrameRateDen > 0 &&
+                track->codecFrameRateDen * CODEC_FRAME_RATE_PLAUSIBILITY_FACTOR > track->codecFrameRateNum) {
+                num = track->codecFrameRateDen;
+                den = static_cast<uint64_t>(track->codecFrameRateNum) * VIDEO_TICKS_PER_FIELD_FRAME;
+                return true;
+            }
+            return false;
+        }
+        if (track->rFrameRateParsed) {
+            num = track->rFrameRateDen;
+            den = track->rFrameRateNum;
+            return num > 0 && den > 0;
+        }
+    }
+    return false;
+}
+
+bool GetVideoFrameRateDurationUs(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+    int32_t trackTimeScale, int64_t& durationUs)
+{
+    FALSE_RETURN_V_NOLOG(trackTimeScale > 0, false);
+    uint64_t num = 0;
+    uint64_t den = 0;
+    FALSE_RETURN_V_NOLOG(GetVideoFrameDurationFraction(track, num, den), false);
+    // FFmpeg compute_pkt_fields: pkt->duration = av_rescale_rnd(1, num * tb_den, den * tb_num,
+    // AV_ROUND_DOWN), i.e. the stream ticks rounded down, then the ffmpeg plugin converts the
+    // ticks to us with round-nearest ns (AvTime2Us(ConvertTimeFromFFmpeg)).
+    uint64_t durationTicks = static_cast<uint64_t>(trackTimeScale) * num / den;
+    FALSE_RETURN_V_NOLOG(durationTicks > 0 &&
+        durationTicks <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()), false);
+    return RescaleTrackTimeToUsRoundNearest(static_cast<int64_t>(durationTicks), trackTimeScale,
+        durationUs) == Status::OK;
+}
+
 bool GetNominalSttsDuration(const std::shared_ptr<MPEG4AtomParser::Track>& track, int64_t& duration)
 {
     FALSE_RETURN_V_NOLOG(IsValidTrack(track) && track->sampleHelper != nullptr, false);
@@ -525,6 +874,12 @@ bool GetCttsPacketDurationUs(const MediaInfo& mediaInfo, const std::shared_ptr<M
         durationUs = 0;
         return true;
     }
+    // FFmpeg mov_finalize_packet leaves the packet duration 0 for ctts samples, so
+    // compute_frame_duration derives it from the estimated r_frame_rate (branch 1) for H.264/HEVC
+    // instead of the nominal stts delta.
+    if (GetVideoFrameRateDurationUs(track, trackTimeScale, durationUs)) {
+        return true;
+    }
     int64_t nominalDuration = 0;
     if (GetNominalSttsDuration(track, nominalDuration)) {
         return RescaleTrackTimeToUsRoundNearest(nominalDuration, trackTimeScale, durationUs) == Status::OK;
@@ -592,24 +947,31 @@ bool GetPacketDurationUs(const ReadSamplePacketContext& context, int64_t& durati
         FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex + 1, nextSample), false);
         duration = nextSample.dts - currentSample.dts;
         if (duration <= 0) {
+            // FFmpeg mov_finalize_packet keeps the packet duration only when the next index
+            // timestamp is strictly ahead; otherwise (broken edit list / zeroed timeline) the
+            // duration stays 0 and compute_frame_duration derives it from the estimated
+            // r_frame_rate / SPS codec framerate instead of the nominal stts delta.
+            if (GetVideoFrameRateDurationUs(track, trackTimeScale, durationUs)) {
+                return true;
+            }
             (void)GetNominalSttsDuration(track, duration);
         }
     } else {
         // The final packet has no next DTS, so close it against the effective stream duration.
         int64_t streamDuration = GetEffectiveStreamDurationTicks(track, trackTimeScale, context.movieTimeScale);
-        if (streamDuration < currentSample.dts && currentSample.duration != 0) {
+        if (streamDuration <= currentSample.dts) {
+            // FFmpeg mov_finalize_packet: a tail at or past the stream end keeps the native
+            // duration 0 (next_dts - dts <= 0). The caller (UpdatePacketDurationUs) backfills a
+            // 0 result from the AAC frame size (GetAacFrameDurationUs) or leaves it 0 for codecs
+            // without a backfill path (MP3 with a zero-length tail, PCM), matching FFmpeg
+            // compute_pkt_fields instead of borrowing the previous sample spacing. This also
+            // covers single-sample streams (sampleIndex == 0): FFmpeg closes that packet against
+            // the stream duration the same way. Codec-specific tail entries (MP3 frame duration,
+            // video tail, edit-list AAC entries) run before this branch and keep their values.
             durationUs = 0;
             return true;
         }
-        if (streamDuration <= currentSample.dts) {
-            FALSE_RETURN_V_NOLOG(sampleIndex != 0, false);
-            MPEG4SampleHelper::SampleIndexView previousSample;
-            FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex - 1, previousSample), false);
-            duration = currentSample.dts - previousSample.dts;
-            FALSE_RETURN_V_NOLOG(duration > 0, false);
-        } else {
-            duration = streamDuration - currentSample.dts;
-        }
+        duration = streamDuration - currentSample.dts;
     }
     if (duration > 0) {
         return RescaleTrackTimeToUsRoundNearest(duration, trackTimeScale, durationUs) == Status::OK;
@@ -891,16 +1253,18 @@ bool GetTrailingZeroEditedAudioDurationUs(const ReadSampleEntryContext& context,
     if (!track->sampleHelper->HasTrailingZeroSttsDuration() || sampleIndex == 0) {
         return false;
     }
-    MPEG4SampleHelper::SampleIndexView previousSample;
-    FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex - 1, previousSample), false);
-    // Trailing zero STTS entries borrow the previous packet spacing unless stream tail is shorter.
-    int64_t previousDuration = currentSample.dts - previousSample.dts;
-    FALSE_RETURN_V_NOLOG(previousDuration > 0, false);
+    // FFmpeg mov_finalize_packet closes the last packet against the stream end: duration =
+    // st->duration - dts when positive, otherwise native 0 (compute_pkt_fields may then backfill
+    // the AAC frame size). A trailing zero STTS delta does not borrow the previous spacing; fall
+    // through to the generic chain (GetPacketDurationUs / AAC frame-size backfill) when the stream
+    // end is at or before this dts; the backfill itself is gated by whether the probe reached the
+    // track (AUDIO_SAMPLE_PER_FRAME kept by NormalizeAudioAttributes), see UpdatePacketDurationUs.
     int64_t streamDuration = GetEffectiveStreamDurationTicks(track, packet.trackTimeScale, packet.movieTimeScale);
     int64_t tailDuration = streamDuration - currentSample.dts;
-    FALSE_RETURN_V_NOLOG(tailDuration <= 0 || tailDuration >= previousDuration,
-        RescaleTrackTimeToUsRoundNearest(tailDuration, packet.trackTimeScale, durationUs) == Status::OK);
-    return RescaleTrackTimeToUsRoundNearest(previousDuration, packet.trackTimeScale, durationUs) == Status::OK;
+    if (tailDuration <= 0) {
+        return false;
+    }
+    return RescaleTrackTimeToUsRoundNearest(tailDuration, packet.trackTimeScale, durationUs) == Status::OK;
 }
 
 bool GetSkipInfoEditedAudioDurationUs(
@@ -922,6 +1286,11 @@ bool GetSkipInfoEditedAudioDurationUs(
     return RescaleTrackTimeToUsRoundNearest(duration, context.packet.trackTimeScale, durationUs) == Status::OK;
 }
 
+// Only resolves edit-list tails carrying skip/trailing-zero sample information. The plain edit-list
+// tail (no skip info) falls through to GetPacketDurationUs, which closes the last packet against
+// the stream duration (native 0 at the stream end); the caller (UpdatePacketDurationUs) then
+// backfills the AAC frame size when the native result is 0, matching FFmpeg mov_finalize_packet +
+// compute_pkt_fields. Kept as a named entry so the per-codec priority stays explicit.
 bool GetEditedAudioTailDurationUs(const ReadSamplePacketContext& context, int64_t& durationUs)
 {
     const auto& track = context.track;
@@ -941,17 +1310,12 @@ bool GetEditedAudioTailDurationUs(const ReadSamplePacketContext& context, int64_
     int64_t rawTotalDuration = track->sampleHelper->GetRawTotalDuration();
     int64_t rawTailDuration = rawTotalDuration - currentSample.dts;
     FALSE_RETURN_V_NOLOG(!(GetSkipInfoEditedAudioDurationUs(entryContext, rawTailDuration, durationUs)), true);
-    FALSE_RETURN_V_NOLOG(rawTailDuration <= 0, false);
-    int64_t duration = currentSample.duration;
-    if (context.sampleIndex > 0) {
-        MPEG4SampleHelper::SampleIndexView previousSample;
-        FALSE_RETURN_V_NOLOG(GetSampleView(track, context.sampleIndex - 1, previousSample), false);
-        int64_t previousDuration = currentSample.dts - previousSample.dts;
-        if (previousDuration > 0 && rawTailDuration < 0) {
-            duration = previousDuration;
-        }
-    }
-    return RescaleTrackTimeToUsRoundNearest(duration, context.trackTimeScale, durationUs) == Status::OK;
+    // FFmpeg mov_finalize_packet closes the last packet against the stream duration (native
+    // duration = st->duration - dts when positive, otherwise 0), and compute_pkt_fields only
+    // backfills the AAC frame duration when the native duration is <= 0. The generic chain
+    // (GetPacketDurationUs then GetAacFrameDurationUs) reproduces both cases, so an edit-list
+    // tail is not borrowed from the previous sample spacing or the stts delta.
+    return false;
 }
 
 bool GetTimedMetaTailDurationUs(
@@ -970,6 +1334,17 @@ bool GetTimedMetaTailDurationUs(
     FALSE_RETURN_V_NOLOG(rawDuration <= 0 || track->duration <= 0 || rawDuration <= track->duration, false);
     durationUs = 0;
     return true;
+}
+
+bool HasImplausibleCodecFrameRate(const std::shared_ptr<MPEG4AtomParser::Track>& track)
+{
+    // FFmpeg compute_frame_duration branch 4 accepts an SPS codec framerate only when
+    // frameRateDen * 1000 > frameRateNum; a bogus rate (e.g. HandBrake 1000000/1) leaves the
+    // duration undefined and also blocks the r_frame_rate branch (the H.264 parser is present).
+    return track != nullptr && track->codecFrameRateParsed &&
+        track->codecFrameRateNum > 0 && track->codecFrameRateDen > 0 &&
+        static_cast<uint64_t>(track->codecFrameRateDen) * CODEC_FRAME_RATE_PLAUSIBILITY_FACTOR <=
+            track->codecFrameRateNum;
 }
 
 bool GetNominalSttsFrameDurationUs(const std::shared_ptr<MPEG4AtomParser::Track>& track, int32_t trackTimeScale,
@@ -1012,20 +1387,29 @@ bool GetVideoTailDurationUs(const ReadSamplePacketContext& context, int64_t& dur
         return false;
     }
 
-    MPEG4SampleHelper::SampleIndexView previousSample;
-    FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex - 1, previousSample), false);
     const auto& currentSample = context.currentSample;
     int64_t streamDuration = GetEffectiveStreamDurationTicks(track, context.trackTimeScale, context.movieTimeScale);
+    if (streamDuration > currentSample.dts) {
+        // FFmpeg mov_finalize_packet closes the last packet against the stream end: native
+        // duration = st->duration - dts.
+        return RescaleTrackTimeToUsRoundNearest(streamDuration - currentSample.dts,
+            context.trackTimeScale, durationUs) == Status::OK;
+    }
+    // Tail at/past the stream end: FFmpeg's native duration is 0 and compute_frame_duration
+    // backfills it from r_frame_rate / SPS codec framerate. An implausible SPS rate (e.g.
+    // HandBrake 1000000/1) keeps 0; otherwise the backfill equals the stream frame spacing for
+    // constant-rate tracks (and the H.264 parser repeat_pict quirk also yields the spacing), so
+    // the nominal STTS spacing matches FFmpeg without replicating the parser.
+    if (HasImplausibleCodecFrameRate(track)) {
+        durationUs = 0;
+        return true;
+    }
     if (GetNominalSttsFrameDurationUs(track, context.trackTimeScale, durationUs)) {
         return true;
     }
-    if (currentSample.duration != 0 && streamDuration > currentSample.dts) {
-        return false;
-    }
-    int64_t duration = currentSample.duration;
-    if (duration <= 0 || streamDuration <= currentSample.dts) {
-        duration = currentSample.dts - previousSample.dts;
-    }
+    MPEG4SampleHelper::SampleIndexView previousSample;
+    FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex - 1, previousSample), false);
+    int64_t duration = currentSample.dts - previousSample.dts;
     FALSE_RETURN_V_NOLOG(duration > 0, false);
     return RescaleTrackTimeToUsRoundNearest(duration, context.trackTimeScale, durationUs) == Status::OK;
 }
@@ -1039,12 +1423,135 @@ uint32_t ReadNalLength(const uint8_t* data, uint8_t nalLengthSize)
     return nalLength;
 }
 
+bool ProcessAvcAnnexbScanByte(uint8_t value, uint32_t& zeroCount, bool& expectNalHeader)
+{
+    if (!expectNalHeader) {
+        if (value == 0) {
+            ++zeroCount;
+        } else {
+            expectNalHeader = value == 1 && zeroCount >= AVC_ANNEXB_START_CODE_ZERO_COUNT;
+            zeroCount = 0;
+        }
+        return false;
+    }
+    expectNalHeader = false;
+    zeroCount = value == 0 ? 1 : 0;
+    return (value & AVC_NAL_TYPE_MASK) == AVC_IDR_NAL_TYPE;
+}
+
+bool AvcPrefixNalPayloadContainsAnnexbIdr(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+    int64_t payloadOffset, int64_t payloadEnd)
+{
+    if (track == nullptr || track->sampleHelper == nullptr || track->sampleHelper->dataReader_ == nullptr ||
+        payloadOffset < 0 || payloadEnd <= payloadOffset) {
+        return false;
+    }
+    std::array<uint8_t, AVC_ANNEXB_SCAN_BUFFER_SIZE> buffer = {};
+    uint32_t zeroCount = 0;
+    bool expectNalHeader = false;
+    while (payloadOffset < payloadEnd) {
+        int64_t remaining = payloadEnd - payloadOffset;
+        size_t readSize = static_cast<size_t>(std::min<int64_t>(remaining, buffer.size()));
+        if (track->sampleHelper->dataReader_->ReadUintData(payloadOffset, buffer.data(), readSize) != Status::OK) {
+            return false;
+        }
+        for (size_t index = 0; index < readSize; ++index) {
+            if (ProcessAvcAnnexbScanByte(buffer[index], zeroCount, expectNalHeader)) {
+                return true;
+            }
+        }
+        if (!SafeAddInt64(payloadOffset, static_cast<int64_t>(readSize), payloadOffset)) {
+            return false;
+        }
+    }
+    return false;
+}
+
 uint8_t GetAvcNalLengthSize(const std::shared_ptr<MPEG4AtomParser::Track>& track)
 {
     FALSE_RETURN_V_NOLOG(track != nullptr && track->codecParms.data != nullptr &&
         track->codecParms.extradataSize > AVC_NAL_LENGTH_SIZE_OFFSET, 0);
     uint8_t nalLengthSize = (track->codecParms.data[AVC_NAL_LENGTH_SIZE_OFFSET] & AVC_NAL_LENGTH_SIZE_MASK) + 1;
     return nalLengthSize >= AVC_MIN_NAL_LENGTH_SIZE && nalLengthSize <= AVC_MAX_NAL_LENGTH_SIZE ? nalLengthSize : 0;
+}
+
+void EnsureAvcKeyHeuristicParsed(const std::shared_ptr<MPEG4AtomParser::Track>& track)
+{
+    if (track == nullptr || track->avcKeyHeuristicParsed) {
+        return;
+    }
+    track->avcKeyHeuristicParsed = true;
+    const uint8_t* ext = track->codecParms.data.get();
+    const int64_t extSize = track->codecParms.extradataSize;
+    if (ext == nullptr || extSize <= 0 || extSize > std::numeric_limits<int32_t>::max()) {
+        return;
+    }
+    AvcParserImpl::ParseAvcConfigRefCounts(ext, static_cast<int32_t>(extSize),
+        track->avcSpsRefFrameCounts, track->avcPpsSpsIds, track->avcPpsRefCountsL0);
+}
+
+bool AvcSliceHeaderHasPpsAndType(const std::shared_ptr<MPEG4AtomParser::Track>& track, int64_t nalOffset,
+    uint32_t nalLength, uint8_t nalLengthSize, AvcSliceHeaderInfo& sliceHeader)
+{
+    if (track == nullptr || nalLength <= nalLengthSize) {
+        return false;
+    }
+    const uint32_t readSize = std::min<uint32_t>(nalLength, AVC_SLICE_HEADER_SCAN_SIZE);
+    uint8_t prefix[AVC_SLICE_HEADER_SCAN_SIZE] = {0};
+    FALSE_RETURN_V_NOLOG(track->sampleHelper->dataReader_->ReadUintData(nalOffset, prefix, readSize) ==
+        Status::OK, false);
+    uint32_t firstMbInSlice = 0;
+    uint32_t sliceType = 0;
+    FALSE_RETURN_V_NOLOG(AvcParserImpl::ParseSliceHeaderInfo(prefix, readSize, firstMbInSlice, sliceType,
+        sliceHeader.ppsId), false);
+    sliceHeader.pictType = sliceType % AVC_SLICE_TYPE_MODULUS;
+    return true;
+}
+
+bool AvcSampleContainsLowRefISlice(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+    const MPEG4SampleHelper::SampleIndexView& sample)
+{
+    if (track == nullptr || track->sampleHelper == nullptr || track->sampleHelper->dataReader_ == nullptr ||
+        track->sampleHelper->mimeType_ != MimeType::VIDEO_AVC || sample.pos < 0 || sample.size <= 0 ||
+        sample.size > MAX_AVC_IDR_SCAN_SIZE) {
+        return false;
+    }
+    EnsureAvcKeyHeuristicParsed(track);
+    if (track->avcPpsRefCountsL0.empty() || track->avcSpsRefFrameCounts.empty()) {
+        return false;
+    }
+    uint8_t nalLengthSize = GetAvcNalLengthSize(track);
+    FALSE_RETURN_V_NOLOG(nalLengthSize != 0 && sample.size >= nalLengthSize, false);
+    int64_t sampleEnd = 0;
+    FALSE_RETURN_V_NOLOG(SafeAddInt64(sample.pos, sample.size, sampleEnd), false);
+    int64_t offset = sample.pos;
+    uint8_t lengthData[AVC_MAX_NAL_LENGTH_SIZE] = {0};
+    uint8_t nalHeader = 0;
+    while (offset <= sampleEnd - nalLengthSize) {
+        FALSE_RETURN_V_NOLOG(
+            track->sampleHelper->dataReader_->ReadUintData(offset, lengthData, nalLengthSize) == Status::OK,
+            false);
+        const uint32_t nalLength = ReadNalLength(lengthData, nalLengthSize);
+        FALSE_RETURN_V_NOLOG(SafeAddInt64(offset, nalLengthSize, offset), false);
+        FALSE_RETURN_V_NOLOG(nalLength != 0 && nalLength <= static_cast<uint64_t>(sampleEnd - offset), false);
+        FALSE_RETURN_V_NOLOG(
+            track->sampleHelper->dataReader_->ReadUintData(offset, &nalHeader, sizeof(nalHeader)) == Status::OK,
+            false);
+        const uint8_t nalType = nalHeader & AVC_NAL_TYPE_MASK;
+        if (nalType == AVC_SLICE_NAL_TYPE || nalType == AVC_IDR_NAL_TYPE) {
+            AvcSliceHeaderInfo sliceHeader;
+            if (AvcSliceHeaderHasPpsAndType(track, offset, nalLength, nalLengthSize, sliceHeader) &&
+                sliceHeader.pictType == AVC_SLICE_TYPE_I &&
+                sliceHeader.ppsId < track->avcPpsRefCountsL0.size() &&
+                track->avcPpsRefCountsL0[sliceHeader.ppsId] <= 1 &&
+                track->avcPpsSpsIds[sliceHeader.ppsId] < track->avcSpsRefFrameCounts.size() &&
+                track->avcSpsRefFrameCounts[track->avcPpsSpsIds[sliceHeader.ppsId]] <= 1) {
+                return true;
+            }
+        }
+        FALSE_RETURN_V_NOLOG(SafeAddInt64(offset, static_cast<int64_t>(nalLength), offset), false);
+    }
+    return false;
 }
 
 bool AvcSampleContainsIdr(const std::shared_ptr<MPEG4AtomParser::Track>& track,
@@ -1071,7 +1578,16 @@ bool AvcSampleContainsIdr(const std::shared_ptr<MPEG4AtomParser::Track>& track,
         FALSE_RETURN_V_NOLOG(nalLength != 0 && nalLength <= static_cast<uint64_t>(sampleEnd - offset), false);
         FALSE_RETURN_V_NOLOG(
             track->sampleHelper->dataReader_->ReadUintData(offset, &nalHeader, sizeof(nalHeader)) == Status::OK, false);
-        FALSE_RETURN_V_NOLOG((nalHeader & AVC_NAL_TYPE_MASK) != AVC_IDR_NAL_TYPE, true);
+        const uint8_t nalType = nalHeader & AVC_NAL_TYPE_MASK;
+        FALSE_RETURN_V_NOLOG(nalType != AVC_IDR_NAL_TYPE, true);
+        if (nalType == AVC_PREFIX_NAL_TYPE && nalLength > sizeof(nalHeader)) {
+            int64_t payloadOffset = 0;
+            int64_t payloadEnd = 0;
+            FALSE_RETURN_V_NOLOG(SafeAddInt64(offset, static_cast<int64_t>(sizeof(nalHeader)), payloadOffset) &&
+                SafeAddInt64(offset, static_cast<int64_t>(nalLength), payloadEnd), false);
+            // FFmpeg's H.264 parser scans the Prefix NAL's NALFF payload and consumes empty Prefix NALs.
+            FALSE_RETURN_V_NOLOG(!AvcPrefixNalPayloadContainsAnnexbIdr(track, payloadOffset, payloadEnd), true);
+        }
         FALSE_RETURN_V_NOLOG(SafeAddInt64(offset, static_cast<int64_t>(nalLength), offset), false);
     }
     return false;
@@ -1079,14 +1595,22 @@ bool AvcSampleContainsIdr(const std::shared_ptr<MPEG4AtomParser::Track>& track,
 
 bool ShouldApplyMovEditTimelineOffset(const std::shared_ptr<MPEG4AtomParser::Track>& track);
 
-bool ShouldMarkAvcIdrSampleKey(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+bool IsAvcVideoTrack(const std::shared_ptr<MPEG4AtomParser::Track>& track)
+{
+    return track != nullptr && track->sampleHelper != nullptr &&
+        track->sampleHelper->mimeType_ == MimeType::VIDEO_AVC &&
+        (track->codecParms.trackType == VIDEO_TYPE ||
+         (track->codecParms.trackType == AUXILIARY_TYPE &&
+          IsVideoMimeType(track->sampleHelper->mimeType_)));
+}
+
+bool ShouldMarkAvcSampleKey(const std::shared_ptr<MPEG4AtomParser::Track>& track,
     const MPEG4SampleHelper::SampleIndexView& currentSample)
 {
-    if (track == nullptr || track->codecParms.trackType != VIDEO_TYPE ||
-        (currentSample.flag & Sample::SampleFlag::SYNC_FRAME) != 0) {
+    if (!IsAvcVideoTrack(track)) {
         return false;
     }
-    return AvcSampleContainsIdr(track, currentSample);
+    return AvcSampleContainsIdr(track, currentSample) || AvcSampleContainsLowRefISlice(track, currentSample);
 }
 
 uint32_t GetSkipSamplesFromInfo(const std::vector<uint8_t>& skipSamplesInfo)
@@ -1126,8 +1650,15 @@ uint32_t GetPacketSampleFlag(const std::shared_ptr<MPEG4AtomParser::Track>& trac
     const MPEG4SampleHelper::SampleIndexView& currentSample, bool hasPlayableVideoTrack)
 {
     uint32_t flag = currentSample.flag;
-    if (ShouldMarkAvcIdrSampleKey(track, currentSample)) {
+    if (ShouldMarkAvcSampleKey(track, currentSample)) {
         flag |= static_cast<uint32_t>(Sample::SampleFlag::SYNC_FRAME);
+    } else if (IsAvcVideoTrack(track)) {
+        // FFmpeg always runs the H.264 parser for MP4 video tracks (AVSTREAM_PARSE_HEADERS set in
+        // ff_mov_read_stsd_entries, regardless of track type). The parser derives key frames from
+        // slice content (IDR or a low-ref-count I-slice) and overrides the container sync marks
+        // (stss / absent stss), so a high-ref-count non-IDR I-slice stays non-sync even when the
+        // container marks it as sync.
+        flag &= ~static_cast<uint32_t>(Sample::SampleFlag::SYNC_FRAME);
     }
     if (sampleIndex == 0 && IsValidTrack(track) && track->codecParms.trackType == AUDIO_TYPE &&
         track->editListEntries.size() == 1 &&
@@ -1266,6 +1797,14 @@ bool UpdatePacketDurationUs(const ReadSamplePacketContext& context, ReadSamplePa
         hasDuration = RescaleTrackTimeToUsRoundNearest(currentSample.duration, trackTimeScale, attr.durationUs) ==
             Status::OK;
     }
+    // FFmpeg mov_finalize_packet closes the last AAC packet against the stream end: when a
+    // trailing-zero STTS delta leaves the last sample's dts at or past st->duration, the native
+    // duration stays 0, then compute_pkt_fields backfills the AAC frame size (av_get_audio_frame_duration)
+    // only when the stream-info probe opened the AAC decoder (avctx->frame_size == 1024).
+    // NormalizeAudioAttributes mirrors that probe window: it removes AUDIO_SAMPLE_PER_FRAME for
+    // tracks the interleaved probe never reached (dog_tail.mp4 / line58.mp4 last frame 0), and
+    // keeps it for reached tracks (video_audio_one_frame_test.mp4 / single_rk.mp4 / H264_3_720x1280.mp4
+    // last frame 21333/23219), so GetAacFrameDurationUs itself is the probe gate here.
     if (attr.durationUs == 0 && GetAacFrameDurationUs(context, attr.durationUs)) {
         hasDuration = true;
     }
@@ -1507,14 +2046,12 @@ void MPEG4DemuxerPlugin::ReleaseReferenceParserState()
     refParserPendingSeekMsTime_ = -1;
     refParserCurGopId_ = 0;
     refParserIsForward_ = true;
+    refParserTerminalError_.store(false, std::memory_order_release);
     std::list<uint32_t>().swap(processingSyncSamplesIndex_);
-    std::unordered_map<int32_t, int64_t>().swap(gopId2DecodedSamplePts_);
     mimeTypeOfVideoStream_ = MimeType::INVALID_TYPE;
     startPts_ = 0;
     updatePosIsForward_ = true;
     isSdtpExist_ = false;
-    cacheSample_.reset();
-    isReadSampleDataFromCache_ = false;
     refParserState_.store(true, std::memory_order_release);
 }
 
@@ -1607,6 +2144,11 @@ void MPEG4DemuxerPlugin::InitBaseInfoByAtomParser(std::shared_ptr<MPEG4AtomParse
     fragmentEntry_.clear();
     parser->GetFragmentEntry(fragmentEntry_);
     mediaInfo_.general.Set<Tag::MEDIA_TRACK_COUNT>(CountTracks());
+    // Estimate r_frame_rate like FFmpeg ff_rfps_calculate from the first 100 sample timestamps;
+    // packet durations for H.264/HEVC video derive from this rate (compute_frame_duration).
+    for (auto track = firstTrack_; track != nullptr; track = track->next) {
+        CalculateTrackRFrameRate(track);
+    }
 }
 
 void MPEG4DemuxerPlugin::InitDrmInfoCacheByAtomParser(std::shared_ptr<MPEG4AtomParser> parser)
@@ -1832,7 +2374,7 @@ Status MPEG4DemuxerPlugin::ParseAVFirstFrameForTrack(uint32_t trackId)
         }
     } else {
         // 保持视频及不可 seek 音频的原有首帧读取路径。
-        ret = GetSampleBySeekableStatus(trackId, mpeg4Sample, nullptr);
+        ret = GetSeekableVideoOrUnseekableFirstFrame(currentTrack, trackId, mpeg4Sample, originalSampleIndex);
         if (ret != Status::OK || mpeg4Sample->sample == nullptr || mpeg4Sample->sample->data == nullptr) {
             MEDIA_LOG_D("Failed to get first frame for track:" PUBLIC_LOG_U32, trackId);
             return Status::OK;
@@ -1862,6 +2404,54 @@ Status MPEG4DemuxerPlugin::ParseAVFirstFrameForTrack(uint32_t trackId)
         }
     }
     return Status::OK;
+}
+
+Status MPEG4DemuxerPlugin::GetSeekableVideoOrUnseekableFirstFrame(
+    const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t trackId,
+    std::shared_ptr<MPEG4Sample>& mpeg4Sample, uint32_t originalSampleIndex)
+{
+    // Seekable video probes the first stss sync sample; the unseekable branch intentionally
+    // passes through GetSampleBySeekableStatus, whose GetUnseekableSample caches the read frame
+    // so the following ReadSample consumes it from the cache queue (no cursor restore needed).
+    // Unseekable sources cannot jump to an stss sync sample, so probing sample 0 matches FFmpeg's
+    // sequential first-packet read for non-seekable streams.
+    if (track != nullptr && seekable_ == Seekable::SEEKABLE && IsVideoType(*track)) {
+        // Aligned with FFmpeg ParseVideoFirstFramesFull: the metadata-probe frame is the first stss
+        // sync sample; sample 0 is kept when stss is absent/empty or out of range.
+        track->currentSampleIndex = GetFirstSyncSampleIndex(track);
+    }
+    // FindTrackById returns the same Track instance held by this function (shared_ptr from the
+    // track list), so the cursor set above is visible to GetSeekableSample's internal lookup.
+    Status ret = GetSampleBySeekableStatus(trackId, mpeg4Sample, nullptr);
+    // GetSeekableSample reads the sample without advancing currentSampleIndex or the read cursor
+    // (those happen in FinalizeReadSample for delivered packets), so restoring the index alone
+    // fully rewinds the probe; ReadSampleData itself has no track-state side effects, and a
+    // non-OK probe result also leaves the cursor restored, so ReadSample resumes at sample 0.
+    if (track != nullptr && seekable_ == Seekable::SEEKABLE) {
+        // Restore the cursor immediately so early-return failure paths never leave the stss probe
+        // index; ReadSample must start from the first sample, matching FFmpeg cached-packet order.
+        track->currentSampleIndex = originalSampleIndex;
+    }
+    return ret;
+}
+
+uint32_t MPEG4DemuxerPlugin::GetFirstSyncSampleIndex(
+    const std::shared_ptr<MPEG4AtomParser::Track>& track) const
+{
+    if (track == nullptr || track->sampleHelper == nullptr) {
+        return 0;
+    }
+    const auto& syncSamples = track->sampleHelper->GetSyncSamplesIndexFromStssEntry();
+    const uint32_t sampleCount = static_cast<uint32_t>(track->sampleHelper->GetSampleCount());
+    // stssEntry_ is already 0-based: ParseStss/AppendStssEntry store sampleNumber - 1, so the
+    // entries returned here are zero-based sample indexes aligned with currentSampleIndex.
+    // Aligned with FFmpeg ParseVideoFirstFramesFull / Mp4CheckKeyFrame: probe the first stss sync
+    // sample; keyframe_absent (absent/empty stss) and an out-of-range first entry (dropped by
+    // FinalizeSampleTables) keep the first sample, matching mov_build_index video fallback.
+    if (syncSamples.empty() || syncSamples[0] >= sampleCount) {
+        return 0;
+    }
+    return syncSamples[0];
 }
 
 Status MPEG4DemuxerPlugin::ReadAudioMetadataProbeSample(
@@ -2010,11 +2600,35 @@ void MPEG4DemuxerPlugin::ParseAVCMetadataInfo(const MPEG4AtomParser::Track& trac
     uint32_t w = streamParsers_->GetPicWidInLumaSamples(trackIndex);
     uint32_t h = streamParsers_->GetPicHetInLumaSamples(trackIndex);
     double sar = streamParsers_->GetSar(trackIndex);
-    if (w > 0 && h > 0) {
-        format.Set<Tag::VIDEO_WIDTH>(w);
-        format.Set<Tag::VIDEO_HEIGHT>(h);
+    int32_t containerWidth = 0;
+    int32_t containerHeight = 0;
+    bool hasValidContainerWidth = format.Get<Tag::VIDEO_WIDTH>(containerWidth) && containerWidth > 0;
+    bool hasValidContainerHeight = format.Get<Tag::VIDEO_HEIGHT>(containerHeight) && containerHeight > 0;
+    // Aligned with FFmpeg h264 decoder init_dimensions (h264_slice.c): the container stsd dims
+    // are kept only when the SPS has no top/left crop, the container fits within the SPS cropped
+    // frame and shares its 16-px macroblock alignment. FFmpeg uses that FFALIGN consistency in
+    // place of an exact crop_right/crop_bottom match, so a container slightly smaller than the
+    // cropped frame (e.g. 2161 vs 2176) is intentionally kept; otherwise the SPS cropped dims
+    // overwrite both fields.
+    bool keepContainerDims = hasValidContainerWidth && hasValidContainerHeight && w > 0 && h > 0 &&
+        streamParsers_->GetSpsCropLeftOffset(trackIndex) == 0 &&
+        streamParsers_->GetSpsCropTopOffset(trackIndex) == 0 &&
+        AlignToH264MacroBlock(static_cast<uint32_t>(containerWidth)) == AlignToH264MacroBlock(w) &&
+        AlignToH264MacroBlock(static_cast<uint32_t>(containerHeight)) == AlignToH264MacroBlock(h) &&
+        static_cast<uint32_t>(containerWidth) <= w && static_cast<uint32_t>(containerHeight) <= h;
+    if (!keepContainerDims) {
+        if (w > 0) {
+            format.Set<Tag::VIDEO_WIDTH>(w);
+        }
+        if (h > 0) {
+            format.Set<Tag::VIDEO_HEIGHT>(h);
+        }
     }
-    if (sar > 0) {
+    // Aligned with FFmpeg av_guess_sample_aspect_ratio: container-derived SAR (pasp /
+    // tkhd-stsd difference) takes precedence; SPS VUI SAR is only a fallback when the
+    // container does not provide one.
+    double containerSar = 0.0;
+    if (!format.Get<Tag::VIDEO_SAR>(containerSar) && sar > 0) {
         format.Set<Tag::VIDEO_SAR>(sar);
     }
 }
@@ -2028,6 +2642,9 @@ void MPEG4DemuxerPlugin::GetSingleTrackInfo(MPEG4AtomParser::Track& track, const
     if (mime == "video/hevc" || mime == "video/avc") {
         if (streamParsers_ != nullptr && streamParsers_->ParserIsInited(trackIndex) &&
             FirstFrameValid(trackIndex)) {
+            // The probe frame may be the first stss sync sample rather than sample 0; it is used
+            // only to extract SPS/PPS metadata here (avcC remains the fallback), never as a
+            // timeline base or seek anchor, so the stss-first probe keeps this path valid.
             auto firstFrame = firstFrameMap_[trackIndex];
             uint8_t* dataPtr = firstFrame->data.get();
             int32_t dataSize = firstFrame->size;
@@ -4498,6 +5115,29 @@ Status MPEG4DemuxerPlugin::WriteBufferAttr(const SampleReadInfo& sampleInfo,
     return Status::OK;
 }
 
+Status MPEG4DemuxerPlugin::ClampReadSizeToFileEnd(int64_t readPos, int32_t readSize, int32_t &clampedSize)
+{
+    clampedSize = readSize;
+    if (readSize <= 0) {
+        return Status::OK;
+    }
+    FALSE_RETURN_V_MSG_E(readPos >= 0, Status::ERROR_INVALID_PARAMETER, "Invalid read pos");
+    uint64_t fileSize = 0;
+    if (dataSource_ == nullptr || dataSource_->GetSize(fileSize) != Status::OK) {
+        return Status::OK;
+    }
+    uint64_t pos = static_cast<uint64_t>(readPos);
+    if (pos >= fileSize) {
+        return Status::END_OF_STREAM;
+    }
+    uint64_t available = fileSize - pos;
+    if (available >= static_cast<uint64_t>(readSize)) {
+        return Status::OK;
+    }
+    clampedSize = static_cast<int32_t>(available);
+    return Status::ERROR_NOT_ENOUGH_DATA;
+}
+
 Status MPEG4DemuxerPlugin::GetSeekableSampleDirectly(uint32_t trackId, std::shared_ptr<AVBuffer> outBuffer)
 {
     std::unique_lock<std::mutex> sLock(syncMutex_);
@@ -4521,6 +5161,21 @@ Status MPEG4DemuxerPlugin::GetSeekableSampleDirectly(uint32_t trackId, std::shar
     int32_t readSize = std::min(remainSize, capacity);
     int64_t readPos = pos + track->currentSamplePos;
     bool capacityEnough = readSize >= remainSize;
+    // Aligned with FFmpeg mov demuxer: a sample that extends past EOF is delivered as the
+    // available short read (e.g. 6348 of 32768 bytes) instead of failing, and a sample whose
+    // chunk lies fully beyond EOF terminates with a proper EOS flag so the caller stops reading.
+    int32_t clampedSize = readSize;
+    ret = ClampReadSizeToFileEnd(readPos, readSize, clampedSize);
+    if (ret == Status::END_OF_STREAM) {
+        track->currentSamplePos = 0;
+        return outBuffer != nullptr ? SetEosSample(outBuffer) : Status::END_OF_STREAM;
+    }
+    FALSE_RETURN_V_MSG_E(ret == Status::OK || ret == Status::ERROR_NOT_ENOUGH_DATA, ret,
+        "Clamp sample read size to file end failed");
+    if (ret == Status::ERROR_NOT_ENOUGH_DATA) {
+        readSize = clampedSize;
+        capacityEnough = true;
+    }
     ret = CheckReadSampleDataState(readSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Invalid read state");
     if (readSize > 0) {
@@ -4531,19 +5186,27 @@ Status MPEG4DemuxerPlugin::GetSeekableSampleDirectly(uint32_t trackId, std::shar
     FALSE_RETURN_V(ret == Status::OK, ret);
     MEDIA_LOG_D("Convert size [" PUBLIC_LOG_D32 "/" PUBLIC_LOG_D32 "/" PUBLIC_LOG_D32 "/" PUBLIC_LOG_D32 "]",
         sampleSize, remainSize, readSize, track->currentSamplePos);
+    return FinalizeDirectSampleRead(sampleInfo, track, outBuffer, readSize, capacityEnough);
+}
+
+Status MPEG4DemuxerPlugin::FinalizeDirectSampleRead(const SampleReadInfo& sampleInfo,
+    const std::shared_ptr<MPEG4AtomParser::Track>& track, std::shared_ptr<AVBuffer> outBuffer,
+    int32_t readSize, bool capacityEnough)
+{
+    FALSE_RETURN_V_MSG_E(track != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
     if (readSize > 0) {
-        DumpAVBufferData(outBuffer->memory_->GetAddr(), trackId, readSize, outBuffer->pts_);
+        DumpAVBufferData(outBuffer->memory_->GetAddr(), track->trackIndex, readSize, outBuffer->pts_);
     }
     if (!capacityEnough) {
         track->currentSamplePos += readSize;
         MEDIA_LOG_D("Buffer is not enough");
-    } else {
-        track->currentSamplePos = 0;
-        track->currentSampleIndex++;
-        ret = UpdateReadCursor(sampleInfo);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Update read cursor after direct sample read failed");
+        return Status::OK;
     }
-    return ret;
+    track->currentSamplePos = 0;
+    track->currentSampleIndex++;
+    Status ret = UpdateReadCursor(sampleInfo);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Update read cursor after direct sample read failed");
+    return Status::OK;
 }
 
 Status MPEG4DemuxerPlugin::GetSampleForWebvtt(uint32_t trackId,
@@ -4580,6 +5243,9 @@ Status MPEG4DemuxerPlugin::GetSeekableSample(
     std::unique_lock<std::mutex> sLock(syncMutex_);
     ret = ReadSampleData(mpeg4Sample, sampleInfo);
     sLock.unlock();
+    if (ret == Status::END_OF_STREAM) {
+        return outBuffer != nullptr ? SetEosSample(outBuffer) : Status::END_OF_STREAM;
+    }
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "ReadSampleData failed");
     return Status::OK;
 }
@@ -4608,6 +5274,9 @@ Status MPEG4DemuxerPlugin::GetUnseekableSample(
         FALSE_RETURN_V_MSG_E(sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate sample");
         ret = ReadSampleData(sample, sampleInfo);
         sLock.unlock();
+        if (ret == Status::END_OF_STREAM) {
+            return outBuffer != nullptr ? SetEosSample(outBuffer) : Status::END_OF_STREAM;
+        }
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "ReadSampleData failed");
         if (MpegAudioPacketParser::IsTrack(track)) {
             auto input = std::make_shared<MPEG4Sample>();
@@ -4734,7 +5403,7 @@ Status MPEG4DemuxerPlugin::WriteBuffer(uint32_t trackIndex, std::shared_ptr<AVBu
 {
     FALSE_RETURN_V_MSG_E(outBuffer != nullptr, Status::ERROR_NULL_POINTER, "Buffer is nullptr");
     SetOutputBufferTiming(trackIndex, outBuffer, mpeg4Sample->sample);
-    CheckResetXPSSendStatus(trackIndex, mpeg4Sample->sample);
+    CheckResetXPSSendStatus(trackIndex, mpeg4Sample);
     FALSE_RETURN_V_MSG_E(outBuffer->memory_ != nullptr, Status::ERROR_NULL_POINTER, "Memory is nullptr");
     int32_t oldSize = mpeg4Sample->sample->size;
     AnnexbBufferConvertContext context;
@@ -4749,24 +5418,36 @@ Status MPEG4DemuxerPlugin::WriteBuffer(uint32_t trackIndex, std::shared_ptr<AVBu
     return WriteConvertedSampleToBuffer(trackIndex, outBuffer, mpeg4Sample, oldSize);
 }
 
-void MPEG4DemuxerPlugin::CheckResetXPSSendStatus(uint32_t trackIndex, std::shared_ptr<Sample> sample)
+void MPEG4DemuxerPlugin::CheckResetXPSSendStatus(uint32_t trackIndex, std::shared_ptr<MPEG4Sample> mpeg4Sample)
 {
-    if (sample == nullptr || streamParsers_ == nullptr) {
+    if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr || streamParsers_ == nullptr) {
         return;
     }
+    const auto& sample = mpeg4Sample->sample;
     auto track = FindTrackById(trackIndex);
     if (track == nullptr || !IsVideoType(*track)) {
         return;
     }
     if (FirstFrameValid(trackIndex)) {
-        const auto& firstFrame = firstFrameMap_[trackIndex];
-        if (sample->pos >= 0 && firstFrame->pos >= 0) {
-            if (sample->pos == firstFrame->pos) {
-                streamParsers_->ResetXPSSendStatus(trackIndex);
-            }
-            return;
+        // The stss-first metadata probe consumes a later sync sample, so the firstFrame position
+        // no longer identifies the first packet of the read sequence. Match FFmpeg bsf/parser
+        // state, which starts fresh before the first delivered packet: reset only at the first
+        // sample read after initialization (sampleIndex 0); later samples keep the parser's own
+        // XPS state machine (in-band SPS/PPS seen flags plus per-slice resets) instead of
+        // re-inserting XPS before every IDR. A seek that restarts reading at a non-zero sample
+        // intentionally does not reset here, mirroring FFmpegDemuxerPlugin::WriteBufferAttr
+        // (firstPkt->pos == firstFrame->pos), which likewise only resets at the sequence start.
+        // sampleIndex is always the real sample index: GetSeekableSample assigns it from the
+        // sample info, cached samples get it via AddMPEG4SampleToCacheQueue, EOS samples are
+        // intercepted before this point, and non-video tracks are filtered out above. The default
+        // is UINT32_MAX (mpeg4_sample.h), so an unassigned index can never spuriously match 0.
+        if (mpeg4Sample->sampleIndex == 0) {
+            streamParsers_->ResetXPSSendStatus(trackIndex);
         }
+        return;
     }
+    // Fallback when the first frame is unavailable (e.g. a limited pre-read skipped caching it):
+    // keep the legacy non-positive-DTS reset, mirroring FFmpegDemuxerPlugin::WriteBufferAttr.
     if (sample->dts != INT64_MIN && sample->dts <= 0) {
         streamParsers_->ResetXPSSendStatus(trackIndex);
     }

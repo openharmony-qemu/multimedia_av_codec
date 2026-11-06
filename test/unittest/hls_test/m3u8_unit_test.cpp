@@ -14,9 +14,15 @@
  */
 #include "m3u8_unit_test.h"
 #include "http_server_demo.h"
+#include "test_http_port.h"
+#include "utils/time_utils.h"
 
+#include <atomic>
+#include <chrono>
 #include <new>
 #include <limits>
+#include <thread>
+#include <unordered_map>
 #define LOCAL true
 
 using namespace OHOS;
@@ -26,6 +32,119 @@ using namespace testing::ext;
 using namespace std;
 constexpr uint32_t MAX_LOOP = 16;
 std::unique_ptr<MediaAVCodec::HttpServerDemo> g_server = nullptr;
+
+namespace {
+constexpr size_t TEST_AES_KEY_SIZE = 16;
+constexpr uint64_t TEST_SESSION_KEY_INDEX = 5; // Positive session ID, distinct from the first ordinary key.
+constexpr auto KEY_DOWNLOAD_TIMEOUT = std::chrono::seconds(3);
+constexpr auto KEY_DOWNLOAD_POLL_INTERVAL = std::chrono::milliseconds(10);
+const std::string KEY_TEST_BASE = "http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR;
+const std::string KEY_WITH_CALLBACK_PATH = "/m3u8/key-with-callback.bin";
+const std::string SESSION_KEY_PATH = "/m3u8/session-key.bin";
+const std::string INTERRUPT_KEY_PATH = "/m3u8/interrupt-key.bin";
+const std::string INTERRUPT_MAP_PATH = "/m3u8/interrupt-map.mp4";
+const std::string TEST_KEY_BYTES = "0123456789abcdef";
+const std::string TEST_SESSION_KEY_BYTES = "fedcba9876543210";
+const std::string TEST_MAP_BYTES = "local-map-header";
+
+class ScopedM3u8Download {
+public:
+    ScopedM3u8Download()
+        : failed_(std::make_shared<std::atomic<bool>>(false)), metrics_(std::make_shared<DownloadMetricsInfo>())
+    {
+        auto failed = failed_;
+        StatusCallbackFunc status = [failed](DownloadStatus, std::shared_ptr<Downloader>&,
+            std::shared_ptr<DownloadRequest>&) {
+            failed->store(true);
+        };
+        owner_ = std::make_shared<M3U8>(KEY_TEST_BASE, "", std::unordered_map<std::string, std::string> {}, status);
+        owner_->SetDownloadCallback(metrics_);
+    }
+
+    ScopedM3u8Download(const ScopedM3u8Download&) = delete;
+    ScopedM3u8Download& operator=(const ScopedM3u8Download&) = delete;
+
+    ~ScopedM3u8Download()
+    {
+        Stop();
+        owner_.reset();
+        MediaAVCodec::HttpServerDemo::ClearContent();
+    }
+
+    std::shared_ptr<M3U8> Owner() const
+    {
+        return owner_;
+    }
+
+    std::shared_ptr<DownloadMetricsInfo> Metrics() const
+    {
+        return metrics_;
+    }
+
+    bool HadError() const
+    {
+        return failed_->load();
+    }
+
+    void PrepareKey(const std::string& path)
+    {
+        MediaAVCodec::HttpServerDemo::RegisterContent(path, TEST_KEY_BYTES);
+        // Prepare the index and key table through the normal AES-128 tag path.
+        std::shared_ptr<Tag> tag = std::make_shared<AttributesTag>(HlsTag::EXTXKEY,
+            "METHOD=AES-128,URI=\"" + path + "\"");
+        owner_->PrepareDecrptionKeys(tag);
+    }
+
+    void PrepareSessionKey()
+    {
+        MediaAVCodec::HttpServerDemo::RegisterContent(SESSION_KEY_PATH, TEST_SESSION_KEY_BYTES);
+        owner_->keyUri_ = std::make_shared<std::string>(KEY_TEST_BASE + SESSION_KEY_PATH);
+        owner_->isSessionKey_ = true;
+        owner_->sessionKeyIndex_ = TEST_SESSION_KEY_INDEX;
+    }
+
+    bool WaitForKey() const
+    {
+        auto request = owner_->downloadRequest_;
+        if (request == nullptr) {
+            return false;
+        }
+        auto deadline = std::chrono::steady_clock::now() + KEY_DOWNLOAD_TIMEOUT;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (HadError()) {
+                return false;
+            }
+            if (owner_->isDecryptKeyReady_.load() && request->IsEos()) {
+                return true;
+            }
+            std::this_thread::sleep_for(KEY_DOWNLOAD_POLL_INTERVAL);
+        }
+        return false;
+    }
+
+    void Stop()
+    {
+        if (stopped_) {
+            return;
+        }
+        // Keep the M3U8 owner alive until both download jobs and their callbacks have stopped.
+        if (owner_->downloader_ != nullptr) {
+            owner_->downloader_->Stop(false);
+        }
+        if (owner_->downloaderHeader_ != nullptr) {
+            owner_->downloaderHeader_->Stop(false);
+        }
+        stopped_ = true;
+    }
+
+private:
+    std::shared_ptr<std::atomic<bool>> failed_;
+    std::shared_ptr<DownloadMetricsInfo> metrics_;
+    std::shared_ptr<M3U8> owner_;
+    bool stopped_ {false};
+};
+} // namespace
+
 void M3u8UnitTest::SetUpTestCase(void) {}
 
 void M3u8UnitTest::TearDownTestCase(void) {}
@@ -111,35 +230,6 @@ HWTEST_F(M3u8UnitTest, UPDATE_FROM_TAGS_TEST_NULL_UPDATER, TestSize.Level1)
     EXPECT_EQ(m3u8.files_.size(), 0);
 }
 
-HWTEST_F(M3u8UnitTest, TEST_CONSTRUCTOR_WITH_NULL_KEY_AND_IV, TestSize.Level1)
-{
-    M3U8Fragment m3u8("http://example.com", 10.0, 1, false);
-    M3U8Fragment fragment(m3u8, nullptr, nullptr);
-    EXPECT_EQ(fragment.duration_, 10.0);
-    EXPECT_EQ(fragment.sequence_, 1);
-    EXPECT_EQ(fragment.discont_, false);
-    for (int i = 0; i < static_cast<int>(MAX_LOOP); i++) {
-        EXPECT_NE(fragment.iv_[i], -1);
-        EXPECT_NE(fragment.key_[i], -1);
-    }
-}
-
-HWTEST_F(M3u8UnitTest, TEST_CONSTRUCTOR_WITH_VALID_KEY_AND_IV, TestSize.Level1)
-{
-    M3U8Fragment m3u8("http://example.com", 10.0, 1, false);
-    uint8_t key[MAX_LOOP] = {1, 2, 3, 4, 5};
-    uint8_t iv[MAX_LOOP] = {6, 7, 8, 9, 10};
-    M3U8Fragment fragment(m3u8, key, iv);
-    EXPECT_EQ(fragment.uri_, "http://example.com");
-    EXPECT_EQ(fragment.duration_, 10.0);
-    EXPECT_EQ(fragment.sequence_, 1);
-    EXPECT_EQ(fragment.discont_, false);
-    //
-    for (int i = 0; i < 5; i++) {
-        EXPECT_EQ(fragment.iv_[i], iv[i]);
-    }
-}
-
 HWTEST_F(M3u8UnitTest, TEST_CONSTRUCTOR, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "Test M3U8");
@@ -187,10 +277,10 @@ HWTEST_F(M3u8UnitTest, GET_EXT_INF_TEST, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
     auto tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "3.5,");
-    double duration {0};
+    uint64_t duration {0};
     m3u8.GetExtInf(tag, duration);
-    // check name
-    EXPECT_DOUBLE_EQ(3.5, duration);
+    // check name (3.5 seconds = 3500000000 nanoseconds)
+    EXPECT_EQ(3ULL * S_2_NS + 500ULL * MS_2_NS, duration);
 }
 
 HWTEST_F(M3u8UnitTest, PARSE_KEY_METHOD_ATTRIBUTE, TestSize.Level1)
@@ -409,15 +499,15 @@ HWTEST_F(M3u8UnitTest, IS_LIVE_TEST, TestSize.Level1)
     EXPECT_FALSE(m3u8.IsLive());
 }
 
-// 测试 M3U8Fragment 构造函数
-HWTEST_F(M3u8UnitTest, M3U8FragmentConstructorTest, TestSize.Level1)
+// 测试 M3U8Segment 构造函数
+HWTEST_F(M3u8UnitTest, M3U8SegmentConstructorTest, TestSize.Level1)
 {
-    double testDuration = 10.0;
-    int testSequence = 1;
+    uint64_t testDuration = 10;
+    int64_t testSequence = 1;
     bool testDiscont = false;
-    M3U8Fragment fragment(testUri, testDuration, testSequence, testDiscont);
+    M3U8Segment fragment(testUri, testDuration, testSequence, testDiscont);
     ASSERT_EQ(fragment.uri_, testUri);
-    ASSERT_DOUBLE_EQ(fragment.duration_, testDuration);
+    ASSERT_EQ(fragment.duration_, testDuration);
     ASSERT_EQ(fragment.sequence_, testSequence);
     ASSERT_EQ(fragment.discont_, testDiscont);
 }
@@ -609,15 +699,17 @@ HWTEST_F(M3u8UnitTest, IS_NEAR_TO_INIT_RESOLUTION_001, TestSize.Level1)
 
 HWTEST_F(M3u8UnitTest, SetInterruptState_001, TestSize.Level1)
 {
-    std::string url = "http://example.com/test.m3u8";
-    auto m3u8 = std::make_shared<M3U8>(testUri, "");
-    m3u8->uri_ = url;
-    m3u8->keyUri_ = std::make_shared<std::string>(url);
-    m3u8->keyIndex_ = 1;
+    ScopedM3u8Download download;
+    download.PrepareKey(INTERRUPT_KEY_PATH);
+    MediaAVCodec::HttpServerDemo::RegisterContent(INTERRUPT_MAP_PATH, TEST_MAP_BYTES);
+    const std::string url = KEY_TEST_BASE + INTERRUPT_MAP_PATH;
+    auto m3u8 = download.Owner();
+    ASSERT_GT(m3u8->keyIndex_ + m3u8->totalKeyIndex_, 0u);
     m3u8->DownloadKey(true);
+    ASSERT_TRUE(download.WaitForKey());
     m3u8->DownloadMap(url, 0, 0);
-    EXPECT_NE(m3u8->downloadHeaderRequest_, nullptr);
-    EXPECT_NE(m3u8->downloadRequest_, nullptr);
+    ASSERT_NE(m3u8->downloadHeaderRequest_, nullptr);
+    ASSERT_NE(m3u8->downloadRequest_, nullptr);
     EXPECT_EQ(m3u8->downloadHeaderRequest_->startPos_, 0);
     std::shared_ptr<M3U8MasterPlaylist> master = std::make_shared<M3U8MasterPlaylist>("", url);
     master->StartParsing();
@@ -631,6 +723,8 @@ HWTEST_F(M3u8UnitTest, SetInterruptState_001, TestSize.Level1)
     master->defaultVariant_ = nullptr;
     master->SetInterruptState(true);
     EXPECT_EQ(master->defaultVariant_, nullptr);
+    download.Stop();
+    EXPECT_FALSE(download.HadError());
 }
 
 HWTEST_F(M3u8UnitTest, IsVideoStream_001, TestSize.Level1)
@@ -746,13 +840,13 @@ HWTEST_F(M3u8UnitTest, GetMimeType_002, TestSize.Level1)
 HWTEST_F(M3u8UnitTest, ADDFILE_001, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    M3U8Fragment fragment("http://example.com", 10.0, 1, false);
+    M3U8Segment fragment("http://example.com", 10, 1, false);
     m3u8.minFragDuration_ = 1;
     m3u8.isDecryptAble_ = true;
     m3u8.method_ = std::make_shared<std::string>("NONE");
     m3u8.keyIndex_ = 1;
-    m3u8.AddFile(std::make_shared<M3U8Fragment>(fragment), 5);
-    EXPECT_EQ(m3u8.files_.front()->keyIndex_, UINT64_MAX);
+    m3u8.AddFile(fragment, 5);
+    EXPECT_EQ(m3u8.files_.front().keyIndex_, UINT64_MAX);
 }
 
 HWTEST_F(M3u8UnitTest, PREPAREDECRYPTIONKEYS_001, TestSize.Level1)
@@ -817,8 +911,8 @@ HWTEST_F(M3u8UnitTest, PARSE_DATE_RANGE_ALL_ATTRIBUTES_001, TestSize.Level1)
     auto& dr = m3u8.dateRanges_.front();
     EXPECT_EQ(dr->id, "test-id");
     EXPECT_EQ(dr->classify, "test-class");
-    EXPECT_EQ(dr->start, 60000);
-    EXPECT_EQ(dr->duration, 60000);
+    EXPECT_EQ(dr->start, static_cast<int64_t>(60ULL * S_2_NS));
+    EXPECT_EQ(dr->duration, static_cast<int64_t>(60ULL * S_2_NS + 500ULL * MS_2_NS));
     EXPECT_EQ(dr->assetList, "http://example.com/assets");
 }
 
@@ -845,7 +939,7 @@ HWTEST_F(M3u8UnitTest, PARSE_DATE_RANGE_PARSE_FAIL_001, TestSize.Level1)
     tag->AddAttribute(startDateAttr);
     m3u8.ParseDateRange(tag);
     EXPECT_EQ(m3u8.dateRanges_.size(), 1u);
-    EXPECT_EQ(m3u8.dateRanges_.front()->start, 60000);
+    EXPECT_EQ(m3u8.dateRanges_.front()->start, static_cast<int64_t>(60ULL * S_2_NS)); // 60s in nanoseconds
 }
 
 HWTEST_F(M3u8UnitTest, PARSE_DATE_RANGE_MULTIPLE_001, TestSize.Level1)
@@ -868,9 +962,9 @@ HWTEST_F(M3u8UnitTest, CALCULATE_DATE_TIME_OFFSET_001, TestSize.Level1)
     M3U8 m3u8("http://example.com/test.m3u8", "");
     EXPECT_EQ(m3u8.CalculateDateTimeOffset("", ""), 0);
     EXPECT_EQ(m3u8.CalculateDateTimeOffset("invalid", "invalid"), 0);
-    EXPECT_EQ(m3u8.CalculateDateTimeOffset("2024-01-01T00:00:00", "2024-01-01T00:01:00"), 60000);
-    EXPECT_EQ(m3u8.CalculateDateTimeOffset("2024-01-01T00:00:00", "2024-01-02T00:00:00"), 86400000);
-    EXPECT_EQ(m3u8.CalculateDateTimeOffset("2024-01-01T00:01:00", "2024-01-01T00:00:00"), -60000);
+    EXPECT_EQ(m3u8.CalculateDateTimeOffset("2024-01-01T00:00:00", "2024-01-01T00:01:00"), 60000000000);
+    EXPECT_EQ(m3u8.CalculateDateTimeOffset("2024-01-01T00:00:00", "2024-01-02T00:00:00"), 86400000000000);
+    EXPECT_EQ(m3u8.CalculateDateTimeOffset("2024-01-01T00:01:00", "2024-01-01T00:00:00"), -60000000000);
 }
 
 HWTEST_F(M3u8UnitTest, InitTagUpdatersMap_TableDriven_002, TestSize.Level0)
@@ -938,27 +1032,27 @@ HWTEST_F(M3u8UnitTest, UpdateTargetDuration_001, TestSize.Level0)
     std::shared_ptr<Tag> tag = std::make_shared<SingleValueTag>(HlsTag::EXTXTARGETDURATION, "10");
     M3U8Info info;
     m3u8.UpdateTargetDuration(tag, info);
-    EXPECT_DOUBLE_EQ(m3u8.targetDuration_, 10.0);
+    EXPECT_EQ(m3u8.targetDuration_, 10ULL * S_2_NS);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateTargetDuration_NullTag, TestSize.Level0)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.targetDuration_ = 5.0;
+    m3u8.targetDuration_ = 5ULL * S_2_NS;
     std::shared_ptr<Tag> nullTag;
     M3U8Info info;
     m3u8.UpdateTargetDuration(nullTag, info);
-    EXPECT_DOUBLE_EQ(m3u8.targetDuration_, 5.0);
+    EXPECT_EQ(m3u8.targetDuration_, 5ULL * S_2_NS);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateTargetDuration_WrongSection, TestSize.Level0)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.targetDuration_ = 5.0;
+    m3u8.targetDuration_ = 5ULL * S_2_NS;
     std::shared_ptr<Tag> tag = std::make_shared<AttributesTag>(HlsTag::EXTXKEY, "METHOD=AES-128");
     M3U8Info info;
     m3u8.UpdateTargetDuration(tag, info);
-    EXPECT_DOUBLE_EQ(m3u8.targetDuration_, 5.0);
+    EXPECT_EQ(m3u8.targetDuration_, 5ULL * S_2_NS);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateMediaSequence_001, TestSize.Level0)
@@ -1009,17 +1103,17 @@ HWTEST_F(M3u8UnitTest, UpdateExtInf_001, TestSize.Level0)
     std::shared_ptr<Tag> tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "3.5,");
     M3U8Info info;
     m3u8.UpdateExtInf(tag, info);
-    EXPECT_DOUBLE_EQ(info.duration, 3.5);
+    EXPECT_EQ(info.duration, 3ULL * S_2_NS + 500ULL * MS_2_NS);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateExtInf_NullTag, TestSize.Level0)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
     M3U8Info info;
-    info.duration = 2.0;
+    info.duration = 2ULL * S_2_NS;
     std::shared_ptr<Tag> nullTag;
     m3u8.UpdateExtInf(nullTag, info);
-    EXPECT_DOUBLE_EQ(info.duration, 2.0);
+    EXPECT_EQ(info.duration, 2ULL * S_2_NS);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateUri_001, TestSize.Level0)
@@ -1133,7 +1227,7 @@ HWTEST_F(M3u8UnitTest, UpdateStart_001, TestSize.Level0)
     std::shared_ptr<Tag> tag = std::make_shared<AttributesTag>(HlsTag::EXTXSTART, "TIME-OFFSET=10.5,PRECISE=YES");
     M3U8Info info;
     m3u8.UpdateStart(tag, info);
-    EXPECT_DOUBLE_EQ(m3u8.timeOffset_, 10.5);
+    EXPECT_EQ(m3u8.timeOffset_, static_cast<int64_t>(10ULL * S_2_NS + 500ULL * MS_2_NS));
     EXPECT_TRUE(m3u8.precise_);
     EXPECT_TRUE(m3u8.isStart_);
 }
@@ -1141,24 +1235,24 @@ HWTEST_F(M3u8UnitTest, UpdateStart_001, TestSize.Level0)
 HWTEST_F(M3u8UnitTest, UpdateStart_NullTag, TestSize.Level0)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.timeOffset_ = 8.0;
+    m3u8.timeOffset_ = static_cast<int64_t>(8ULL * S_2_NS);
     m3u8.isStart_ = true;
     std::shared_ptr<Tag> nullTag;
     M3U8Info info;
     m3u8.UpdateStart(nullTag, info);
-    EXPECT_DOUBLE_EQ(m3u8.timeOffset_, 8.0);
+    EXPECT_EQ(m3u8.timeOffset_, static_cast<int64_t>(8ULL * S_2_NS));
     EXPECT_TRUE(m3u8.isStart_);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateStart_WrongSection, TestSize.Level0)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.timeOffset_ = 8.0;
+    m3u8.timeOffset_ = static_cast<int64_t>(8ULL * S_2_NS);
     m3u8.isStart_ = true;
     std::shared_ptr<Tag> tag = std::make_shared<SingleValueTag>(HlsTag::URI, "test.ts");
     M3U8Info info;
     m3u8.UpdateStart(tag, info);
-    EXPECT_DOUBLE_EQ(m3u8.timeOffset_, 8.0);
+    EXPECT_EQ(m3u8.timeOffset_, static_cast<int64_t>(8ULL * S_2_NS));
     EXPECT_TRUE(m3u8.isStart_);
 }
 
@@ -1314,14 +1408,14 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_PerFragment_IV_NoExplicit, TestSize.Level1)
     m3u8->isDecryptKeyReady_.store(true);
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = 0;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
     EXPECT_EQ(m3u8->sequence_, 2u);
     EXPECT_FALSE(info.uri == "http://example.com/seg1.ts");
-    EXPECT_EQ(info.duration, 0.0);
-    EXPECT_EQ(duration, static_cast<size_t>(10.0 * 1000.0 * 1000.0));
+    EXPECT_EQ(info.duration, 0ULL);
+    EXPECT_EQ(duration, 10ULL * S_2_NS);
     EXPECT_EQ(m3u8->files_.size(), 1u);
 }
 
@@ -1348,14 +1442,14 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_Explicit_IV, TestSize.Level1)
     m3u8->isDecryptKeyReady_.store(true);
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = 0;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
     EXPECT_EQ(m3u8->sequence_, 101u);
     EXPECT_FALSE(info.uri == "http://example.com/seg1.ts");
-    EXPECT_EQ(info.duration, 0.0);
-    EXPECT_EQ(duration, static_cast<size_t>(10.0 * 1000.0 * 1000.0));
+    EXPECT_EQ(info.duration, 0ULL);
+    EXPECT_EQ(duration, 10ULL * S_2_NS);
     EXPECT_EQ(m3u8->files_.size(), 1u);
 }
 
@@ -1371,14 +1465,14 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_NoDecrypt, TestSize.Level1)
     m3u8->sequence_ = 1;
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = 0;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
     EXPECT_EQ(m3u8->sequence_, 2u);
     EXPECT_FALSE(info.uri == "http://example.com/seg1.ts");
-    EXPECT_EQ(info.duration, 0.0);
-    EXPECT_EQ(duration, static_cast<size_t>(10.0 * 1000.0 * 1000.0));
+    EXPECT_EQ(info.duration, 0ULL);
+    EXPECT_EQ(duration, 10ULL * S_2_NS);
     EXPECT_EQ(m3u8->files_.size(), 1u);
     EXPECT_TRUE(m3u8->isFirstFragmentReady_.load());
 }
@@ -1426,9 +1520,9 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_Sequence_Normal_Increment, TestSize.Level1)
     m3u8->sequence_ = 1;
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = 0;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
     EXPECT_EQ(m3u8->sequence_, 2u);
     EXPECT_EQ(m3u8->files_.size(), 1u);
@@ -1446,9 +1540,9 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_Sequence_Overflow, TestSize.Level1)
     m3u8->sequence_ = std::numeric_limits<uint64_t>::max();
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = 0;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
     EXPECT_EQ(m3u8->sequence_, std::numeric_limits<uint64_t>::max());
     EXPECT_EQ(m3u8->files_.size(), 1u);
@@ -1466,11 +1560,11 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_Duration_Normal_Accumulation, TestSize.Level1
     m3u8->sequence_ = 1;
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = 0;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
-    EXPECT_EQ(duration, static_cast<size_t>(10.0 * 1000.0 * 1000.0));
+    EXPECT_EQ(duration, 10ULL * S_2_NS);
     EXPECT_EQ(m3u8->files_.size(), 1u);
 }
 
@@ -1486,11 +1580,13 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_Duration_Overflow, TestSize.Level1)
     m3u8->sequence_ = 1;
     M3U8Info info;
     info.uri = "http://example.com/seg1.ts";
-    info.duration = 10.0;
+    info.duration = 10ULL * S_2_NS;
     info.discontinuity = false;
-    size_t duration = std::numeric_limits<size_t>::max();
+    // SafeAdd(UINT64_MAX, fragmentDuration) overflows → ProcessInfo skips accumulation,
+    // leaving duration unchanged at its initial UINT64_MAX value.
+    uint64_t duration = std::numeric_limits<uint64_t>::max();
     m3u8->ProcessInfo(info, duration);
-    EXPECT_EQ(duration, std::numeric_limits<size_t>::max());
+    EXPECT_EQ(duration, std::numeric_limits<uint64_t>::max());
     EXPECT_EQ(m3u8->files_.size(), 1u);
 }
 
@@ -1652,7 +1748,7 @@ HWTEST_F(M3u8UnitTest, UpdateFromTags_VariousTags_001, TestSize.Level1)
 HWTEST_F(M3u8UnitTest, UpdateFromTags_WithExistingFiles_001, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.files_.emplace_back(std::make_shared<M3U8Fragment>("http://x", 5.0, 1, false));
+    m3u8.files_.emplace_back("http://x", 5, 1, false);
     std::list<std::shared_ptr<Tag>> tags;
     m3u8.UpdateFromTags(tags);
     EXPECT_EQ(m3u8.files_.size(), 1u);
@@ -1726,7 +1822,7 @@ HWTEST_F(M3u8UnitTest, ParseStart_Valid_001, TestSize.Level1)
     auto tag = std::make_shared<AttributesTag>(HlsTag::EXTXSTART, attr);
     std::shared_ptr<Tag> tagPtr = tag;
     playlist.ParseStart(tagPtr);
-    EXPECT_DOUBLE_EQ(playlist.timeOffset_, 15.0);
+    EXPECT_EQ(playlist.timeOffset_, static_cast<int64_t>(15ULL * S_2_NS));
     EXPECT_TRUE(playlist.precise_);
     EXPECT_TRUE(playlist.isStart_);
 }
@@ -1873,26 +1969,26 @@ HWTEST_F(M3u8UnitTest, ProcessAllTags_IFrameCase_001, TestSize.Level1)
 HWTEST_F(M3u8UnitTest, GetExtInf_WrongSection_001, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    double duration = 5.0;
+    uint64_t duration = 5;
     auto tag = std::make_shared<SingleValueTag>(HlsTag::URI, "test.ts");
     m3u8.GetExtInf(tag, duration);
-    EXPECT_DOUBLE_EQ(duration, 5.0);
+    EXPECT_EQ(duration, 5u);
 }
 
 HWTEST_F(M3u8UnitTest, GetDuration_WithFiles_001, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.files_.emplace_back(std::make_shared<M3U8Fragment>("http://x", 5.0, 1, false));
-    m3u8.files_.emplace_back(std::make_shared<M3U8Fragment>("http://y", 3.5, 2, false));
-    EXPECT_DOUBLE_EQ(m3u8.GetDuration(), 8.5);
+    m3u8.files_.emplace_back("http://x", 5, 1, false);
+    m3u8.files_.emplace_back("http://y", 3, 2, false);
+    EXPECT_EQ(m3u8.GetDuration(), 8u);
 }
 
 HWTEST_F(M3u8UnitTest, AddFile_MinFragUpdate_001, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
     m3u8.minFragDuration_ = 100;
-    M3U8Fragment frag("http://x", 5.0, 1, false);
-    m3u8.AddFile(std::make_shared<M3U8Fragment>(frag), 50);
+    M3U8Segment frag("http://x", 5, 1, false);
+    m3u8.AddFile(frag, 50);
     EXPECT_EQ(m3u8.minFragDuration_.load(), 50u);
     EXPECT_EQ(m3u8.segmentOffsets_.size(), 1u);
 }
@@ -1904,9 +2000,9 @@ HWTEST_F(M3u8UnitTest, AddFile_KeyIndexNonNone_001, TestSize.Level1)
     m3u8.method_ = std::make_shared<std::string>("AES-128");
     m3u8.keyIndex_ = 2;
     m3u8.totalKeyIndex_ = 1;
-    M3U8Fragment frag("http://x", 5.0, 1, false);
-    m3u8.AddFile(std::make_shared<M3U8Fragment>(frag), 50);
-    EXPECT_EQ(m3u8.files_.back()->keyIndex_, 3u);
+    M3U8Segment frag("http://x", 5, 1, false);
+    m3u8.AddFile(frag, 50);
+    EXPECT_EQ(m3u8.files_.back().keyIndex_, 3u);
 }
 
 HWTEST_F(M3u8UnitTest, ProcessInfo_FirstFragmentReady_001, TestSize.Level1)
@@ -1921,8 +2017,8 @@ HWTEST_F(M3u8UnitTest, ProcessInfo_FirstFragmentReady_001, TestSize.Level1)
     m3u8->keyInfos_[0] = keyInfo;
     M3U8Info info;
     info.uri = "http://example.com/seg.ts";
-    info.duration = 5.0;
-    size_t duration = 0;
+    info.duration = 5ULL * S_2_NS;
+    uint64_t duration = 0;
     m3u8->ProcessInfo(info, duration);
     EXPECT_EQ(m3u8->files_.size(), 1u);
     EXPECT_EQ(m3u8->sequence_, 2u);
@@ -1993,8 +2089,8 @@ HWTEST_F(M3u8UnitTest, ParseDateRange_ContentsAllAttrs_001, TestSize.Level1)
     auto& dr = m3u8.dateRanges_.front();
     EXPECT_EQ(dr->id, "id1");
     EXPECT_EQ(dr->classify, "cls");
-    EXPECT_EQ(dr->start, 60000);
-    EXPECT_EQ(dr->duration, 30000);
+    EXPECT_EQ(dr->start, static_cast<int64_t>(60ULL * S_2_NS)); // 60s in nanoseconds
+    EXPECT_EQ(dr->duration, static_cast<int64_t>(30ULL * S_2_NS));
     EXPECT_EQ(dr->assetList, "http://x");
     EXPECT_EQ(dr->contents.size(), 5u);
 }
@@ -2340,10 +2436,10 @@ HWTEST_F(M3u8UnitTest, ParseStart_Master_Empty_001, TestSize.Level1)
     playlist.StartParsing();
     auto tag = std::make_shared<AttributesTag>(HlsTag::EXTXSTART, "");
     std::shared_ptr<Tag> tagPtr = tag;
-    playlist.timeOffset_ = 99.0;
+    playlist.timeOffset_ = static_cast<int64_t>(99ULL * S_2_NS);
     playlist.precise_ = true;
     playlist.ParseStart(tagPtr);
-    EXPECT_DOUBLE_EQ(playlist.timeOffset_, 99.0);
+    EXPECT_EQ(playlist.timeOffset_, static_cast<int64_t>(99ULL * S_2_NS));
     EXPECT_TRUE(playlist.precise_);
     ASSERT_TRUE(playlist.isStart_);
 }
@@ -2488,18 +2584,6 @@ HWTEST_F(M3u8UnitTest, SaveMapData_AllocateOnDemand_001, TestSize.Level1)
     ASSERT_EQ(m3u8.fmp4HeaderLen, 1048576u);
 }
 
-// ===== Additional branch coverage batch 2 =====
-HWTEST_F(M3u8UnitTest, M3U8Fragment_IvValidKeyNull_001, TestSize.Level1)
-{
-    M3U8Fragment m3u8("http://example.com", 10.0, 1, false);
-    uint8_t iv[MAX_LOOP] = {6, 7, 8, 9, 10};
-    M3U8Fragment fragment(m3u8, nullptr, iv);
-    EXPECT_EQ(fragment.duration_, 10.0);
-    for (int i = 0; i < 5; i++) {
-        ASSERT_EQ(fragment.iv_[i], 0);
-    }
-}
-
 HWTEST_F(M3u8UnitTest, UpdateSkip_NoSkippedSegments_001, TestSize.Level0)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
@@ -2515,11 +2599,11 @@ HWTEST_F(M3u8UnitTest, UpdateStart_NoPreciseNoTimeOffset_001, TestSize.Level0)
     M3U8 m3u8("http://example.com/test.m3u8", "");
     std::shared_ptr<Tag> tag = std::make_shared<AttributesTag>(HlsTag::EXTXSTART, "OTHER=VALUE");
     M3U8Info info;
-    m3u8.timeOffset_ = 5.0;
+    m3u8.timeOffset_ = static_cast<int64_t>(5ULL * S_2_NS);
     m3u8.precise_ = false;
     m3u8.isStart_ = false;
     m3u8.UpdateStart(tag, info);
-    EXPECT_DOUBLE_EQ(m3u8.timeOffset_, 5.0);
+    EXPECT_EQ(m3u8.timeOffset_, static_cast<int64_t>(5ULL * S_2_NS));
     EXPECT_FALSE(m3u8.precise_);
     ASSERT_TRUE(m3u8.isStart_);
 }
@@ -2604,10 +2688,9 @@ HWTEST_F(M3u8UnitTest, ParseStart_Master_NullTag_001, TestSize.Level1)
 {
     M3U8MasterPlaylist playlist("", "http://example.com");
     playlist.StartParsing();
-    playlist.timeOffset_ = 99.0;
     std::shared_ptr<Tag> nullTag;
     playlist.ParseStart(nullTag);
-    ASSERT_DOUBLE_EQ(playlist.timeOffset_, 99.0);
+    ASSERT_FALSE(playlist.isStart_);
 }
 
 HWTEST_F(M3u8UnitTest, GetDefaultMedieStream_NullStream_001, TestSize.Level1)
@@ -2660,9 +2743,9 @@ HWTEST_F(M3u8UnitTest, GetExtInf_NoDuration_001, TestSize.Level1)
 {
     M3U8 m3u8("http://example.com/test.m3u8", "");
     auto tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "");
-    double duration = 5.0;
+    uint64_t duration = 5;
     m3u8.GetExtInf(tag, duration);
-    ASSERT_DOUBLE_EQ(duration, 0.0);
+    ASSERT_EQ(duration, 0u);
 }
 
 HWTEST_F(M3u8UnitTest, UpdateMediaSequence_WrongSection_001, TestSize.Level0)
@@ -2708,12 +2791,21 @@ HWTEST_F(M3u8UnitTest, UpdateProgramDateTime_WrongSection_001, TestSize.Level0)
 
 HWTEST_F(M3u8UnitTest, DownloadKey_NotKey_001, TestSize.Level1)
 {
-    M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.keyUri_ = std::make_shared<std::string>("http://example.com/key.bin");
-    m3u8.sessionKeyIndex_ = 5;
-    m3u8.DownloadKey(false);
-    EXPECT_NE(m3u8.downloader_, nullptr);
-    ASSERT_EQ(m3u8.downloadRequest_->GetUrl(), "http://example.com/key.bin");
+    ScopedM3u8Download download;
+    download.PrepareSessionKey();
+    auto m3u8 = download.Owner();
+    m3u8->DownloadKey(false);
+    ASSERT_NE(m3u8->downloader_, nullptr);
+    ASSERT_NE(m3u8->downloadRequest_, nullptr);
+    EXPECT_EQ(m3u8->downloadRequest_->GetUrl(), KEY_TEST_BASE + SESSION_KEY_PATH);
+    EXPECT_EQ(m3u8->downloadRequest_->keyIndex_, TEST_SESSION_KEY_INDEX);
+    EXPECT_EQ(m3u8->downloadRequest_->GetRequestType(), RequestType::HLS_KEY);
+    ASSERT_TRUE(download.WaitForKey());
+    download.Stop();
+    EXPECT_FALSE(download.HadError());
+    ASSERT_EQ(m3u8->keyLen_, TEST_AES_KEY_SIZE);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(m3u8->key_), m3u8->keyLen_), TEST_SESSION_KEY_BYTES);
+    EXPECT_TRUE(m3u8->isDecryptKeyReady_.load());
 }
 
 HWTEST_F(M3u8UnitTest, UpdateMasterPlaylist_DefineNoQuery_001, TestSize.Level1)
@@ -2798,13 +2890,33 @@ HWTEST_F(M3u8UnitTest, InitializeDownloadHeader_WithCallback_001, TestSize.Level
 
 HWTEST_F(M3u8UnitTest, DownloadKey_WithCallback_001, TestSize.Level1)
 {
-    M3U8 m3u8("http://example.com/test.m3u8", "");
-    m3u8.keyUri_ = std::make_shared<std::string>("http://example.com/key.bin");
-    auto callback = std::make_shared<DownloadMetricsInfo>();
-    m3u8.SetDownloadCallback(callback);
-    m3u8.DownloadKey(true);
-    EXPECT_NE(m3u8.downloader_, nullptr);
-    ASSERT_EQ(m3u8.downloadRequest_->GetUrl(), "http://example.com/key.bin");
+    ScopedM3u8Download download;
+    download.PrepareKey(KEY_WITH_CALLBACK_PATH);
+    auto m3u8 = download.Owner();
+    uint64_t index = m3u8->keyIndex_ + m3u8->totalKeyIndex_;
+    ASSERT_GT(index, 0u);
+    std::unordered_map<uint64_t, KeyInfo> keys;
+    m3u8->GetKeyInfos(keys);
+    ASSERT_NE(keys.find(index), keys.end());
+    m3u8->DownloadKey(true);
+    ASSERT_NE(m3u8->downloader_, nullptr);
+    ASSERT_NE(m3u8->downloadRequest_, nullptr);
+    EXPECT_EQ(m3u8->downloadRequest_->GetUrl(), KEY_TEST_BASE + KEY_WITH_CALLBACK_PATH);
+    EXPECT_EQ(m3u8->downloadRequest_->keyIndex_, index);
+    EXPECT_EQ(m3u8->downloadRequest_->GetRequestType(), RequestType::HLS_KEY);
+    EXPECT_EQ(m3u8->downloader_->downloadCallback_, download.Metrics());
+    ASSERT_TRUE(download.WaitForKey());
+    download.Stop();
+    EXPECT_FALSE(download.HadError());
+    EXPECT_EQ(download.Metrics()->GetTotalDownloadCount(), 1);
+    ASSERT_EQ(m3u8->keyLen_, TEST_AES_KEY_SIZE);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(m3u8->key_), m3u8->keyLen_), TEST_KEY_BYTES);
+    EXPECT_TRUE(m3u8->isDecryptKeyReady_.load());
+    m3u8->GetKeyInfos(keys);
+    auto key = keys.find(index);
+    ASSERT_NE(key, keys.end());
+    ASSERT_EQ(key->second.keyLen_, TEST_AES_KEY_SIZE);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(key->second.key_), key->second.keyLen_), TEST_KEY_BYTES);
 }
 
 HWTEST_F(M3u8UnitTest, ParseMediaStreamInfo_UnknownType_001, TestSize.Level1)
@@ -2953,7 +3065,7 @@ HWTEST_F(M3u8UnitTest, ProcessAllTags_StartCase_001, TestSize.Level1)
     auto tag = std::make_shared<AttributesTag>(HlsTag::EXTXSTART, "TIME-OFFSET=10");
     tags.emplace_back(tag);
     playlist.ProcessAllTags(tags);
-    EXPECT_DOUBLE_EQ(playlist.timeOffset_, 10.0);
+    EXPECT_EQ(playlist.timeOffset_, static_cast<int64_t>(10ULL * S_2_NS));
     ASSERT_TRUE(playlist.isStart_);
 }
 

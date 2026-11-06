@@ -51,6 +51,7 @@
 #include "avcodec_log.h"
 #include "scoped_timer.h"
 #include "param_wrapper.h"
+#include "track_selection_filter_util.h"
 #include "parameters.h"
 #include "scope_guard.h"
 #include "syspara/parameters.h"
@@ -72,6 +73,7 @@ constexpr uint32_t MAX_VIDEO_LEAD_TIME_ON_MUTE_US = 10000000; // Maximum video f
 constexpr int64_t MAX_SUBTITLE_LEAD_TIME = 1000000;
 constexpr uint32_t SAMPLE_QUEUE_ADD_SIZE_ON_MUTE = 20; // When samplequeue is full on mute, samplequeue size add 20
 constexpr int64_t INTERSTITIAL_CHECK_INTERVAL_MS = 200;
+constexpr int64_t PTS_MISSING_MARKER = INT64_MIN;
 std::map<OHOS::Media::TrackType, OHOS::Media::Plugins::StreamType> TRACK_TO_STREAM_MAP = {
     {OHOS::Media::TrackType::TRACK_VIDEO, OHOS::Media::Plugins::StreamType::VIDEO},
     {OHOS::Media::TrackType::TRACK_AUDIO, OHOS::Media::Plugins::StreamType::AUDIO},
@@ -180,8 +182,6 @@ std::unordered_set<FileType> ptsManagedFileTypes = {
 struct MediaDemuxer::FilteredStreamMap {
     std::map<StreamType, std::vector<StreamInfo>> map;
 };
-
-using StreamFilterPredicate = std::function<bool(StreamInfo)>;
 
 class MediaDemuxer::AVBufferQueueProducerListener : public IRemoteStub<IProducerListener> {
 public:
@@ -3495,6 +3495,11 @@ void MediaDemuxer::SetCodecList(const std::shared_ptr<MediaAVCodec::AVCodecList>
     codecList_ = codecList;
 }
 
+void MediaDemuxer::SetCodecListCreator(CodecListCreator creator)
+{
+    codecListCreator_ = creator;
+}
+
 bool CheckStreamCodec(const std::string &codecs, StreamType type, std::shared_ptr<MediaAVCodec::AVCodecList> codecList)
 {
     bool isSupported = true;
@@ -4189,6 +4194,7 @@ Status MediaDemuxer::InnerReadSample(int32_t trackId, std::shared_ptr<AVBuffer> 
 
     int64_t threshold = trackId == audioTrackId_ ? READSAMPLE_AUIDO_WARNING_MS : READSAMPLE_WARNING_MS;
     Status ret = Status::OK;
+    CacheAndInvalidateVideoSample(trackId, sample);
     {
         ScopedTimer timer("ReadSample", threshold);
         ret = ReadSampleWithPerfRecord(pluginTemp, innerTrackID, sample, isAVDemuxer);
@@ -4199,7 +4205,10 @@ Status MediaDemuxer::InnerReadSample(int32_t trackId, std::shared_ptr<AVBuffer> 
     } else if (ret != Status::OK) {
         MEDIA_LOG_I("Read error for track " PUBLIC_LOG_D32 ", ret: " PUBLIC_LOG_D32,
             trackId, (int32_t)(ret));
+    } else {
+        CorrectVideoPtsIfMissing(trackId, sample);
     }
+    RestoreSamplePtsDtsIfInvalid(trackId, sample);
     MEDIA_LOG_D("InnerReadSample Out, track " PUBLIC_LOG_D32, trackId);
 
     if (sample != nullptr && sample->meta_ != nullptr && mediaChangeSeqNum_.load() > 0) {
@@ -5160,6 +5169,18 @@ int32_t MediaDemuxer::GetCurrentAudioTrackId()
     return audioTrackId_;
 }
 
+void MediaDemuxer::UpdateAudioTrack(int32_t trackId)
+{
+    FALSE_RETURN_NOLOG(trackId != audioTrackId_);
+    MEDIA_LOG_I("UpdateAudioTrackId from " PUBLIC_LOG_D32 " to " PUBLIC_LOG_D32, audioTrackId_, trackId);
+    taskMap_.erase(audioTrackId_);
+    sampleConsumerTaskMap_.erase(audioTrackId_);
+    audioTrackId_ = trackId;
+
+    FALSE_RETURN_NOLOG(trackId != TRACK_ID_INVALID);
+    InitAudioTrack();
+}
+
 void MediaDemuxer::SetIsEnableReselectVideoTrack(bool isEnable)
 {
     isEnableReselectVideoTrack_  = isEnable;
@@ -6073,174 +6094,6 @@ Status MediaDemuxer::SetPlayStrategy(const std::shared_ptr<PlayStrategy> playStr
     return Status::OK;
 }
 
-static bool MatchPreferredMimeTypes(const std::vector<std::string> &preferredMimeTypes,
-    const StreamInfo &streamInfo)
-{
-    // Match by explicit mimeType first; if empty, fall back to comparing codec prefix
-    // (e.g. "avc1.64001f" should match preferred "avc1" or "avc1.64001f").
-    if (!streamInfo.mimeType.empty() &&
-        std::find(preferredMimeTypes.begin(), preferredMimeTypes.end(), streamInfo.mimeType) !=
-        preferredMimeTypes.end()) {
-        return true;
-    }
-    if (streamInfo.originCodecs.empty()) {
-        return false;
-    }
-
-    const auto &codecs = streamInfo.originCodecs;
-    for (const auto &mimeType : preferredMimeTypes) {
-        if (mimeType.empty() || codecs.size() < mimeType.size()) {
-            continue;
-        }
-
-        const size_t mimeTypeDotPos = mimeType.find('.');
-        if (mimeTypeDotPos == std::string::npos) {
-            if (codecs.compare(0, mimeType.size(), mimeType, 0, mimeType.size()) == 0 &&
-                (codecs.size() == mimeType.size() || codecs[mimeType.size()] == '.')) {
-                return true;
-            }
-            continue;
-        }
-
-        size_t codecsDotPos = codecs.find('.');
-        if (codecsDotPos == std::string::npos) {
-            codecsDotPos = codecs.size();
-        }
-        if (codecsDotPos != mimeTypeDotPos) {
-            continue;
-        }
-
-        if (codecs.compare(0, mimeType.size(), mimeType, 0, mimeType.size()) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void GetVideoFilterPredicatesExt(const TrackSelectionFilter &filter, std::vector<StreamFilterPredicate> &predicates)
-{
-    if (filter.minVideoFrameRate > 0) {
-        predicates.emplace_back(
-            [minFrameRate = filter.minVideoFrameRate](StreamInfo streamInfo) {
-                return streamInfo.frameRate != 0 && streamInfo.frameRate >= static_cast<uint32_t>(minFrameRate);
-            }
-        );
-    }
-    if (filter.maxVideoResolution.first > 0 && filter.maxVideoResolution.second > 0) {
-        predicates.emplace_back(
-            [filter = filter](StreamInfo streamInfo) {
-                return streamInfo.GetResolution() != 0 && filter.GetMaxVideoResolution() >= streamInfo.GetResolution();
-            }
-        );
-    }
-    if (filter.minVideoResolution.first > 0 && filter.minVideoResolution.second > 0) {
-        predicates.emplace_back(
-            [filter = filter](StreamInfo streamInfo) {
-                return streamInfo.GetResolution() != 0 && filter.GetMinVideoResolution() <= streamInfo.GetResolution();
-            }
-        );
-    }
-    if (!filter.preferredVideoMimeTypes.empty()) {
-        predicates.emplace_back(
-            [preferredMimeTypes = filter.preferredVideoMimeTypes](StreamInfo streamInfo) {
-                return MatchPreferredMimeTypes(preferredMimeTypes, streamInfo);
-            }
-        );
-    }
-}
-
-std::vector<StreamFilterPredicate> GetVideoFilterPredicates(const TrackSelectionFilter &filter)
-{
-    std::vector<StreamFilterPredicate> predicates;
-    if (filter.maxVideoBitrate > 0) {
-        predicates.emplace_back(
-            [maxBitrate = filter.maxVideoBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate <= static_cast<uint32_t>(maxBitrate);
-            }
-        );
-    }
-    if (filter.minVideoBitrate > 0) {
-        predicates.emplace_back(
-            [minBitrate = filter.minVideoBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate >= static_cast<uint32_t>(minBitrate);
-            }
-        );
-    }
-    if (filter.maxVideoFrameRate > 0) {
-        predicates.emplace_back(
-            [maxFrameRate = filter.maxVideoFrameRate](const StreamInfo &streamInfo) {
-                return streamInfo.frameRate != 0 && streamInfo.frameRate <= static_cast<uint32_t>(maxFrameRate);
-            }
-        );
-    }
-    GetVideoFilterPredicatesExt(filter, predicates);
-    MEDIA_LOG_I("GetVideoFilterPredicates predicates size: " PUBLIC_LOG_ZU, predicates.size());
-    return predicates;
-}
-
-void GetAudioFilterPredicatesExt(const TrackSelectionFilter &filter, std::vector<StreamFilterPredicate> &predicates)
-{
-    if (!filter.preferredAudioMimeTypes.empty()) {
-        predicates.emplace_back(
-            [preferredMimeTypes = filter.preferredAudioMimeTypes](const StreamInfo &streamInfo) {
-                return MatchPreferredMimeTypes(preferredMimeTypes, streamInfo);
-            }
-        );
-    }
-    if (!filter.preferredAudioLanguages.empty()) {
-        predicates.emplace_back(
-            [preferredLanguages = filter.preferredAudioLanguages](const StreamInfo &streamInfo) {
-                return !streamInfo.lang.empty() && std::find(preferredLanguages.begin(), preferredLanguages.end(),
-                    streamInfo.lang) != preferredLanguages.end();
-            }
-        );
-    }
-}
-
-std::vector<StreamFilterPredicate> GetAudioFilterPredicates(const TrackSelectionFilter &filter)
-{
-    std::vector<StreamFilterPredicate> predicates;
-    if (filter.maxAudioBitrate > 0) {
-        predicates.emplace_back(
-            [maxBitrate = filter.maxAudioBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate <= static_cast<uint32_t>(maxBitrate);
-            }
-        );
-    }
-    if (filter.minAudioBitrate > 0) {
-        predicates.emplace_back(
-            [minBitrate = filter.minAudioBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate >= static_cast<uint32_t>(minBitrate);
-            }
-        );
-    }
-    if (filter.maxAudioChannels > 0) {
-        predicates.emplace_back(
-            [maxChannels = filter.maxAudioChannels](const StreamInfo &streamInfo) {
-                return streamInfo.channels != 0 && streamInfo.channels <= static_cast<uint32_t>(maxChannels);
-            }
-        );
-    }
-    GetAudioFilterPredicatesExt(filter, predicates);
-    MEDIA_LOG_I("GetAudioFilterPredicates predicates size: " PUBLIC_LOG_ZU, predicates.size());
-    return predicates;
-}
-
-std::vector<StreamFilterPredicate> GetSubtitleFilterPredicates(const TrackSelectionFilter &filter)
-{
-    std::vector<StreamFilterPredicate> predicates;
-    if (!filter.preferredSubtitleLanguages.empty()) {
-        predicates.emplace_back(
-            [preferredLanguages = filter.preferredSubtitleLanguages](const StreamInfo &streamInfo) {
-                return !streamInfo.lang.empty() && std::find(preferredLanguages.begin(), preferredLanguages.end(),
-                    streamInfo.lang) != preferredLanguages.end();
-            }
-        );
-    }
-    MEDIA_LOG_I("GetSubtitleFilterPredicates predicates size: " PUBLIC_LOG_ZU, predicates.size());
-    return predicates;
-}
-
 StreamInfo *FindStreamForFiledStream(std::vector<StreamInfo> &streams, int32_t lastStreamId,
     int32_t defaultStreamId, bool &needChange)
 {
@@ -6336,24 +6189,6 @@ bool IsVideoStreamSelectable(const StreamInfo &stream, const std::string &curren
     }
     if (currentPlayType == "hls" && stream.bitRate > BAND_WIDTH_LIMIT) {
         return false;
-    }
-    return true;
-}
-
-bool IsStreamMatched(const StreamInfo &stream,
-    std::map<StreamType, std::vector<StreamFilterPredicate>> &filteredStreamPredicates)
-{
-    auto type = stream.type;
-    if (type == MIXED) {
-        type = VIDEO;
-    }
-    if (filteredStreamPredicates[type].empty()) {
-        return false;
-    }
-    for (const auto &predicate : filteredStreamPredicates[type]) {
-        if (!predicate(stream)) {
-            return false;
-        }
     }
     return true;
 }
@@ -6593,6 +6428,9 @@ void MediaDemuxer::ChooseDefaultStreams()
 
     std::vector<StreamInfo> streams;
     source_->GetStreamInfo(streams, true);
+    if (codecList_ == nullptr && codecListCreator_) {
+        codecList_ = codecListCreator_();
+    }
     streams = CollectValidStreams(streams, currentPlayType_, trackSelectionFilter_, codecList_);
 
     std::map<StreamType, std::vector<StreamInfo>> filteredStreamMap;
@@ -7504,6 +7342,56 @@ bool MediaDemuxer::IsSubtitleQueueStale(int32_t queueIndex)
         return false;
     }
     return true;
+}
+
+void MediaDemuxer::CorrectVideoPtsIfMissing(int32_t trackId, const std::shared_ptr<AVBuffer> &sample)
+{
+    // DTS missing - maintain DTS using framerate
+    // PTS missing - PTS = DTS
+    FALSE_RETURN_NOLOG(isPlayerMode_ &&  trackId == videoTrackId_ && sample != nullptr);
+    if (sample->dts_ != PTS_MISSING_MARKER) {
+        lastVideoDts_.store(sample->dts_);
+        sample->pts_ = (sample->pts_ == PTS_MISSING_MARKER) ? sample->dts_ : sample->pts_;
+        return;
+    }
+    double framerate = framerate_.load();
+    FALSE_RETURN_NOLOG(framerate >= 1.0);
+    int64_t frameIntervalUs = static_cast<int64_t>(US_TO_S / framerate);
+    int64_t lastVideoDts = lastVideoDts_.load();
+    FALSE_RETURN_NOLOG(lastVideoDts < INT64_MAX - frameIntervalUs);
+    sample->dts_ = (lastVideoDts == HST_TIME_NONE) ? seekTime_.load() : lastVideoDts + frameIntervalUs;
+    lastVideoDts_.store(sample->dts_);
+    sample->pts_ = (sample->pts_ == PTS_MISSING_MARKER) ? sample->dts_ : sample->pts_;
+    MEDIA_LOG_D("CorrectVideoPtsIfMissing: corrected pts=" PUBLIC_LOG_D64 " dts=" PUBLIC_LOG_D64,
+        sample->pts_, sample->dts_);
+}
+
+void MediaDemuxer::RestoreSamplePtsDtsIfInvalid(int32_t trackId, const std::shared_ptr<AVBuffer> &sample)
+{
+    // cannot maintain DTS/PTS - restore to previous values
+    FALSE_RETURN_NOLOG(isPlayerMode_ && trackId == videoTrackId_ && sample != nullptr);
+    if (sample->dts_ == PTS_MISSING_MARKER) {
+        sample->dts_ = currentVideoDts_.load();
+    }
+    if (sample->pts_ == PTS_MISSING_MARKER) {
+        sample->pts_ = currentVideoPts_.load();
+    }
+}
+
+void MediaDemuxer::CacheAndInvalidateVideoSample(int32_t trackId, const std::shared_ptr<AVBuffer> &sample)
+{
+    FALSE_RETURN_NOLOG(isPlayerMode_ && trackId == videoTrackId_ && sample != nullptr);
+    currentVideoDts_.store(sample->dts_);
+    currentVideoPts_.store(sample->pts_);
+    sample->dts_ = PTS_MISSING_MARKER;
+    sample->pts_ = PTS_MISSING_MARKER;
+}
+
+void MediaDemuxer::ResetForSeek(int64_t seekTime)
+{
+    FALSE_RETURN(seekTime < (INT64_MAX / US_TO_MS));
+    seekTime_.store(seekTime * US_TO_MS);
+    lastVideoDts_.store(HST_TIME_NONE);
 }
 } // namespace Media
 } // namespace OHOS

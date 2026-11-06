@@ -203,19 +203,20 @@ private:
     int32_t refParserCurGopId_ = 0;  // Gop Id(start from 0)
     bool refParserIsForward_ = true;
     std::atomic<bool> refParserState_ = true;
+    std::atomic<bool> refParserTerminalError_ = false;
     std::list<uint32_t> processingSyncSamplesIndex_;
-    std::unordered_map<int32_t, int64_t> gopId2DecodedSamplePts_;  // gopId->absolute dts(us)
     std::string mimeTypeOfVideoStream_ = MimeType::INVALID_TYPE;
     int64_t startPts_ = 0;
     bool updatePosIsForward_ = true;
     bool isSdtpExist_ = false;
-    std::shared_ptr<MPEG4Sample> cacheSample_ = nullptr;
-    bool isReadSampleDataFromCache_ = false;
 
     int32_t CountTracks();
     void GetAVTrackIds();
     Status ParseAVFirstFrames();
     Status ParseAVFirstFrameForTrack(uint32_t trackId);
+    Status GetSeekableVideoOrUnseekableFirstFrame(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+        uint32_t trackId, std::shared_ptr<MPEG4Sample>& mpeg4Sample, uint32_t originalSampleIndex);
+    uint32_t GetFirstSyncSampleIndex(const std::shared_ptr<MPEG4AtomParser::Track>& track) const;
     Status ReadAudioMetadataProbeSample(const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t trackId,
         const std::shared_ptr<MPEG4Sample>& mpeg4Sample, bool& sampleReady);
     bool ProcessVideoFirstFrame(const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t trackId,
@@ -241,6 +242,7 @@ private:
     Status GetSampleIndexBySeekMs(int64_t seekMs, uint32_t &frameId);
     Status RefParserInit();
     Status EnsureParserRefInfoInitialized();
+    Status ParseRefInfoGopSamples(uint32_t sampleIndex, int64_t duration);
     Status ParserRefInfoLoop(std::shared_ptr<Sample> sample, uint32_t sampleIndex);
     Status PrepareRefParserSample(std::shared_ptr<Sample>& sample, uint32_t sampleIndex);
     Status UpdateParserGopId(int32_t syncSamplesPtsSize);
@@ -391,6 +393,10 @@ private:
     Status GetSampleForWebvtt(
         uint32_t trackId, std::shared_ptr<MPEG4Sample> &mpeg4Sample, std::shared_ptr<AVBuffer> outBuffer);
     Status GetSeekableSampleDirectly(uint32_t trackId, std::shared_ptr<AVBuffer> outBuffer);
+    Status FinalizeDirectSampleRead(const detail::SampleReadInfo& sampleInfo,
+        const std::shared_ptr<MPEG4AtomParser::Track>& track, std::shared_ptr<AVBuffer> outBuffer,
+        int32_t readSize, bool capacityEnough);
+    Status ClampReadSizeToFileEnd(int64_t readPos, int32_t readSize, int32_t &clampedSize);
     Status FillBufferDirectly(std::shared_ptr<AVBuffer> sample, uint64_t pos, int32_t size);
     Status WriteBufferAttr(const detail::SampleReadInfo& sampleInfo, std::shared_ptr<AVBuffer> outBuffer,
         int32_t dataSize, bool memoryNotEnough);
@@ -415,7 +421,7 @@ private:
         uint32_t trackIndex, std::shared_ptr<AVBuffer> outBuffer, std::shared_ptr<MPEG4Sample> mpeg4Sample);
     Status SkipPacketAfterPacketConvertError(uint32_t trackId, const std::shared_ptr<MPEG4Sample>& mpeg4Sample,
         bool popSample, bool restoreCacheInfo);
-    void CheckResetXPSSendStatus(uint32_t trackIndex, std::shared_ptr<Sample> sample);
+    void CheckResetXPSSendStatus(uint32_t trackIndex, std::shared_ptr<MPEG4Sample> mpeg4Sample);
 
     friend class MpegAudioPacketParser;
 

@@ -18,6 +18,8 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <chrono>
 #include "avcodec_dfx_component.h"
@@ -102,12 +104,12 @@ class DownloadRequest {
 public:
     DownloadRequest(const std::string& url, DataSaveFunc saveData, StatusCallbackFunc statusCallback,
                     bool requestWholeFile = false);
-    DownloadRequest(const std::string& url, double duration, DataSaveFunc saveData, StatusCallbackFunc statusCallback,
+    DownloadRequest(const std::string& url, uint64_t duration, DataSaveFunc saveData, StatusCallbackFunc statusCallback,
                     bool requestWholeFile = false);
     DownloadRequest(DataSaveFunc saveData, StatusCallbackFunc statusCallback, RequestInfo requestInfo,
                     bool requestWholeFile = false);
-    DownloadRequest(double duration, DataSaveFunc saveData, StatusCallbackFunc statusCallback, RequestInfo requestInfo,
-                    bool requestWholeFile = false);
+    DownloadRequest(uint64_t duration, DataSaveFunc saveData, StatusCallbackFunc statusCallback,
+                    RequestInfo requestInfo, bool requestWholeFile = false);
     DownloadRequest(uint64_t keyIndex, KeyDataSaveFunc keySaveData, StatusCallbackFunc statusCallback,
         RequestInfo requestInfo, bool requestWholeFile = false);
     ~DownloadRequest();
@@ -135,6 +137,7 @@ public:
     {
         url_ = url;
     }
+    void SetIsFlv(bool isFlv) { isFlv_ = isFlv; }
     void SetIsAuthRequest(bool isAuthRequest)
     {
         isAuthRequest_ = isAuthRequest;
@@ -153,9 +156,10 @@ public:
     }
     bool IsClosed() const;
     void Close();
-    double GetDuration() const;
+    uint64_t GetDuration() const;
     void SetStartTimePos(int64_t startTimePos);
     void SetRangePos(int64_t startPos, int64_t endPos);
+    int64_t GetRangeLength() const;
     void SetDownloadDoneCb(DownloadDoneCbFunc downloadDoneCallback);
     int64_t GetNowTime();
     int64_t GetDownloadStartTime() const { return downloadStartTime_; }
@@ -176,7 +180,7 @@ public:
 private:
     void WaitHeaderUpdated() const;
     std::string url_;
-    double duration_ {0.0};
+    uint64_t duration_ {0};  // nanoseconds
     DataSaveFunc saveData_;
     KeyDataSaveFunc keySaveData_;
     StatusCallbackFunc statusCallback_;
@@ -191,6 +195,7 @@ private:
     int64_t startTimePos_ {0};
     std::atomic<bool> isDownloading_ {false};
     bool requestWholeFile_ {false};
+    bool isFlv_ {false};
     int requestSize_ {0};
     int preRequestSize_ {0};
     std::atomic<int> retryTimes_ {0};
@@ -224,6 +229,11 @@ public:
     explicit Downloader(const std::string& name, std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader) noexcept;
     virtual ~Downloader();
 
+    // Serialized by the owner, outside callbacks. Stops the task before releasing resources.
+    void ForceClose();
+    std::shared_ptr<NetworkClient> GetClient() const;
+    uint64_t GetUniqueId() const { return avcodecUniqueId_; }
+    void SetClient(std::shared_ptr<NetworkClient> client);
     void Init();
     bool Download(const std::shared_ptr<DownloadRequest>& request, int32_t waitMs);
     void Start();
@@ -266,6 +276,11 @@ private:
     static bool HandleTransferEncoding(HeaderInfo* info, char* key, char* next, Downloader* mediaDownloader);
     static void UpdateHeaderInfo(Downloader* mediaDownloader);
     static size_t DropRetryData(void* buffer, size_t dataLen, Downloader* mediaDownloader);
+    static bool HandleDropPartialWrite(void* buffer, size_t dataLen, int64_t writeOffSet,
+        Downloader* mediaDownloader, uint32_t& writeLen);
+    static void HandleDropFinished(Downloader* mediaDownloader, int64_t writeOffSet,
+        size_t dataLen);
+    static void HandleDropFailed(Downloader* mediaDownloader, uint32_t writeLen);
     static bool IsDropDataRetryRequest(Downloader* mediaDownloader);
     static void UpdateCurRequest(Downloader* mediaDownloader, HeaderInfo* header);
     static void HandleFileContentLen(HeaderInfo* header);
@@ -280,7 +295,9 @@ private:
     int64_t GetCurrentMillisecond();
     static void UpdateDownloadInfo(Downloader *downloader, size_t dataLen);
 
+    bool forceClosed_ {false};
     std::string name_;
+    mutable std::shared_mutex clientMutex_;
     std::shared_ptr<NetworkClient> client_;
     std::shared_ptr<BlockingQueue<std::shared_ptr<DownloadRequest>>> requestQue_;
     FairMutex operatorMutex_{};

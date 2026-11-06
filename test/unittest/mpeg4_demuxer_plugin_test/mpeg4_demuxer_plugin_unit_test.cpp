@@ -16,7 +16,9 @@
 #include "mpeg4_demuxer_plugin_unit_test.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <condition_variable>
 #include <cstdlib>
@@ -43,6 +45,7 @@
 #include "mpeg4_sample_memory.h"
 #include "mpeg4_sample_helper.h"
 #include "rbsp_context.h"
+#include "test_http_port.h"
 
 using namespace OHOS;
 using namespace OHOS::Media;
@@ -63,6 +66,8 @@ Status ConvertTimeScaleRoundToTimeBase(int64_t multiplicand, int64_t multiplier,
 
 namespace {
 const std::string TEST_MP4_PATH_H264_B = "/data/test/media/test_264_B_Gop25_4sec_cover.mp4";
+// Crafted AAC probe fixture: extreme dts pair that would overflow a signed dts difference.
+const std::string TEST_MP4_PATH_AAC_PROBE_DTS_OVERFLOW = "/data/test/media/aac_probe_dts_overflow.mp4";
 const std::string TEST_MP4_PATH_H265_B = "/data/test/media/test_265_B_Gop25_4sec.mp4";
 const std::string TEST_MP4_PATH_HEVC_AUX = "/data/test/media/muxer_auxl_265.mp4";
 const std::string TEST_MP4_PATH_HEVC_AVC_AAC = "/data/test/media/muxer_auxl_265_264_aac.mp4";
@@ -70,7 +75,7 @@ const std::string TEST_MP4_PATH_VVC = "/data/test/media/vvc_1280_720_8.mp4";
 const std::string TEST_MP4_PATH_WEBVTT = "/data/test/media/webvtt.mp4";
 const std::string TEST_MP4_MULTIPLE_VIDEO_TRACKS = "/data/test/media/h264_double_video_audio.mp4";
 const std::string ZERO_STTS_HVC1_FIXTURE = "/data/test/media/zero_stts_hvc1_55_samples.mp4";
-const std::string TEST_URI_PATH = "http://127.0.0.1:46666/";
+const std::string TEST_URI_PATH = "http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/";
 const std::string TEST_RELATIVE_PATH = "/data/test/media/";
 const std::string TEST_DEMUXER_RESOURCE_DIR = "/data/test/media";
 const std::string FFMPEG_MP4_PLUGIN_NAME = "avdemux_mov,mp4,m4a,3gp,3g2,mj2";
@@ -87,6 +92,29 @@ constexpr size_t WEAK_NETWORK_TIMEOUT_RECOVER_FAIL_COUNT = 1;
 constexpr size_t WEAK_NETWORK_THREAD_RETRY_FAIL_COUNT = 20;
 constexpr size_t MAX_WEBVTT_SAMPLE_READ_COUNT = 100000;
 constexpr size_t MAX_EOS_SEEK_SAMPLE_COUNT = 128;
+const std::vector<uint8_t> H264_AVCC_FIXTURE = {
+    0x01, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, 0x02, 0x67, 0x42, 0x01, 0x00, 0x02, 0x68, 0xCE,
+};
+const std::vector<uint8_t> H264_REORDER_TWO_AVCC_FIXTURE = {
+    0x01, 0x64, 0x00, 0x32, 0xFF, 0xE1, 0x00, 0x19, 0x67, 0x64, 0x00, 0x32, 0xAC, 0xD9, 0x40, 0x28,
+    0x00, 0xB5, 0xB0, 0x11, 0x00, 0x00, 0x03, 0x03, 0xE9, 0x00, 0x00, 0xEA, 0x60, 0x0F, 0x18, 0x31,
+    0x96, 0x01, 0x00, 0x05, 0x68, 0xEB, 0xEC, 0xB2, 0x2C, 0xFD, 0xF8, 0xF8, 0x00,
+};
+// video_oddheight_lvxian.mp4 SPS: 136x182 MBs (2176x2912 coded), crop bottom 5 -> 2176x2902.
+const std::vector<uint8_t> H264_ODDHEIGHT_CROP_AVCC_FIXTURE = {
+    0x01, 0x64, 0x00, 0x34, 0xFF, 0xE1, 0x00, 0x2A, 0x67, 0x64, 0x00, 0x34, 0xAC, 0x2B, 0x20, 0x04,
+    0x40, 0x0B, 0x6F, 0xCD, 0x80, 0xB7, 0x01, 0x01, 0x05, 0x40, 0x00, 0x00, 0xFA, 0x00, 0x00, 0x73,
+    0x3C, 0x38, 0x00, 0x00, 0x03, 0x00, 0x4B, 0xF2, 0x4C, 0x00, 0x00, 0x04, 0xBF, 0x24, 0xC6, 0xEF,
+    0x2E, 0x0A, 0x01, 0x00, 0x04, 0x68, 0xEB, 0x8F, 0x2C,
+};
+constexpr uint32_t VIDEO_DURATION_READ_BUFFER_SIZE = 64;
+constexpr size_t VIDEO_DELAY_TEST_TRACK_COUNT = 1;
+constexpr uint32_t VIDEO_DELAY_TEST_SAMPLE_DURATION = 1;
+constexpr uint32_t VIDEO_DELAY_TEST_SPS_REORDER = 2;
+constexpr uint32_t VIDEO_DELAY_TEST_SUPPORTED_SAMPLE_COUNT = VIDEO_DELAY_TEST_SPS_REORDER + 2;
+constexpr uint32_t VIDEO_DELAY_TEST_INSUFFICIENT_SAMPLE_COUNT = VIDEO_DELAY_TEST_SPS_REORDER + 1;
+constexpr uint32_t TRADITIONAL_METADATA_LENGTH_SHIFT = 8;
+constexpr uint32_t RFPS_LINE77_STTS_EXTEND_COUNT = 40;
 constexpr int64_t TEST_EOS_SEEK_TIME_MS = 4000;
 constexpr int64_t TEST_MS_TO_US = 1000;
 constexpr int64_t TEST_US_TO_NS = 1000;
@@ -106,25 +134,72 @@ constexpr int32_t AAC_TEST_CORE_SAMPLE_RATE = 24000;
 constexpr int32_t AAC_TEST_CORE_SAMPLES_PER_FRAME = 1024;
 constexpr int32_t AAC_TEST_CHANNEL_COUNT = 2;
 constexpr int32_t AAC_SBR_SAMPLE_RATE_MULTIPLIER = 2;
+constexpr size_t MP4_ATOM_HEADER_SIZE = 8; // atom header: size(4) + fourcc(4)
 constexpr int32_t MULTI_TRACK_SYNC_TEST_INITIAL_SAMPLE_POS = 7;
 constexpr int64_t MULTI_TRACK_SYNC_TEST_SEEK_TIME = 100;
 constexpr uint32_t AAC_TEST_AUDIO_OBJECT_TYPE_AAC_LC = 2;
 constexpr uint32_t AAC_TEST_AUDIO_OBJECT_TYPE_SBR = 5;
 constexpr uint8_t AAC_TEST_PS_CONFIG[] = {0xEC, 0x8B, 0x08, 0x00, 0x00};
+constexpr uint8_t AAC_TEST_EXPLICIT_STEREO_CONFIG[] = {0x11, 0x90};
+constexpr uint8_t AAC_TEST_PCE_CONFIG[] = {
+    0x11, 0x80, 0x04, 0xC8, 0x44,
+    0x00, 0x20, 0x08, 0x84, 0x00,
+};
 constexpr uint8_t AAC_TEST_AUDIO_OBJECT_TYPE_BITS = 5;
 constexpr uint32_t AAC_TEST_ASC_SYNC_EXTENSION = 0x2B7;
 constexpr uint8_t AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS = 4;
 constexpr uint8_t AAC_TEST_CHANNEL_CONFIGURATION_BITS = 4;
 constexpr uint8_t AAC_TEST_GA_SPECIFIC_CONFIG_FLAGS_BITS = 3;
+constexpr uint8_t AAC_TEST_PCE_OBJECT_TYPE_BITS = 2;
+constexpr uint8_t AAC_TEST_PCE_ELEMENT_COUNT_BITS = 4;
+constexpr uint8_t AAC_TEST_PCE_LFE_COUNT_BITS = 2;
+constexpr uint8_t AAC_TEST_PCE_ASSOC_DATA_COUNT_BITS = 3;
+constexpr uint8_t AAC_TEST_PCE_COMMENT_COUNT_BITS = 8;
+constexpr uint8_t AAC_TEST_PCE_ELEMENT_IS_CPE_BITS = 1;
+constexpr uint8_t AAC_TEST_PCE_ELEMENT_TAG_BITS = 4;
+constexpr uint8_t AAC_TEST_PCE_FLAG_BITS = 1;
+constexpr uint8_t AAC_TEST_PCE_AAC_LC_OBJECT_TYPE = 1;
+constexpr uint8_t AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX = 3;
+constexpr uint8_t AAC_TEST_PCE_CHANNEL_CONFIGURATION = 0;
+constexpr uint8_t AAC_TEST_PCE_FRONT_ELEMENT_COUNT = 2;
+constexpr uint8_t AAC_TEST_PCE_SIDE_ELEMENT_COUNT = 1;
+constexpr uint8_t AAC_TEST_PCE_BACK_ELEMENT_COUNT = 1;
+constexpr uint8_t AAC_TEST_PCE_NO_LFE_ELEMENT = 0;
+constexpr uint8_t AAC_TEST_PCE_NO_ASSOC_DATA_ELEMENT = 0;
+constexpr uint8_t AAC_TEST_PCE_NO_VALID_CC_ELEMENT = 0;
+constexpr uint8_t AAC_TEST_PCE_SINGLE_CHANNEL_ELEMENT = 0;
+constexpr uint8_t AAC_TEST_PCE_CHANNEL_PAIR_ELEMENT = 1;
+constexpr uint8_t AAC_TEST_PCE_ZERO_VALUE = 0;
+constexpr uint8_t AAC_TEST_PCE_SECONDARY_TAG = 1;
+constexpr int32_t AAC_TEST_MONO_CHANNEL_COUNT = 1;
+constexpr int32_t AAC_TEST_PCE_CHANNEL_COUNT = 6;
+constexpr int32_t AAC_TEST_PCE_SAMPLE_RATE = 48000;
+constexpr size_t AAC_TEST_TRACK_COUNT = 1;
 constexpr uint8_t AAC_TEST_SYNC_EXTENSION_TYPE_BITS = 11;
 constexpr uint32_t AAC_TEST_96KHZ_SAMPLE_RATE = 96000;
 constexpr uint32_t AAC_TEST_96KHZ_SAMPLES_PER_FRAME = 1024;
+constexpr uint32_t AAC_TEST_96KHZ_SBR_SAMPLES_PER_FRAME = 2048;
+constexpr int32_t AAC_TEST_ELD_SHORT_SAMPLES_PER_FRAME = 480;
+constexpr int32_t AAC_TEST_ELD_LONG_SAMPLES_PER_FRAME = 512;
+// ER-AAC-ELD(39) AudioSpecificConfig with samplingFreqIndex=3 (48000),
+// channelConfiguration=2 and frameLengthFlag 1/0 -> 480/512 samples per frame.
+constexpr uint8_t AAC_TEST_ELD_SHORT_FRAME_CONFIG[] = {0xF8, 0xE6, 0x50};
+constexpr uint8_t AAC_TEST_ELD_LONG_FRAME_CONFIG[] = {0xF8, 0xE6, 0x40};
+// ASC of AVC_Main_L5.1_3735Kbps_2448x960_25.000fps_AAC_HE_AAC_LC_128Kbps_2channels_96.0_48.0KHz_earlyend.mp4:
+// AOT=AAC_LC, samplingFreqIndex=3 (48000), chanConfig=2, 0x2B7 sync extension -> SBR at 96000.
+constexpr uint8_t AAC_TEST_SYNC_EXTENSION_SBR_CONFIG[] = {0x11, 0x90, 0x56, 0xE5, 0x80};
 constexpr uint8_t AAC_TEST_ELEMENT_CPE = 1;
+constexpr uint8_t AAC_TEST_ELEMENT_SCE = 0;
+constexpr uint8_t AAC_TEST_ELEMENT_CCE = 2;
+constexpr uint8_t AAC_TEST_ELEMENT_LFE = 3;
+constexpr uint8_t AAC_TEST_ELEMENT_DSE = 4;
+constexpr uint8_t AAC_TEST_ELEMENT_PCE = 5;
 constexpr uint8_t AAC_TEST_ELEMENT_FIL = 6;
 constexpr uint8_t AAC_TEST_ELEMENT_END = 7;
 constexpr uint8_t AAC_TEST_EXTENSION_SBR = 0x0D;
 constexpr uint8_t AAC_TEST_EXTENSION_SBR_CRC = 0x0E;
 constexpr uint8_t AAC_TEST_EXTENSION_OTHER = 1;
+constexpr size_t AVC_PREFIX_NAL_TEST_SCAN_BUFFER_SIZE = 4 * 1024;
 constexpr uint8_t AAC_TEST_ELEMENT_TYPE_BITS = 3;
 constexpr uint8_t AAC_TEST_INSTANCE_TAG_BITS = 4;
 constexpr uint8_t AAC_TEST_FILL_COUNT_BITS = 4;
@@ -133,6 +208,15 @@ constexpr uint8_t AAC_TEST_FILL_COUNT = 1;
 constexpr uint8_t AAC_TEST_PAYLOAD_BITS = 8;
 constexpr uint8_t AAC_TEST_END_BITS = 3;
 constexpr uint8_t AAC_TEST_BITS_PER_BYTE = 8;
+constexpr uint8_t AAC_TEST_DSE_ALIGN_FLAG_BITS = 1;
+constexpr uint8_t AAC_TEST_DSE_COUNT_BITS = 8;
+constexpr uint8_t AAC_TEST_CCE_COUPLING_POINT_BITS = 1;
+constexpr uint8_t AAC_TEST_CCE_NUM_COUPLED_BITS = 3;
+constexpr uint8_t AAC_TEST_CCE_IS_CPE_BITS = 1;
+constexpr uint8_t AAC_TEST_CCE_ID_SELECT_BITS = 4;
+constexpr uint8_t AAC_TEST_CCE_CH_SELECT_BITS = 2;
+constexpr uint8_t AAC_TEST_CCE_SIGN_BITS = 1;
+constexpr uint8_t AAC_TEST_CCE_SCALE_BITS = 2;
 constexpr uint32_t SAMPLE_INDEX_TEST_COUNT = 3;
 constexpr uint32_t SAMPLE_INDEX_TEST_SECOND = 1;
 constexpr uint32_t SAMPLE_INDEX_TEST_THIRD = 2;
@@ -191,6 +275,7 @@ constexpr size_t MPEG_AUDIO_TEST_PENDING_LIMIT = 64 * 1024;
 constexpr size_t MPEG_AUDIO_TEST_INVALID_SAMPLE_SIZE = 1024;
 constexpr size_t MPEG_AUDIO_TEST_SEGMENT_COALESCE_COUNT = 129;
 constexpr uint8_t MPEG_AUDIO_TEST_HEADER[] = {0xFF, 0xF3, 0xB8, 0x44};
+constexpr int64_t MPEG_AUDIO_TEST_FRAME_DURATION_US = 36000;
 
 void AppendAacTestBits(std::vector<uint8_t>& bits, uint32_t value, uint8_t bitCount)
 {
@@ -223,6 +308,23 @@ std::vector<uint8_t> BuildAacRawDataBlock(uint8_t extensionType, bool truncated 
     return data;
 }
 
+std::vector<uint8_t> BuildAacSceRawDataBlock()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_SCE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_END, AAC_TEST_END_BITS);
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    std::vector<uint8_t> data(bits.size() / AAC_TEST_BITS_PER_BYTE, 0);
+    for (size_t index = 0; index < bits.size(); ++index) {
+        data[index / AAC_TEST_BITS_PER_BYTE] |= static_cast<uint8_t>(
+            bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
+    }
+    return data;
+}
+
 std::vector<uint8_t> BuildAacAudioSpecificConfig(bool sbrPresent)
 {
     std::vector<uint8_t> bits;
@@ -242,6 +344,125 @@ std::vector<uint8_t> BuildAacAudioSpecificConfig(bool sbrPresent)
             bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
     }
     return data;
+}
+
+void AppendAacPceChannelElement(std::vector<uint8_t>& bits, uint8_t elementType, uint8_t elementTag)
+{
+    AppendAacTestBits(bits, elementType, AAC_TEST_PCE_ELEMENT_IS_CPE_BITS);
+    AppendAacTestBits(bits, elementTag, AAC_TEST_PCE_ELEMENT_TAG_BITS);
+}
+
+std::vector<uint8_t> BuildAacPceSpecificConfig(bool truncated)
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_AUDIO_OBJECT_TYPE_AAC_LC, AAC_TEST_AUDIO_OBJECT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX, AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_CHANNEL_CONFIGURATION, AAC_TEST_CHANNEL_CONFIGURATION_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_GA_SPECIFIC_CONFIG_FLAGS_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_AAC_LC_OBJECT_TYPE, AAC_TEST_PCE_OBJECT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX, AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_FRONT_ELEMENT_COUNT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_SIDE_ELEMENT_COUNT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_BACK_ELEMENT_COUNT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_NO_LFE_ELEMENT, AAC_TEST_PCE_LFE_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_NO_ASSOC_DATA_ELEMENT, AAC_TEST_PCE_ASSOC_DATA_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_NO_VALID_CC_ELEMENT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacPceChannelElement(bits, AAC_TEST_PCE_CHANNEL_PAIR_ELEMENT, AAC_TEST_PCE_ZERO_VALUE);
+    AppendAacPceChannelElement(bits, AAC_TEST_PCE_SINGLE_CHANNEL_ELEMENT, AAC_TEST_PCE_ZERO_VALUE);
+    AppendAacPceChannelElement(bits, AAC_TEST_PCE_CHANNEL_PAIR_ELEMENT, AAC_TEST_PCE_SECONDARY_TAG);
+    AppendAacPceChannelElement(bits, AAC_TEST_PCE_SINGLE_CHANNEL_ELEMENT, AAC_TEST_PCE_SECONDARY_TAG);
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_COMMENT_COUNT_BITS);
+    std::vector<uint8_t> config(bits.size() / AAC_TEST_BITS_PER_BYTE, 0);
+    for (size_t index = 0; index < bits.size(); ++index) {
+        config[index / AAC_TEST_BITS_PER_BYTE] |= static_cast<uint8_t>(
+            bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
+    }
+    if (truncated) {
+        config.pop_back();
+    }
+    return config;
+}
+
+std::vector<uint8_t> BuildAacPceConfigWithElements(uint8_t frontCount, uint8_t sideCount, uint8_t backCount,
+    const std::vector<uint8_t>& frontElements, const std::vector<uint8_t>& sideElements,
+    const std::vector<uint8_t>& backElements)
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_AUDIO_OBJECT_TYPE_AAC_LC, AAC_TEST_AUDIO_OBJECT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX, AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_CHANNEL_CONFIGURATION, AAC_TEST_CHANNEL_CONFIGURATION_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_GA_SPECIFIC_CONFIG_FLAGS_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_AAC_LC_OBJECT_TYPE, AAC_TEST_PCE_OBJECT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX, AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS);
+    AppendAacTestBits(bits, frontCount, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, sideCount, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, backCount, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_NO_LFE_ELEMENT, AAC_TEST_PCE_LFE_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_NO_ASSOC_DATA_ELEMENT, AAC_TEST_PCE_ASSOC_DATA_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_NO_VALID_CC_ELEMENT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    for (uint8_t isCpe : frontElements) {
+        AppendAacPceChannelElement(bits, isCpe, AAC_TEST_PCE_ZERO_VALUE);
+    }
+    for (uint8_t isCpe : sideElements) {
+        AppendAacPceChannelElement(bits, isCpe, AAC_TEST_PCE_ZERO_VALUE);
+    }
+    for (uint8_t isCpe : backElements) {
+        AppendAacPceChannelElement(bits, isCpe, AAC_TEST_PCE_ZERO_VALUE);
+    }
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_COMMENT_COUNT_BITS);
+    std::vector<uint8_t> config(bits.size() / AAC_TEST_BITS_PER_BYTE, 0);
+    for (size_t index = 0; index < bits.size(); ++index) {
+        config[index / AAC_TEST_BITS_PER_BYTE] |= static_cast<uint8_t>(
+            bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
+    }
+    return config;
+}
+
+std::vector<uint8_t> BuildAacLfeRawDataBlock()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_LFE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_END, AAC_TEST_END_BITS);
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    std::vector<uint8_t> data(bits.size() / AAC_TEST_BITS_PER_BYTE, 0);
+    for (size_t index = 0; index < bits.size(); ++index) {
+        data[index / AAC_TEST_BITS_PER_BYTE] |= static_cast<uint8_t>(
+            bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
+    }
+    return data;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareAacConfigTestParser(
+    Plugins::MPEG4::MPEG4AtomParser& parser)
+{
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    if (track == nullptr) {
+        return nullptr;
+    }
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track->sampleHelper == nullptr) {
+        return nullptr;
+    }
+    parser.lastTrack_ = track;
+    parser.mediaInfo_.tracks.resize(AAC_TEST_TRACK_COUNT);
+    return track;
 }
 
 MediaInfo MakeAacFrameMediaInfo()
@@ -869,10 +1090,102 @@ std::vector<uint8_t> BuildAtomHeader(uint64_t payloadSize, uint32_t atomType, bo
     return data;
 }
 
+std::vector<uint8_t> BuildTraditionalMetadataFile(uint32_t atomType, const std::vector<uint8_t>& value)
+{
+    EXPECT_LE(value.size(), std::numeric_limits<uint16_t>::max());
+    std::vector<uint8_t> payload;
+    payload.emplace_back(static_cast<uint8_t>(value.size() >> TRADITIONAL_METADATA_LENGTH_SHIFT));
+    payload.emplace_back(static_cast<uint8_t>(value.size()));
+    payload.insert(payload.end(), {0, 0}); // language
+    payload.insert(payload.end(), value.begin(), value.end());
+    auto metadata = BuildAtomHeader(payload.size(), atomType, false);
+    metadata.insert(metadata.end(), payload.begin(), payload.end());
+    auto udta = BuildAtomHeader(metadata.size(), Plugins::MPEG4::FourccType("udta"), false);
+    udta.insert(udta.end(), metadata.begin(), metadata.end());
+    auto moov = BuildAtomHeader(udta.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), udta.begin(), udta.end());
+    return moov;
+}
+
+int32_t CalculateAvcVideoDelayForTest(const std::vector<uint8_t>& config,
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry>& ctts, uint32_t sampleCount)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    track->sampleHelper->mimeType_ = MimeType::VIDEO_AVC;
+    track->sampleHelper->sttsEntry_ = {{sampleCount, VIDEO_DELAY_TEST_SAMPLE_DURATION}};
+    track->sampleHelper->cttsEntry_ = ctts;
+    track->sampleHelper->sampleTableSummary_.rawSampleCount = sampleCount;
+    track->sampleHelper->sampleTableSummary_.logicalSampleCount = sampleCount;
+    if (!config.empty()) {
+        track->codecParms.data = std::make_unique<uint8_t[]>(config.size());
+        std::copy(config.begin(), config.end(), track->codecParms.data.get());
+        track->codecParms.extradataSize = static_cast<int64_t>(config.size());
+    }
+    parser.mediaInfo_.tracks.resize(VIDEO_DELAY_TEST_TRACK_COUNT);
+    parser.CalculateVideoDelay(track);
+    int32_t videoDelay = -1;
+    EXPECT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::VIDEO_DELAY>(videoDelay));
+    return videoDelay;
+}
+
 void WriteU16(std::vector<uint8_t>& data, size_t offset, uint16_t value)
 {
     data[offset] = static_cast<uint8_t>((value >> 8) & 0xFF);
     data[offset + 1] = static_cast<uint8_t>(value & 0xFF);
+}
+
+std::vector<uint8_t> BuildMinimalMp4WithZeroCountSttsAndUlaw()
+{
+    // NOTE: the fixture omits mvhd/tkhd/mdhd/hdlr/etc. The parser reaches the stsd codec check
+    // without requiring those atoms, so the -25 assertion below depends on that parse order;
+    // if earlier moov completeness checks are added, this fixture must be completed with them.
+    // stts with a single zero-count entry (FFmpeg tolerates it, strict mpeg4 must skip it).
+    std::vector<uint8_t> sttsPayload;
+    AppendU32(sttsPayload, 0); // version/flags
+    AppendU32(sttsPayload, 1); // entry count
+    AppendU32(sttsPayload, 0); // sampleCount == 0
+    AppendU32(sttsPayload, 1); // delta
+    auto stts = BuildAtomHeader(sttsPayload.size(), Plugins::MPEG4::FourccType("stts"), false);
+    stts.insert(stts.end(), sttsPayload.begin(), sttsPayload.end());
+    // stsd with a single 'ulaw' sample entry; ulaw is not in g_supportedAudioCodecsFourcc, so the
+    // codec check must fail with ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT after stts is skipped.
+    // The sample entry only carries the size+fourcc header (reserved/data_reference_index and
+    // audio fields are omitted on purpose): the parser fails the codec check right after reading
+    // that header, so the deeper fields are never accessed.
+    constexpr uint32_t sampleEntryHeaderSize = 8; // size(4) + fourcc(4)
+    std::vector<uint8_t> ulawEntry;
+    AppendU32(ulawEntry, sampleEntryHeaderSize);
+    AppendU32(ulawEntry, static_cast<uint32_t>(Plugins::MPEG4::FourccType("ulaw")));
+    std::vector<uint8_t> stsdPayload;
+    AppendU32(stsdPayload, 0); // version/flags
+    AppendU32(stsdPayload, 1); // entry count
+    stsdPayload.insert(stsdPayload.end(), ulawEntry.begin(), ulawEntry.end());
+    auto stsd = BuildAtomHeader(stsdPayload.size(), Plugins::MPEG4::FourccType("stsd"), false);
+    stsd.insert(stsd.end(), stsdPayload.begin(), stsdPayload.end());
+    std::vector<uint8_t> stblPayload;
+    stblPayload.insert(stblPayload.end(), stts.begin(), stts.end());
+    stblPayload.insert(stblPayload.end(), stsd.begin(), stsd.end());
+    auto stbl = BuildAtomHeader(stblPayload.size(), Plugins::MPEG4::FourccType("stbl"), false);
+    stbl.insert(stbl.end(), stblPayload.begin(), stblPayload.end());
+    auto minf = BuildAtomHeader(stbl.size(), Plugins::MPEG4::FourccType("minf"), false);
+    minf.insert(minf.end(), stbl.begin(), stbl.end());
+    auto mdia = BuildAtomHeader(minf.size(), Plugins::MPEG4::FourccType("mdia"), false);
+    mdia.insert(mdia.end(), minf.begin(), minf.end());
+    auto trak = BuildAtomHeader(mdia.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), mdia.begin(), mdia.end());
+    auto moov = BuildAtomHeader(trak.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), trak.begin(), trak.end());
+    std::vector<uint8_t> ftypPayload;
+    AppendU32(ftypPayload, 0x69736F6D); // "isom"
+    AppendU32(ftypPayload, 0); // minor version
+    auto ftyp = BuildAtomHeader(ftypPayload.size(), Plugins::MPEG4::FourccType("ftyp"), false);
+    ftyp.insert(ftyp.end(), ftypPayload.begin(), ftypPayload.end());
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
 }
 
 std::shared_ptr<DemuxerDataReader> CreateReaderForBytes(const std::vector<uint8_t>& data)
@@ -936,6 +1249,44 @@ struct AtomParserTestContext {
         parser.dataSource_ = dataSource;
     }
 };
+
+std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
+{
+    // ftyp + moov{mvhd} is enough for MPEG4ParseHeader to mark moovFound_ and then scan to EOF,
+    // where fewer than DEFAULT_HEAD_SIZE (8) trailing bytes must be tolerated like FFmpeg.
+    constexpr uint32_t identityMatrix[] = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
+    std::vector<uint8_t> mvhdPayload;
+    AppendU32(mvhdPayload, 0); // version/flags
+    AppendU32(mvhdPayload, 0); // creation time
+    AppendU32(mvhdPayload, 0); // modification time
+    AppendU32(mvhdPayload, 1000); // timescale
+    AppendU32(mvhdPayload, 0); // duration
+    AppendU32(mvhdPayload, 0x00010000); // rate
+    AppendU32(mvhdPayload, 0x01000000); // volume(2) + reserved(2)
+    AppendU32(mvhdPayload, 0); // reserved
+    AppendU32(mvhdPayload, 0); // reserved
+    for (uint32_t matrixValue : identityMatrix) {
+        AppendU32(mvhdPayload, matrixValue);
+    }
+    for (uint32_t i = 0; i < 6; ++i) {
+        AppendU32(mvhdPayload, 0); // pre_defined
+    }
+    AppendU32(mvhdPayload, 2); // next track id
+    auto mvhd = BuildAtomHeader(mvhdPayload.size(), Plugins::MPEG4::FourccType("mvhd"), false);
+    mvhd.insert(mvhd.end(), mvhdPayload.begin(), mvhdPayload.end());
+    auto moov = BuildAtomHeader(mvhd.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), mvhd.begin(), mvhd.end());
+    std::vector<uint8_t> ftypPayload;
+    AppendU32(ftypPayload, 0x69736F6D); // "isom"
+    AppendU32(ftypPayload, 0); // minor version
+    auto ftyp = BuildAtomHeader(ftypPayload.size(), Plugins::MPEG4::FourccType("ftyp"), false);
+    ftyp.insert(ftyp.end(), ftypPayload.begin(), ftypPayload.end());
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    file.insert(file.end(), trailingBytes, 0x00);
+    return file;
+}
 
 std::vector<uint8_t> BuildStszData(uint32_t defaultSampleSize, uint32_t sampleCount,
     const std::vector<uint32_t>& sampleSizes = {})
@@ -1677,6 +2028,9 @@ std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareMpegAudioTestTrac
     track->trackIndex = MPEG_AUDIO_TEST_TRACK_ID;
     track->trackId = static_cast<int32_t>(MPEG_AUDIO_TEST_TRACK_ID);
     track->timeScale = MPEG_AUDIO_TEST_SAMPLE_RATE;
+    // Model the mdhd duration as the STTS total (one MP3 frame per sample), matching real parses
+    // where the stream end is always known; tests may override track->duration for tail scenarios.
+    track->duration = static_cast<int64_t>(sampleSizes.size()) * MPEG_AUDIO_TEST_SAMPLES_PER_FRAME;
     track->codecParms.trackType = Plugins::MPEG4::AUDIO_TYPE;
     track->sampleHelper = helper;
     track->cache = std::make_shared<Plugins::MPEG4::SampleCache>();
@@ -1694,6 +2048,451 @@ std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareMpegAudioTestTrac
     return track;
 }
 
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareAacTailTestTrack(
+    Plugins::MPEG4::MPEG4DemuxerPlugin& plugin, const std::vector<uint32_t>& sampleSizes,
+    int32_t timeScale, int64_t mdhdDuration, int64_t tailDurationTicks, int64_t tailOverrideTicks,
+    bool exportSamplePerFrame, int64_t emptyEditTicks, int64_t rawTotalDuration)
+{
+    constexpr uint32_t testAacTrackId = 0;
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr || sampleSizes.empty() || timeScale <= 0) {
+        return nullptr;
+    }
+    int64_t pos = 0;
+    int64_t dts = emptyEditTicks;
+    for (size_t index = 0; index < sampleSizes.size(); ++index) {
+        helper->sampleIndexEntry_.emplace_back(MakeSampleIndexEntry(pos, dts, dts, sampleSizes[index]));
+        dts += tailDurationTicks;
+        pos += static_cast<int64_t>(sampleSizes[index]);
+    }
+    if (helper->AddDurationOverride(static_cast<uint32_t>(sampleSizes.size() - 1),
+        static_cast<uint32_t>(tailOverrideTicks)) != Status::OK) {
+        return nullptr;
+    }
+    helper->allSamplesSync_ = true;
+    helper->trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper->mimeType_ = MimeType::AUDIO_AAC;
+    helper->rawTotalDuration_ = rawTotalDuration;
+    track->trackIndex = testAacTrackId;
+    track->trackId = static_cast<int32_t>(testAacTrackId);
+    track->timeScale = timeScale;
+    track->duration = mdhdDuration;
+    if (emptyEditTicks > 0) {
+        track->elstInitEmptyEdit = emptyEditTicks;
+        track->editListEntries = {{-1, emptyEditTicks, 1, 0}};
+    }
+    track->codecParms.trackType = Plugins::MPEG4::AUDIO_TYPE;
+    track->sampleHelper = helper;
+    track->cache = std::make_shared<Plugins::MPEG4::SampleCache>();
+    plugin.firstTrack_ = track;
+    plugin.lastTrack_ = track;
+    plugin.mediaInfo_.tracks.resize(1);
+    plugin.mediaInfo_.tracks[testAacTrackId].Set<Tag::MIME_TYPE>(MimeType::AUDIO_AAC);
+    plugin.mediaInfo_.tracks[testAacTrackId].Set<Tag::AUDIO_SAMPLE_RATE>(timeScale);
+    if (exportSamplePerFrame) {
+        plugin.mediaInfo_.tracks[testAacTrackId].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(
+            AAC_TEST_CORE_SAMPLES_PER_FRAME);
+    }
+    plugin.trackMtx_[testAacTrackId] = std::make_shared<std::mutex>();
+    plugin.inited_ = true;
+    plugin.seekable_ = Seekable::SEEKABLE;
+    plugin.selectedTrackIds_ = {testAacTrackId};
+    return track;
+}
+
+std::vector<uint8_t> BuildMpegAudioTestFrames(size_t frameCount)
+{
+    std::vector<uint8_t> frames;
+    frames.reserve(frameCount * MPEG_AUDIO_TEST_FRAME_SIZE);
+    for (size_t index = 0; index < frameCount; ++index) {
+        auto frame = BuildMpegAudioTestFrame();
+        std::fill(frame.begin() + sizeof(MPEG_AUDIO_TEST_HEADER), frame.end(), static_cast<uint8_t>(index));
+        frames.insert(frames.end(), frame.begin(), frame.end());
+    }
+    return frames;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper> BuildEmptyStssSyncTestHelper(
+    Plugins::MPEG4::TrackType trackType, const std::string& mimeType)
+{
+    constexpr uint32_t emptyStssTestSampleCount = 4;
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (helper == nullptr) {
+        return nullptr;
+    }
+    helper->emptyStss_ = true;
+    helper->trackType_ = trackType;
+    helper->mimeType_ = mimeType;
+    helper->sttsEntry_ = {{emptyStssTestSampleCount, 1}};
+    helper->stscEntry_ = {{0, emptyStssTestSampleCount, 1}};
+    helper->sampleSizes_ = {1, 1, 1, 1};
+    helper->sampleSizeCount_ = emptyStssTestSampleCount;
+    helper->chunkOffsets_ = {0};
+    return helper;
+}
+
+std::vector<uint8_t> BuildAvcCTestConfig(const std::vector<uint8_t>& sps)
+{
+    constexpr uint8_t avcConfigVersion = 0x01;
+    constexpr uint8_t avcProfile = 0x42;
+    constexpr uint8_t avcCompat = 0x00;
+    constexpr uint8_t avcLevel = 0x1E;
+    constexpr uint8_t avcLengthSize = 0xFF;
+    constexpr uint8_t avcSpsCount = 0xE1;
+    constexpr uint8_t avcPpsCount = 0x01;
+    constexpr uint8_t avcConfigLengthHighByteShift = 8;
+    constexpr std::array<uint8_t, 4> pps = {0x68, 0xCE, 0x3C, 0x80};
+    std::vector<uint8_t> config = {
+        avcConfigVersion, avcProfile, avcCompat, avcLevel, avcLengthSize, avcSpsCount,
+        static_cast<uint8_t>((sps.size() >> avcConfigLengthHighByteShift) & 0xFF),
+        static_cast<uint8_t>(sps.size() & 0xFF),
+    };
+    config.insert(config.end(), sps.begin(), sps.end());
+    config.push_back(avcPpsCount);
+    config.push_back(static_cast<uint8_t>((pps.size() >> avcConfigLengthHighByteShift) & 0xFF));
+    config.push_back(static_cast<uint8_t>(pps.size() & 0xFF));
+    config.insert(config.end(), pps.begin(), pps.end());
+    return config;
+}
+
+std::vector<uint8_t> BuildLengthPrefixedNal(const std::vector<uint8_t>& nal)
+{
+    std::vector<uint8_t> sample;
+    AppendU32(sample, static_cast<uint32_t>(nal.size()));
+    sample.insert(sample.end(), nal.begin(), nal.end());
+    return sample;
+}
+
+void BuildAvcSampleData(const std::vector<std::vector<uint8_t>>& nals, std::vector<uint8_t>& sampleData,
+    std::vector<int32_t>& sampleSizes, bool separateSamples)
+{
+    if (!separateSamples) {
+        for (const auto& nal : nals) {
+            std::vector<uint8_t> data = BuildLengthPrefixedNal(nal);
+            sampleData.insert(sampleData.end(), data.begin(), data.end());
+        }
+        sampleSizes.push_back(static_cast<int32_t>(sampleData.size()));
+        return;
+    }
+    sampleSizes.reserve(nals.size());
+    for (const auto& nal : nals) {
+        std::vector<uint8_t> sample = BuildLengthPrefixedNal(nal);
+        sampleSizes.push_back(static_cast<int32_t>(sample.size()));
+        sampleData.insert(sampleData.end(), sample.begin(), sample.end());
+    }
+}
+
+void BuildAvcMultiSampleData(const std::vector<std::vector<std::vector<uint8_t>>>& samples,
+    std::vector<uint8_t>& sampleData, std::vector<int32_t>& sampleSizes)
+{
+    sampleSizes.clear();
+    for (const auto& nals : samples) {
+        size_t sampleStart = sampleData.size();
+        for (const auto& nal : nals) {
+            std::vector<uint8_t> packet = BuildLengthPrefixedNal(nal);
+            sampleData.insert(sampleData.end(), packet.begin(), packet.end());
+        }
+        sampleSizes.push_back(static_cast<int32_t>(sampleData.size() - sampleStart));
+    }
+}
+
+void ActivateVideoDurationTestTrack(Plugins::MPEG4::MPEG4DemuxerPlugin& plugin,
+    const std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track>& track, const std::string& mime);
+
+std::shared_ptr<Plugins::MPEG4::MPEG4DemuxerPlugin> BuildAvcKeyHeuristicTestPlugin(
+    const std::vector<uint8_t>& spsNal, const std::vector<std::vector<uint8_t>>& nals,
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::StssEntry>& stssIndexes, bool separateSamples = true)
+{
+    constexpr uint32_t testVideoTrackId = 0;
+    constexpr int32_t testTrackTimeScale = 90000;
+    constexpr uint32_t testSttsDelta = 3600;
+    const std::vector<uint8_t> avcc = BuildAvcCTestConfig(spsNal);
+    std::vector<uint8_t> sampleData;
+    std::vector<int32_t> sampleSizes;
+    BuildAvcSampleData(nals, sampleData, sampleSizes, separateSamples);
+    const uint32_t testSampleCount = static_cast<uint32_t>(sampleSizes.size());
+    auto source = CreateDataSourceForBytes(sampleData);
+    auto reader = std::make_shared<DemuxerDataReader>();
+    if (source == nullptr || reader == nullptr || reader->SetDataReader(source) != Status::OK) {
+        return nullptr;
+    }
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr) {
+        return nullptr;
+    }
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = MimeType::VIDEO_AVC;
+    helper->sttsEntry_ = {{testSampleCount, testSttsDelta}};
+    helper->cttsEntry_ = {{testSampleCount, 0}};
+    helper->stscEntry_ = {{0, testSampleCount, 1}};
+    helper->stssEntry_ = stssIndexes;
+    helper->sampleSizes_ = sampleSizes;
+    helper->sampleSizeCount_ = testSampleCount;
+    helper->chunkOffsets_ = {0};
+    helper->dataReader_ = reader;
+    if (helper->FinalizeSampleTables() != Status::OK) {
+        return nullptr;
+    }
+    track->trackIndex = testVideoTrackId;
+    track->trackId = static_cast<int32_t>(testVideoTrackId);
+    track->timeScale = testTrackTimeScale;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->codecParms.data = std::make_unique<uint8_t[]>(avcc.size());
+    std::copy(avcc.begin(), avcc.end(), track->codecParms.data.get());
+    track->codecParms.extradataSize = static_cast<int64_t>(avcc.size());
+    track->sampleHelper = helper;
+    auto plugin = std::make_shared<Plugins::MPEG4::MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    ActivateVideoDurationTestTrack(*plugin, track, MimeType::VIDEO_AVC);
+    plugin->dataSource_ = source;
+    return plugin;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4DemuxerPlugin> BuildAvcMultiNalSampleTestPlugin(
+    const std::vector<uint8_t>& spsNal, const std::vector<uint8_t>& sampleData,
+    const std::vector<int32_t>& sampleSizes,
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::StssEntry>& stssIndexes)
+{
+    constexpr uint32_t testVideoTrackId = 0;
+    constexpr int32_t testTrackTimeScale = 90000;
+    constexpr uint32_t testSttsDelta = 3600;
+    const uint32_t testSampleCount = static_cast<uint32_t>(sampleSizes.size());
+    const std::vector<uint8_t> avcc = BuildAvcCTestConfig(spsNal);
+    auto source = CreateDataSourceForBytes(sampleData);
+    auto reader = std::make_shared<DemuxerDataReader>();
+    if (source == nullptr || reader == nullptr || reader->SetDataReader(source) != Status::OK) {
+        return nullptr;
+    }
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr) {
+        return nullptr;
+    }
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = MimeType::VIDEO_AVC;
+    helper->sttsEntry_ = {{testSampleCount, testSttsDelta}};
+    helper->cttsEntry_ = {{testSampleCount, 0}};
+    helper->stscEntry_ = {{0, testSampleCount, 1}};
+    helper->stssEntry_ = stssIndexes;
+    helper->sampleSizes_ = sampleSizes;
+    helper->sampleSizeCount_ = testSampleCount;
+    helper->chunkOffsets_ = {0};
+    helper->dataReader_ = reader;
+    if (helper->FinalizeSampleTables() != Status::OK) {
+        return nullptr;
+    }
+    track->trackIndex = testVideoTrackId;
+    track->trackId = static_cast<int32_t>(testVideoTrackId);
+    track->timeScale = testTrackTimeScale;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->codecParms.data = std::make_unique<uint8_t[]>(avcc.size());
+    std::copy(avcc.begin(), avcc.end(), track->codecParms.data.get());
+    track->codecParms.extradataSize = static_cast<int64_t>(avcc.size());
+    track->sampleHelper = helper;
+    auto plugin = std::make_shared<Plugins::MPEG4::MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    ActivateVideoDurationTestTrack(*plugin, track, MimeType::VIDEO_AVC);
+    plugin->dataSource_ = source;
+    return plugin;
+}
+
+static void ExpectReadSampleAnnexb(Plugins::MPEG4::MPEG4DemuxerPlugin* plugin,
+    const std::vector<uint8_t>& expected)
+{
+    ASSERT_NE(plugin, nullptr);
+    AVBufferWrapper output(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), static_cast<int32_t>(expected.size()));
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()));
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareVideoCttsTestTrack(
+    Plugins::MPEG4::MPEG4DemuxerPlugin& plugin, const std::vector<uint8_t>& sampleData)
+{
+    constexpr uint32_t testVideoTrackId = 0;
+    constexpr int32_t testTrackTimeScale = 90000;
+    constexpr uint32_t testSttsDelta = 3600;
+    constexpr uint32_t testSampleCount = 2;
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr || sampleData.size() != testSampleCount) {
+        return nullptr;
+    }
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = MimeType::VIDEO_AVC;
+    helper->sttsEntry_ = {{testSampleCount, testSttsDelta}};
+    helper->cttsEntry_ = {{testSampleCount, 0}};
+    helper->stscEntry_ = {{0, testSampleCount, 1}};
+    helper->stssEntry_ = {{0}};
+    helper->sampleSizes_ = {1, 1};
+    helper->sampleSizeCount_ = testSampleCount;
+    helper->chunkOffsets_ = {0};
+    if (helper->FinalizeSampleTables() != Status::OK ||
+        helper->AddDurationOverride(testSampleCount - 1, testSttsDelta) != Status::OK) {
+        return nullptr;
+    }
+    track->trackIndex = testVideoTrackId;
+    track->trackId = static_cast<int32_t>(testVideoTrackId);
+    track->timeScale = testTrackTimeScale;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->sampleHelper = helper;
+    plugin.firstTrack_ = track;
+    plugin.lastTrack_ = track;
+    plugin.mediaInfo_.tracks.resize(1);
+    plugin.mediaInfo_.tracks[testVideoTrackId].Set<Tag::MIME_TYPE>(MimeType::VIDEO_AVC);
+    plugin.trackMtx_[testVideoTrackId] = std::make_shared<std::mutex>();
+    plugin.inited_ = true;
+    plugin.seekable_ = Seekable::SEEKABLE;
+    plugin.selectedTrackIds_ = {testVideoTrackId};
+    return track;
+}
+
+struct VideoDurationTrackConfig {
+    std::vector<uint8_t> sampleData;
+    std::string mime;
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> sttsEntries;
+    bool hasCtts = false;
+    int32_t trackTimeScale = 0;
+};
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> CreateVideoDurationTestTrack(
+    const VideoDurationTrackConfig& config, uint32_t testSampleCount)
+{
+    constexpr uint32_t testVideoTrackId = 0;
+    if (testSampleCount == 0 || config.trackTimeScale <= 0) {
+        return nullptr;
+    }
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr) {
+        return nullptr;
+    }
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = config.mime;
+    helper->sttsEntry_ = config.sttsEntries;
+    if (config.hasCtts) {
+        helper->cttsEntry_ = {{testSampleCount, 0}};
+    }
+    helper->stscEntry_ = {{0, testSampleCount, 1}};
+    helper->stssEntry_ = {{0}};
+    helper->sampleSizes_.assign(testSampleCount, 1);
+    helper->sampleSizeCount_ = testSampleCount;
+    helper->chunkOffsets_ = {0};
+    if (helper->FinalizeSampleTables() != Status::OK) {
+        return nullptr;
+    }
+    track->trackIndex = testVideoTrackId;
+    track->trackId = static_cast<int32_t>(testVideoTrackId);
+    track->timeScale = config.trackTimeScale;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->sampleHelper = helper;
+    return track;
+}
+
+void ActivateVideoDurationTestTrack(Plugins::MPEG4::MPEG4DemuxerPlugin& plugin,
+    const std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track>& track, const std::string& mime)
+{
+    constexpr uint32_t testVideoTrackId = 0;
+    plugin.firstTrack_ = track;
+    plugin.lastTrack_ = track;
+    plugin.mediaInfo_.tracks.resize(1);
+    plugin.mediaInfo_.tracks[testVideoTrackId].Set<Tag::MIME_TYPE>(mime);
+    plugin.trackMtx_[testVideoTrackId] = std::make_shared<std::mutex>();
+    plugin.inited_ = true;
+    plugin.seekable_ = Seekable::SEEKABLE;
+    plugin.selectedTrackIds_ = {testVideoTrackId};
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareVideoDurationTestTrack(
+    Plugins::MPEG4::MPEG4DemuxerPlugin& plugin, const VideoDurationTrackConfig& config)
+{
+    if (config.sampleData.empty() || config.trackTimeScale <= 0) {
+        return nullptr;
+    }
+    auto track = CreateVideoDurationTestTrack(config,
+        static_cast<uint32_t>(config.sampleData.size()));
+    if (track == nullptr) {
+        return nullptr;
+    }
+    ActivateVideoDurationTestTrack(plugin, track, config.mime);
+    return track;
+}
+
+std::vector<int64_t> ReadDurationsWithRFrameRate(const std::vector<uint8_t>& sampleData,
+    const std::string& mime, const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry>& sttsEntries,
+    uint32_t rateNum, uint32_t rateDen)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    VideoDurationTrackConfig config {sampleData, mime, sttsEntries, false, 90000};
+    auto track = PrepareVideoDurationTestTrack(plugin, config);
+    if (track == nullptr) {
+        return {};
+    }
+    track->rFrameRateParsed = true;
+    track->rFrameRateNum = rateNum;
+    track->rFrameRateDen = rateDen;
+    plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+    if (plugin.dataSource_ == nullptr) {
+        return {};
+    }
+    std::vector<int64_t> durations;
+    for (size_t i = 0; i < sampleData.size(); ++i) {
+        AVBufferWrapper output(VIDEO_DURATION_READ_BUFFER_SIZE);
+        if (plugin.ReadSample(0, output.mediaAVBuffer) != Status::OK) {
+            return {};
+        }
+        durations.push_back(output.mediaAVBuffer->duration_);
+    }
+    return durations;
+}
+
+const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> RFPS_LINE61_STTS = {
+    {4, 3040}, {1, 3039}, {24, 3040}, {1, 3039}, {24, 3040}, {1, 3039}, {24, 3040}, {1, 3039},
+    {23, 3040}, {1, 3039}, {25, 3040}, {1, 3039}, {23, 3040}, {1, 3039}, {24, 3040}, {1, 3039},
+    {23, 3040}, {1, 3039}, {1, 3041}, {1, 3039}, {23, 3040}, {1, 3039}, {22, 3040}, {1, 3039},
+    {1, 3041}, {1, 3039}, {23, 3040}, {1, 3039}, {24, 3040}, {1, 3039}, {14, 3040}, {1, 3000},
+};
+const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> RFPS_H265_L4_STTS = {
+    {19, 1}, {1, 30011}, {9, 1}, {1, 37528}, {9, 1}, {1, 37529}, {9, 1}, {1, 37528},
+    {9, 1}, {1, 37529}, {9, 1}, {1, 37528}, {9, 1}, {1, 37529}, {9, 1}, {1, 37528},
+    {9, 1}, {1, 37529}, {9, 1}, {1, 37528}, {9, 1}, {1, 37529}, {9, 1}, {1, 37528},
+    {9, 1}, {1, 41282}, {9, 1}, {1, 33775}, {9, 1}, {1, 37529}, {9, 1}, {1, 37528},
+    {9, 1}, {1, 37529},
+};
+const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> RFPS_AVC_HIGH_STTS = {{60, 512}};
+
+std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> BuildLine77Stts()
+{
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> stts = {{1, 0}, {2, 3031}, {1, 3032}};
+    for (uint32_t i = 0; i < RFPS_LINE77_STTS_EXTEND_COUNT; ++i) {
+        stts.push_back({4, 3031});
+        stts.push_back({1, 3032});
+    }
+    stts.push_back({4, 3031});
+    stts.push_back({1, 3032});
+    stts.push_back({1, 3031});
+    stts.push_back({1, 3000});
+    return stts;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> BuildRFrameRateTestTrack(const std::string& mime,
+    int32_t timeScale, const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry>& stts)
+{
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr) {
+        return nullptr;
+    }
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = mime;
+    helper->sttsEntry_ = stts;
+    track->timeScale = timeScale;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->sampleHelper = helper;
+    return track;
+}
+
 struct FrameSampleDigest {
     int32_t actualSize = 0;
     int64_t pts = 0;
@@ -1701,6 +2500,22 @@ struct FrameSampleDigest {
     int64_t duration = 0;
     uint32_t flag = 0;
     std::vector<uint8_t> payload;
+};
+
+class InvalidDataReferenceParser final : public RefParser {
+public:
+    Status RefParserInit(std::vector<uint32_t>&) override { return Status::OK; }
+    Status ParserNalUnits(uint8_t*, int32_t, uint32_t, int64_t) override
+    {
+        ++parserNalUnitsCalls;
+        return Status::ERROR_INVALID_DATA;
+    }
+    Status ParserExtraData(uint8_t*, int32_t) override { return Status::OK; }
+    Status ParserSdtpData(uint8_t*, int32_t) override { return Status::OK; }
+    Status GetFrameLayerInfo(uint32_t, FrameLayerInfo&) override { return Status::ERROR_AGAIN; }
+    Status GetFrameLayerInfo(int64_t, FrameLayerInfo&) override { return Status::ERROR_AGAIN; }
+    Status GetGopLayerInfo(uint32_t, GopLayerInfo&) override { return Status::ERROR_AGAIN; }
+    uint32_t parserNalUnitsCalls = 0;
 };
 
 void WriteU32(std::vector<uint8_t>& data, size_t offset, uint32_t value)
@@ -3207,6 +4022,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ZeroDurationMp3EditProje
     helper.SetEditListParams({{0, 36, 1, 0}}, 1000, 16000);
 
     ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
     EXPECT_EQ(helper.GetSampleCount(), 181U);
     EXPECT_EQ(helper.GetSyncSamplesIndexFromStssEntry(), std::vector<uint32_t>({0, 1, 180}));
     Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView firstSample;
@@ -3215,6 +4031,198 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ZeroDurationMp3EditProje
     constexpr uint32_t expectedSyncFlag =
         static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::SYNC_FRAME);
     EXPECT_EQ(firstSample.flag & expectedSyncFlag, expectedSyncFlag);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ZeroDurationVideoEditKeepsRawTimeline_001
+ * @tc.desc: Verify malformed zero-duration video media edits keep the native seek timeline.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest,
+    Mpeg4DemuxerPlugin_ZeroDurationVideoEditKeepsRawTimeline_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 3;
+    constexpr uint32_t sampleDuration = 10;
+    constexpr uint32_t sampleSize = 1;
+    constexpr int64_t invalidEditMediaTime = 25;
+    constexpr int64_t seekPts = 15;
+    constexpr uint32_t expectedSyncSample = 2;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.mimeType_ = MimeType::VIDEO_AVC;
+    helper.sttsEntry_ = {{sampleCount, sampleDuration}};
+    helper.cttsEntry_ = {{sampleCount, 0}};
+    helper.stscEntry_ = {{0, sampleCount, 1}};
+    helper.stssEntry_ = {{0}, {expectedSyncSample}};
+    helper.sampleSizes_.assign(sampleCount, static_cast<int32_t>(sampleSize));
+    helper.sampleSizeCount_ = sampleCount;
+    helper.chunkOffsets_ = {0};
+    helper.SetEditListParams({{invalidEditMediaTime, 0, 1, 0}}, 1, 1);
+
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    EXPECT_TRUE(helper.HasAppliedEditList());
+    EXPECT_EQ(helper.GetSampleCount(), static_cast<size_t>(sampleCount));
+    EXPECT_EQ(helper.GetSyncSamplesIndexFromStssEntry(), std::vector<uint32_t>({0, expectedSyncSample}));
+    uint32_t sampleIndex = 0;
+    EXPECT_EQ(helper.FindSyncSampleByPts(seekPts, true, SeekMode::SEEK_CLOSEST_SYNC, sampleIndex), Status::OK);
+    EXPECT_EQ(sampleIndex, expectedSyncSample);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ZeroDurationSingleFrameVideoEditKeepsDiscard_001
+ * @tc.desc: Verify a zero-timeline video sample remains discardable like FFmpeg mov_fix_index.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest,
+    Mpeg4DemuxerPlugin_ZeroDurationSingleFrameVideoEditKeepsDiscard_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 1;
+    constexpr uint32_t sampleSize = 1;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.mimeType_ = MimeType::VIDEO_AVC;
+    helper.sttsEntry_ = {{sampleCount, 0}};
+    helper.stscEntry_ = {{0, sampleCount, 1}};
+    helper.stssEntry_ = {{0}};
+    helper.sampleSizes_.assign(sampleCount, static_cast<int32_t>(sampleSize));
+    helper.sampleSizeCount_ = sampleCount;
+    helper.chunkOffsets_ = {0};
+    helper.SetEditListParams({{0, 0, 1, 0}}, 1, 1);
+
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView sample;
+    ASSERT_EQ(helper.GetSampleIndexView(0, sample), Status::OK);
+    constexpr uint32_t discardFlag = static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::DISCARD);
+    EXPECT_NE(sample.flag & discardFlag, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ZeroDurationAudioEditKeepsProjection_001
+ * @tc.desc: Verify zero-duration media edits on audio keep the existing edit-list projection.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest,
+    Mpeg4DemuxerPlugin_ZeroDurationAudioEditKeepsProjection_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 5;
+    constexpr uint32_t sampleDuration = 10;
+    constexpr uint32_t sampleSize = 1;
+    constexpr int64_t editMediaTime = 25;
+    constexpr size_t expectedProjectedSampleCount = 1;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper.mimeType_ = MimeType::AUDIO_MPEG;
+    helper.sttsEntry_ = {{sampleCount, sampleDuration}};
+    helper.stscEntry_ = {{0, sampleCount, 1}};
+    helper.sampleSizes_.assign(sampleCount, static_cast<int32_t>(sampleSize));
+    helper.sampleSizeCount_ = sampleCount;
+    helper.chunkOffsets_ = {0};
+    helper.SetEditListParams({{editMediaTime, 0, 1, 0}}, 1, 1);
+
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    EXPECT_TRUE(helper.HasAppliedEditList());
+    EXPECT_EQ(helper.GetSampleCount(), expectedProjectedSampleCount);
+    EXPECT_NE(helper.GetSampleCount(), static_cast<size_t>(sampleCount));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ZeroDurationAudioEditKeepsRawTimeline_001
+ * @tc.desc: Verify a zero-origin media edit cannot discard a positive raw AAC timeline.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest,
+    Mpeg4DemuxerPlugin_ZeroDurationAudioEditKeepsRawTimeline_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 5;
+    constexpr uint32_t sampleDuration = 10;
+    constexpr uint32_t sampleSize = 1;
+    constexpr uint32_t lastSampleIndex = sampleCount - 1;
+    constexpr uint32_t discardFlag = static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::DISCARD);
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper.mimeType_ = MimeType::AUDIO_AAC;
+    helper.sttsEntry_ = {{sampleCount, sampleDuration}};
+    helper.stscEntry_ = {{0, sampleCount, 1}};
+    helper.sampleSizes_.assign(sampleCount, static_cast<int32_t>(sampleSize));
+    helper.sampleSizeCount_ = sampleCount;
+    helper.chunkOffsets_ = {0};
+    helper.SetEditListParams({{0, 0, 1, 0}}, 1, 1);
+
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    ASSERT_TRUE(helper.HasAppliedEditList());
+    ASSERT_EQ(helper.GetSampleCount(), static_cast<size_t>(sampleCount));
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView firstSample;
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView lastSample;
+    ASSERT_EQ(helper.GetSampleIndexView(0, firstSample), Status::OK);
+    ASSERT_EQ(helper.GetSampleIndexView(lastSampleIndex, lastSample), Status::OK);
+    EXPECT_EQ(firstSample.dts, 0);
+    EXPECT_EQ(firstSample.duration, sampleDuration);
+    EXPECT_EQ(firstSample.flag & discardFlag, 0U);
+    EXPECT_EQ(lastSample.dts, static_cast<int64_t>(lastSampleIndex) * sampleDuration);
+    EXPECT_EQ(lastSample.duration, sampleDuration);
+    EXPECT_EQ(lastSample.flag & discardFlag, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FindPrevClosestIndexSameDts_001
+ * @tc.desc: Verify the earliest eligible sync sample is selected for an equal-DTS group.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FindPrevClosestIndexSameDts_001, TestSize.Level1)
+{
+    constexpr int64_t equalDts = 0;
+    constexpr int64_t nextDts = 10;
+    constexpr uint32_t sampleSize = 1;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry> entries {
+        MakeSampleIndexEntry(0, equalDts, equalDts, sampleSize),
+        MakeSampleIndexEntry(1, equalDts, equalDts, sampleSize),
+        MakeSampleIndexEntry(2, equalDts, equalDts, sampleSize),
+        MakeSampleIndexEntry(3, nextDts, nextDts, sampleSize),
+    };
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::StssEntry> syncSamples {{1}, {2}, {3}};
+
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, syncSamples, false, equalDts, false), 1);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, syncSamples, false, equalDts, true), 0);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, syncSamples, true, equalDts, false), 0);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, syncSamples, false, nextDts, false), 3);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FindPrevClosestIndexBoundary_001
+ * @tc.desc: Verify empty, before-first and no-sync inputs return the expected sentinel or fallback.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FindPrevClosestIndexBoundary_001, TestSize.Level1)
+{
+    constexpr int64_t noSampleIndex = -1;
+    constexpr int64_t firstDts = 10;
+    constexpr uint32_t sampleSize = 1;
+    constexpr int32_t negativeCttsOffset = -5;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry> entries {
+        MakeSampleIndexEntry(0, firstDts, firstDts, sampleSize),
+    };
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::StssEntry> noSyncSamples;
+
+    EXPECT_EQ(helper.FindPrevClosestIndex({}, noSyncSamples, false, firstDts, false), noSampleIndex);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, noSyncSamples, false, firstDts - 1, true), noSampleIndex);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, noSyncSamples, false, firstDts, false), noSampleIndex);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, noSyncSamples, false, firstDts, true), 0);
+    const std::vector<uint8_t> ctts = BuildCttsData({{1, static_cast<uint32_t>(negativeCttsOffset)}});
+    helper.dataReader_ = CreateReaderForBytes(ctts);
+    ASSERT_EQ(helper.SetCompositionTimeToSampleParams(0, ctts.size()), Status::OK);
+    helper.CalculateDtsShift();
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::StssEntry> firstSyncSamples {{0}};
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, firstSyncSamples, false, firstDts + 4, true), noSampleIndex);
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, firstSyncSamples, false, firstDts + 5, true), 0);
+
+    std::vector<Plugins::MPEG4::MPEG4SampleHelper::StssEntry> invalidSyncSamples {{1}};
+    EXPECT_EQ(helper.FindPrevClosestIndex(entries, invalidSyncSamples, false, firstDts + 5, false), noSampleIndex);
 }
 
 /**
@@ -3537,6 +4545,854 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioEofFlushAndRese
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioStsdReassemblyTrigger_001
+ * @tc.desc: Verify a version 0 MP3 stsd entry switches the stream to MP3 frame reassembly.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioStsdReassemblyTrigger_001, TestSize.Level1)
+{
+    auto frame = BuildMpegAudioTestFrame();
+    uint32_t tailSize = static_cast<uint32_t>(frame.size() - MPEG_AUDIO_TEST_SPLIT_SIZE);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareMpegAudioTestTrack(plugin,
+        {static_cast<uint32_t>(MPEG_AUDIO_TEST_SPLIT_SIZE), tailSize});
+    ASSERT_NE(track, nullptr);
+    // FFmpeg mov_parse_stsd_audio: a plain version 0 MP3 sample entry cannot be handled as a
+    // fixed-size audio unit and forces AVSTREAM_PARSE_FULL.
+    track->stsdParsed = true;
+    track->stsdVersion = 0;
+    track->audioSampleEntryVersion = 0;
+    plugin.dataSource_ = CreateDataSourceForBytes(frame);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(MPEG_AUDIO_TEST_FRAME_SIZE);
+
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), frame.size());
+    EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()), frame);
+    EXPECT_EQ(output.mediaAVBuffer->pts_, 0);
+    EXPECT_EQ(output.mediaAVBuffer->dts_, 0);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioSttsReassemblyTrigger_001
+ * @tc.desc: Verify many short stts runs with mdhd timescale equal to the sample rate trigger reassembly.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioSttsReassemblyTrigger_001, TestSize.Level1)
+{
+    auto frames = BuildMpegAudioTestFrames(2);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareMpegAudioTestTrack(plugin,
+        {MPEG_AUDIO_TEST_FRAME_SIZE / 2, MPEG_AUDIO_TEST_FRAME_SIZE / 2,
+         MPEG_AUDIO_TEST_FRAME_SIZE / 2, MPEG_AUDIO_TEST_FRAME_SIZE / 2});
+    ASSERT_NE(track, nullptr);
+    // FFmpeg mov_read_header: stts has more than three runs and the runs outnumber
+    // 1/10 of the samples while mdhd timescale matches the MP3 sample rate.
+    track->sampleHelper->sttsEntry_ = {
+        {1, MPEG_AUDIO_TEST_SAMPLES_PER_FRAME}, {1, MPEG_AUDIO_TEST_SAMPLES_PER_FRAME},
+        {1, MPEG_AUDIO_TEST_SAMPLES_PER_FRAME}, {1, MPEG_AUDIO_TEST_SAMPLES_PER_FRAME},
+    };
+    plugin.dataSource_ = CreateDataSourceForBytes(frames);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    int32_t sampleSize = 0;
+    ASSERT_EQ(plugin.GetNextSampleSize(MPEG_AUDIO_TEST_TRACK_ID, sampleSize), Status::OK);
+    EXPECT_EQ(sampleSize, static_cast<int32_t>(MPEG_AUDIO_TEST_FRAME_SIZE));
+
+    AVBufferWrapper output(MPEG_AUDIO_TEST_FRAME_SIZE);
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), MPEG_AUDIO_TEST_FRAME_SIZE);
+    EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()),
+        std::vector<uint8_t>(frames.begin(), frames.begin() + MPEG_AUDIO_TEST_FRAME_SIZE));
+    EXPECT_EQ(output.mediaAVBuffer->pts_, 0);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US);
+
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), MPEG_AUDIO_TEST_FRAME_SIZE);
+    EXPECT_EQ(output.mediaAVBuffer->pts_, MPEG_AUDIO_TEST_FRAME_DURATION_US * 2);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioLegacyHandbrakeTrigger_001
+ * @tc.desc: Verify HandBrake <= 0.10.2 MP3 timing forces reassembly while newer versions pass through.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioLegacyHandbrakeTrigger_001, TestSize.Level1)
+{
+    auto frame = BuildMpegAudioTestFrame();
+    uint32_t tailSize = static_cast<uint32_t>(frame.size() - MPEG_AUDIO_TEST_SPLIT_SIZE);
+    std::vector<uint32_t> sampleSizes = {
+        static_cast<uint32_t>(MPEG_AUDIO_TEST_SPLIT_SIZE), tailSize,
+    };
+    auto readFirstSize = [sampleSizes, frame](const std::string& encoder) -> size_t {
+        Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+        EXPECT_NE(PrepareMpegAudioTestTrack(plugin, sampleSizes), nullptr);
+        plugin.mediaInfo_.general.SetData(Tag::MEDIA_ENCODER, encoder);
+        plugin.dataSource_ = CreateDataSourceForBytes(frame);
+        EXPECT_NE(plugin.dataSource_, nullptr);
+        AVBufferWrapper output(MPEG_AUDIO_TEST_FRAME_SIZE);
+        if (plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer) != Status::OK) {
+            return 0;
+        }
+        return output.mediaAVBuffer->memory_->GetSize();
+    };
+
+    EXPECT_EQ(readFirstSize("HandBrake 0.10.2"), MPEG_AUDIO_TEST_FRAME_SIZE);
+    EXPECT_EQ(readFirstSize("HandBrake 0.9.5"), MPEG_AUDIO_TEST_FRAME_SIZE);
+    EXPECT_EQ(readFirstSize("HandBrake 0.10.3"), MPEG_AUDIO_TEST_SPLIT_SIZE);
+    EXPECT_EQ(readFirstSize("HandBrake 1.0.0"), MPEG_AUDIO_TEST_SPLIT_SIZE);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioReassembledPtsMonotonic_001
+ * @tc.desc: Verify reassembled MP3 frames keep monotonic PTS and per-frame duration.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioReassembledPtsMonotonic_001, TestSize.Level1)
+{
+    auto frames = BuildMpegAudioTestFrames(4);
+    std::vector<uint32_t> sampleSizes(8, MPEG_AUDIO_TEST_FRAME_SIZE / 2);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ASSERT_NE(PrepareMpegAudioTestTrack(plugin, sampleSizes), nullptr);
+    plugin.mediaInfo_.general.SetData(Tag::MEDIA_ENCODER, "HandBrake 0.10.2");
+    plugin.dataSource_ = CreateDataSourceForBytes(frames);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    const std::vector<int64_t> expectedPts = {0, MPEG_AUDIO_TEST_FRAME_DURATION_US * 2,
+        MPEG_AUDIO_TEST_FRAME_DURATION_US * 4, MPEG_AUDIO_TEST_FRAME_DURATION_US * 6};
+    AVBufferWrapper output(MPEG_AUDIO_TEST_FRAME_SIZE);
+
+    for (size_t index = 0; index < expectedPts.size(); ++index) {
+        ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), MPEG_AUDIO_TEST_FRAME_SIZE);
+        EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
+            output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()),
+            std::vector<uint8_t>(frames.begin() + static_cast<ptrdiff_t>(index * MPEG_AUDIO_TEST_FRAME_SIZE),
+                frames.begin() + static_cast<ptrdiff_t>((index + 1) * MPEG_AUDIO_TEST_FRAME_SIZE)));
+        EXPECT_EQ(output.mediaAVBuffer->pts_, expectedPts[index]);
+        EXPECT_EQ(output.mediaAVBuffer->dts_, expectedPts[index]);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US);
+    }
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_TRUE(IsEos(output.mediaAVBuffer));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioMultiFramePassthroughContainerDuration_001
+ * @tc.desc: Verify a passed-through sample spanning several MP3 frames keeps the container stts duration.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest,
+    Mpeg4DemuxerPlugin_MpegAudioMultiFramePassthroughContainerDuration_001, TestSize.Level1)
+{
+    auto firstFrame = BuildMpegAudioTestFrame();
+    auto secondFrame = BuildMpegAudioTestFrame();
+    secondFrame.back() ^= 0xFFU;
+    std::vector<uint8_t> input = firstFrame;
+    input.insert(input.end(), secondFrame.begin(), secondFrame.end());
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareMpegAudioTestTrack(plugin, {static_cast<uint32_t>(input.size())});
+    ASSERT_NE(track, nullptr);
+    // The container records two MP3 frames in one sample: duration 2 * 576 ticks at 16 kHz.
+    ASSERT_EQ(track->sampleHelper->AddDurationOverride(0,
+        MPEG_AUDIO_TEST_SAMPLES_PER_FRAME * 2), Status::OK);
+    track->duration = static_cast<int64_t>(MPEG_AUDIO_TEST_SAMPLES_PER_FRAME) * 2;
+    plugin.seekable_ = Seekable::UNSEEKABLE;
+    plugin.dataSource_ = CreateDataSourceForBytes(input);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(input.size());
+
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), input.size());
+    EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()), input);
+    EXPECT_EQ(output.mediaAVBuffer->pts_, 0);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US * 2);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioTailFrameStreamEndDuration_001
+ * @tc.desc: Verify the last MP3 frame closes against the stream end (mdhd/edit list) instead of the frame size.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioTailFrameStreamEndDuration_001, TestSize.Level1)
+{
+    auto frames = BuildMpegAudioTestFrames(3);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareMpegAudioTestTrack(plugin,
+        {MPEG_AUDIO_TEST_FRAME_SIZE, MPEG_AUDIO_TEST_FRAME_SIZE, MPEG_AUDIO_TEST_FRAME_SIZE});
+    ASSERT_NE(track, nullptr);
+    // mdhd duration cuts 144 ticks off the last frame: 3 * 576 - 144 = 1584 ticks at 16 kHz.
+    track->duration = static_cast<int64_t>(MPEG_AUDIO_TEST_SAMPLES_PER_FRAME) * 3 -
+        MPEG_AUDIO_TEST_SAMPLES_PER_FRAME / 4;
+    plugin.dataSource_ = CreateDataSourceForBytes(frames);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    const std::vector<int64_t> expectedDurations = {
+        MPEG_AUDIO_TEST_FRAME_DURATION_US,
+        MPEG_AUDIO_TEST_FRAME_DURATION_US,
+        MPEG_AUDIO_TEST_FRAME_DURATION_US * 3 / 4,
+    };
+    const std::vector<int64_t> expectedPts = {
+        0, MPEG_AUDIO_TEST_FRAME_DURATION_US, MPEG_AUDIO_TEST_FRAME_DURATION_US * 2,
+    };
+    AVBufferWrapper output(MPEG_AUDIO_TEST_FRAME_SIZE);
+    for (size_t index = 0; index < expectedDurations.size(); ++index) {
+        ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), MPEG_AUDIO_TEST_FRAME_SIZE);
+        EXPECT_EQ(output.mediaAVBuffer->pts_, expectedPts[index]);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedDurations[index]);
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioInvalidHeaderNeedsParsing_001
+ * @tc.desc: Verify an invalid MP3 sample head switches the stream to full parsing and flushes the tail at EOF.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioInvalidHeaderNeedsParsing_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> garbage = {0x00, 0x11, 0x22, 0x33};
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ASSERT_NE(PrepareMpegAudioTestTrack(plugin, {static_cast<uint32_t>(garbage.size())}), nullptr);
+    plugin.dataSource_ = CreateDataSourceForBytes(garbage);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    int32_t sampleSize = 0;
+    ASSERT_EQ(plugin.GetNextSampleSize(MPEG_AUDIO_TEST_TRACK_ID, sampleSize), Status::OK);
+    EXPECT_EQ(sampleSize, static_cast<int32_t>(garbage.size()));
+    AVBufferWrapper output(garbage.size());
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()), garbage);
+    EXPECT_EQ(output.mediaAVBuffer->pts_, 0);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US);
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_TRUE(IsEos(output.mediaAVBuffer));
+}
+
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AudioTailStreamEndKeepsZeroDuration_001
+ * @tc.desc: Verify an AAC tail whose dts equals the stream end keeps duration 0 when no AAC probe
+ *           frame size is exported (FFmpeg mov_finalize_packet native 0, no compute_pkt_fields
+ *           backfill), instead of borrowing the previous STTS spacing.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AudioTailStreamEndKeepsZeroDuration_001, TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 48000;
+    constexpr int64_t testMdhdDuration = 199 * 1024;
+    constexpr int64_t testFrameTicks = 1024;
+    constexpr int64_t expectedFrameUs = 21333;
+    std::vector<uint32_t> sampleSizes(200, 1);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareAacTailTestTrack(plugin, sampleSizes, testTimeScale, testMdhdDuration,
+        testFrameTicks, 0, false, 0, 0);
+    ASSERT_NE(track, nullptr);
+    plugin.dataSource_ = CreateDataSourceForBytes(std::vector<uint8_t>(200, 0x01));
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(256);
+    for (size_t index = 0; index < 199; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+    ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacTrailingZeroTailKeepsZeroDuration_001
+ * @tc.desc: Verify a non-zero-size AAC tail with a trailing-zero STTS delta and an initial empty
+ *           edit closed at/after the stream end keeps duration 0 when the interleaved probe never
+ *           reached the track (AUDIO_SAMPLE_PER_FRAME not exported), matching FFmpeg native 0
+ *           without the decoder-probe AAC frame size backfill (dog_tail.mp4 track1 frame230 and
+ *           line58.mp4 track1 frame200: ff duration 0).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacTrailingZeroTailKeepsZeroDuration_001,
+    TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 48000;
+    constexpr int64_t testMdhdDuration = 199 * 1024;
+    constexpr int64_t testFrameTicks = 1024;
+    constexpr int64_t testSampleCount = 200;
+    constexpr int64_t testEmptyEditTicks = 624;
+    constexpr int64_t expectedFrameUs = 21333;
+    std::vector<uint32_t> sampleSizes(testSampleCount, 1);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareAacTailTestTrack(plugin, sampleSizes, testTimeScale, testMdhdDuration,
+        testFrameTicks, 0, false, testEmptyEditTicks, testMdhdDuration);
+    ASSERT_NE(track, nullptr);
+    // Model dog_tail's trailing-zero STTS plus empty edit with the probe unreached (probe window
+    // consumed by the large video/meta samples): the last delta is 0, the stream end (mdhd/raw
+    // total) sits before the last dts, and AUDIO_SAMPLE_PER_FRAME is absent, so the native 0 stays.
+    track->sampleHelper->sttsEntry_ = {{199, 1024}, {1, 0}};
+    plugin.dataSource_ = CreateDataSourceForBytes(std::vector<uint8_t>(testSampleCount, 0x01));
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(256);
+    for (size_t index = 0; index + 1 < testSampleCount; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+    ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacTrailingZeroTailProbeReachedBackfill_001
+ * @tc.desc: Verify a non-zero-size AAC tail with a trailing-zero STTS delta and an initial empty
+ *           edit closed at the stream end is backfilled from the probed AAC frame size when the
+ *           probe reached the track (AUDIO_SAMPLE_PER_FRAME exported), matching FFmpeg
+ *           compute_pkt_fields av_get_audio_frame_duration (video_audio_one_frame_test.mp4 frame5 /
+ *           single_rk.mp4 frame60: ff 21333; H264_3_720x1280.mp4 frame668: ff 23219).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacTrailingZeroTailProbeReachedBackfill_001,
+    TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 48000;
+    constexpr int64_t testMdhdDuration = 199 * 1024;
+    constexpr int64_t testFrameTicks = 1024;
+    constexpr int64_t testSampleCount = 200;
+    constexpr int64_t testEmptyEditTicks = 624;
+    constexpr int64_t expectedFrameUs = 21333;
+    std::vector<uint32_t> sampleSizes(testSampleCount, 1);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareAacTailTestTrack(plugin, sampleSizes, testTimeScale, testMdhdDuration,
+        testFrameTicks, 0, true, testEmptyEditTicks, testMdhdDuration);
+    ASSERT_NE(track, nullptr);
+    // Same container shape as the unreached case above, but the probe reached the track so the
+    // exported AAC frame size backfills the native 0 tail, exactly like the demov5 full-set cases.
+    track->sampleHelper->sttsEntry_ = {{199, 1024}, {1, 0}};
+    plugin.dataSource_ = CreateDataSourceForBytes(std::vector<uint8_t>(testSampleCount, 0x01));
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(256);
+    for (size_t index = 0; index + 1 < testSampleCount; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+    ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MpegAudioTailStreamEndKeepsZeroDuration_001
+ * @tc.desc: Verify an MP3 tail whose dts equals the stream end keeps duration 0 (FFmpeg
+ *           mov_finalize_packet native 0; MP3 has no frame-size backfill for a zero-length
+ *           tail) instead of borrowing the previous MP3 frame spacing.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioTailStreamEndKeepsZeroDuration_001,
+    TestSize.Level1)
+{
+    constexpr size_t testFrameCount = 3;
+    constexpr int64_t testFrameTicks = MPEG_AUDIO_TEST_SAMPLES_PER_FRAME;
+    std::vector<uint32_t> sampleSizes(testFrameCount, static_cast<uint32_t>(MPEG_AUDIO_TEST_FRAME_SIZE));
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareMpegAudioTestTrack(plugin, sampleSizes);
+    ASSERT_NE(track, nullptr);
+    // mdhd duration excludes the final frame: st->duration == last dts.
+    track->duration = static_cast<int64_t>(testFrameCount - 1) * testFrameTicks;
+    plugin.dataSource_ = CreateDataSourceForBytes(BuildMpegAudioTestFrames(testFrameCount));
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(MPEG_AUDIO_TEST_FRAME_SIZE);
+    for (size_t index = 0; index + 1 < testFrameCount; ++index) {
+        ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, MPEG_AUDIO_TEST_FRAME_DURATION_US) << "sample " << index;
+    }
+    ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_EditedAudioTailAacFrameBackfill_001
+ * @tc.desc: Verify an AAC tail past the raw media end (empty edit) keeps native 0 and is then
+ *           backfilled from the probed AAC frame size (1024 ticks) exactly like FFmpeg
+ *           compute_pkt_fields, instead of the nominal STTS spacing.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_EditedAudioTailAacFrameBackfill_001, TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 32000;
+    constexpr int64_t testMdhdDuration = 98548;
+    constexpr int64_t testFrameTicks = 1024;
+    constexpr int64_t testTailOverrideTicks = 627;
+    constexpr int64_t testEmptyEditTicks = 2000;
+    constexpr int64_t testRawTotalDuration = 94 * 1024 + 627;
+    constexpr int64_t expectedFrameUs = 32000;
+    std::vector<uint32_t> sampleSizes(95, 1);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareAacTailTestTrack(plugin, sampleSizes, testTimeScale, testMdhdDuration,
+        testFrameTicks, testTailOverrideTicks, true, testEmptyEditTicks, testRawTotalDuration);
+    ASSERT_NE(track, nullptr);
+    plugin.dataSource_ = CreateDataSourceForBytes(std::vector<uint8_t>(95, 0x01));
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(256);
+    for (size_t index = 0; index < 95; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_EditedAudioTailInsideMediaKeepsNativeDuration_001
+ * @tc.desc: Verify an AAC tail still inside the raw media (rawTailDuration > 0) keeps the native
+ *           st->duration - dts value instead of the stts delta or the probed AAC frame duration,
+ *           matching FFmpeg mov_finalize_packet (compute_pkt_fields only backfills duration <= 0).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_EditedAudioTailInsideMediaKeepsNativeDuration_001,
+    TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 48000;
+    constexpr int32_t testSampleCount = 501;
+    constexpr int64_t testFrameTicks = 1024;
+    constexpr int64_t testEmptyEditTicks = 1016;
+    constexpr int64_t testRawTotalDuration = testEmptyEditTicks +
+        static_cast<int64_t>(testSampleCount - 1) * testFrameTicks + 16;
+    constexpr int64_t expectedFrameUs = 21333;
+    constexpr int64_t expectedTailUs = 333;
+    std::vector<uint32_t> sampleSizes(testSampleCount, 1);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareAacTailTestTrack(plugin, sampleSizes, testTimeScale, testRawTotalDuration,
+        testFrameTicks, testFrameTicks, true, testEmptyEditTicks, testRawTotalDuration);
+    ASSERT_NE(track, nullptr);
+    plugin.dataSource_ = CreateDataSourceForBytes(std::vector<uint8_t>(testSampleCount, 0x01));
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(256);
+    for (size_t index = 0; index + 1 < testSampleCount; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+    ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, expectedTailUs);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcSpsFrameRateFromAvcConfig_001
+ * @tc.desc: Verify avcC SPS timing_info parsing yields the FFmpeg codec frame rate.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcSpsFrameRateFromAvcConfig_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> sps25Fps = {0x67, 0x42, 0x00, 0x1E, 0xF4, 0x0A, 0x0F, 0xD0,
+        0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x19, 0x20};
+    const std::vector<uint8_t> spsNoTiming = {0x67, 0x42, 0x00, 0x1E, 0xF4, 0x0A, 0x0F, 0xD0, 0x00};
+    const std::vector<uint8_t> spsBogusRate = {0x67, 0x42, 0x00, 0x1E, 0xF4, 0x0A, 0x0F, 0xD0,
+        0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0xAF, 0xC8, 0x40, 0x00};
+    const std::vector<uint8_t> spsAvccAacMp3 = {0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9, 0x40, 0xB4,
+        0x3D, 0xA1, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x78, 0x0F, 0x18,
+        0x31, 0x96, 0x00};
+    const std::vector<uint8_t> spsDenis = {0x67, 0x4D, 0x40, 0x28, 0xEC, 0xA0, 0x58, 0x09,
+        0x36, 0x08, 0xD4, 0x14, 0x04, 0x19, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x02, 0xBF,
+        0x20, 0x0F, 0x18, 0x31, 0x96, 0x00};
+    AvcParserImpl parser;
+    uint32_t frameRateNum = 0;
+    uint32_t frameRateDen = 0;
+
+    auto config = BuildAvcCTestConfig(sps25Fps);
+    ASSERT_TRUE(parser.ParseSpsFrameRateFromAvcConfig(
+        config.data(), static_cast<int32_t>(config.size()), frameRateNum, frameRateDen));
+    EXPECT_EQ(frameRateNum, 25U);
+    EXPECT_EQ(frameRateDen, 1U);
+
+    config = BuildAvcCTestConfig(spsNoTiming);
+    EXPECT_FALSE(parser.ParseSpsFrameRateFromAvcConfig(
+        config.data(), static_cast<int32_t>(config.size()), frameRateNum, frameRateDen));
+
+    config = BuildAvcCTestConfig(spsBogusRate);
+    ASSERT_TRUE(parser.ParseSpsFrameRateFromAvcConfig(
+        config.data(), static_cast<int32_t>(config.size()), frameRateNum, frameRateDen));
+    EXPECT_EQ(frameRateNum, 45000U);
+    EXPECT_EQ(frameRateDen, 1U);
+
+    config = BuildAvcCTestConfig(spsAvccAacMp3);
+    ASSERT_TRUE(parser.ParseSpsFrameRateFromAvcConfig(
+        config.data(), static_cast<int32_t>(config.size()), frameRateNum, frameRateDen));
+    EXPECT_EQ(frameRateNum, 60U);
+    EXPECT_EQ(frameRateDen, 1U);
+
+    config = BuildAvcCTestConfig(spsDenis);
+    ASSERT_TRUE(parser.ParseSpsFrameRateFromAvcConfig(
+        config.data(), static_cast<int32_t>(config.size()), frameRateNum, frameRateDen));
+    EXPECT_EQ(frameRateNum, 90000U);
+    EXPECT_EQ(frameRateDen, 1U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcParserDimensionsOverrideContainer_001
+ * @tc.desc: Verify SPS dimensions overwrite valid container dimensions like FFmpeg probing.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParserDimensionsOverrideContainer_001,
+    TestSize.Level1)
+{
+    constexpr uint32_t trackId = 0;
+    constexpr int32_t containerWidth = 2176;
+    constexpr int32_t containerHeight = 2901;
+    MPEG4DemuxerPlugin plugin(MPEG4_PLUGIN_NAME);
+    plugin.streamParsers_ = std::make_shared<MultiStreamParserManager>();
+    ASSERT_NE(plugin.streamParsers_, nullptr);
+    ASSERT_EQ(plugin.streamParsers_->Create(trackId, VideoStreamType::AVC), Status::OK);
+
+    auto config = H264_REORDER_TWO_AVCC_FIXTURE;
+    ASSERT_TRUE(plugin.streamParsers_->ConvertExtraDataToAnnexb(
+        trackId, config.data(), static_cast<int32_t>(config.size())));
+    Plugins::MPEG4::MPEG4AtomParser::Track track;
+    track.trackIndex = trackId;
+    int32_t spsWidth = static_cast<int32_t>(plugin.streamParsers_->GetPicWidInLumaSamples(trackId));
+    int32_t spsHeight = static_cast<int32_t>(plugin.streamParsers_->GetPicHetInLumaSamples(trackId));
+    ASSERT_GT(spsWidth, 0);
+    ASSERT_GT(spsHeight, 0);
+
+    Meta format;
+    format.Set<Tag::VIDEO_WIDTH>(containerWidth);
+    format.Set<Tag::VIDEO_HEIGHT>(containerHeight);
+    plugin.ParseAVCMetadataInfo(track, format);
+    int32_t width = 0;
+    int32_t height = 0;
+    ASSERT_TRUE(format.Get<Tag::VIDEO_WIDTH>(width));
+    ASSERT_TRUE(format.Get<Tag::VIDEO_HEIGHT>(height));
+    EXPECT_EQ(width, spsWidth);
+    EXPECT_EQ(height, spsHeight);
+
+    Meta missingHeightFormat;
+    missingHeightFormat.Set<Tag::VIDEO_WIDTH>(containerWidth);
+    plugin.ParseAVCMetadataInfo(track, missingHeightFormat);
+    ASSERT_TRUE(missingHeightFormat.Get<Tag::VIDEO_WIDTH>(width));
+    ASSERT_TRUE(missingHeightFormat.Get<Tag::VIDEO_HEIGHT>(height));
+    EXPECT_EQ(width, spsWidth);
+    EXPECT_EQ(height, spsHeight);
+
+    Meta zeroWidthFormat;
+    zeroWidthFormat.Set<Tag::VIDEO_WIDTH>(0);
+    zeroWidthFormat.Set<Tag::VIDEO_HEIGHT>(containerHeight);
+    plugin.ParseAVCMetadataInfo(track, zeroWidthFormat);
+    ASSERT_TRUE(zeroWidthFormat.Get<Tag::VIDEO_WIDTH>(width));
+    ASSERT_TRUE(zeroWidthFormat.Get<Tag::VIDEO_HEIGHT>(height));
+    EXPECT_EQ(width, spsWidth);
+    EXPECT_EQ(height, spsHeight);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcParserKeepContainerDimensions_001
+ * @tc.desc: Verify FFmpeg init_dimensions rule keeps container dims when the SPS frame has
+ *           no top/left crop and the container dims fit the SPS cropped frame on the 16-px grid.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParserKeepContainerDimensions_001, TestSize.Level1)
+{
+    constexpr uint32_t trackId = 0;
+    constexpr int32_t containerWidth = 2176;
+    constexpr int32_t containerHeight = 2901;
+    MPEG4DemuxerPlugin plugin(MPEG4_PLUGIN_NAME);
+    plugin.streamParsers_ = std::make_shared<MultiStreamParserManager>();
+    ASSERT_NE(plugin.streamParsers_, nullptr);
+    ASSERT_EQ(plugin.streamParsers_->Create(trackId, VideoStreamType::AVC), Status::OK);
+
+    auto config = H264_ODDHEIGHT_CROP_AVCC_FIXTURE;
+    ASSERT_TRUE(plugin.streamParsers_->ConvertExtraDataToAnnexb(
+        trackId, config.data(), static_cast<int32_t>(config.size())));
+    Plugins::MPEG4::MPEG4AtomParser::Track track;
+    track.trackIndex = trackId;
+    int32_t spsWidth = static_cast<int32_t>(plugin.streamParsers_->GetPicWidInLumaSamples(trackId));
+    int32_t spsHeight = static_cast<int32_t>(plugin.streamParsers_->GetPicHetInLumaSamples(trackId));
+    ASSERT_GT(spsWidth, 0);
+    ASSERT_GT(spsHeight, 0);
+    EXPECT_EQ(plugin.streamParsers_->GetSpsCropLeftOffset(trackId), 0U);
+    EXPECT_EQ(plugin.streamParsers_->GetSpsCropTopOffset(trackId), 0U);
+
+    Meta format;
+    format.Set<Tag::VIDEO_WIDTH>(containerWidth);
+    format.Set<Tag::VIDEO_HEIGHT>(containerHeight);
+    plugin.ParseAVCMetadataInfo(track, format);
+    int32_t width = 0;
+    int32_t height = 0;
+    ASSERT_TRUE(format.Get<Tag::VIDEO_WIDTH>(width));
+    ASSERT_TRUE(format.Get<Tag::VIDEO_HEIGHT>(height));
+    EXPECT_EQ(width, containerWidth);
+    EXPECT_EQ(height, containerHeight);
+
+    Meta misalignedFormat;
+    misalignedFormat.Set<Tag::VIDEO_WIDTH>(1280);
+    misalignedFormat.Set<Tag::VIDEO_HEIGHT>(720);
+    plugin.ParseAVCMetadataInfo(track, misalignedFormat);
+    ASSERT_TRUE(misalignedFormat.Get<Tag::VIDEO_WIDTH>(width));
+    ASSERT_TRUE(misalignedFormat.Get<Tag::VIDEO_HEIGHT>(height));
+    EXPECT_EQ(width, spsWidth);
+    EXPECT_EQ(height, spsHeight);
+
+    Meta oversizedFormat;
+    oversizedFormat.Set<Tag::VIDEO_WIDTH>(containerWidth);
+    oversizedFormat.Set<Tag::VIDEO_HEIGHT>(2910);
+    plugin.ParseAVCMetadataInfo(track, oversizedFormat);
+    ASSERT_TRUE(oversizedFormat.Get<Tag::VIDEO_WIDTH>(width));
+    ASSERT_TRUE(oversizedFormat.Get<Tag::VIDEO_HEIGHT>(height));
+    EXPECT_EQ(width, spsWidth);
+    EXPECT_EQ(height, spsHeight);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CttsSpsFrameRatePacketDuration_001
+ * @tc.desc: Verify ctts video packets derive duration from the SPS frame rate and keep 0 for bogus rates.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CttsSpsFrameRatePacketDuration_001, TestSize.Level1)
+{
+    constexpr int64_t expectedPlausibleDurationUs = 40000;
+    constexpr int64_t bogusRateDurationUs = 0;
+    const std::vector<uint8_t> sampleData = {0x00, 0x01};
+    auto readFirstDuration = [sampleData](bool frameRateParsed, uint32_t frameRateNum,
+        uint32_t frameRateDen) -> int64_t {
+        Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+        auto track = PrepareVideoCttsTestTrack(plugin, sampleData);
+        if (track == nullptr) {
+            return INT64_MIN;
+        }
+        if (frameRateParsed) {
+            track->codecFrameRateParsed = true;
+            track->codecFrameRateNum = frameRateNum;
+            track->codecFrameRateDen = frameRateDen;
+        }
+        plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+        if (plugin.dataSource_ == nullptr) {
+            return INT64_MIN;
+        }
+        AVBufferWrapper output(VIDEO_DURATION_READ_BUFFER_SIZE);
+        if (plugin.ReadSample(0, output.mediaAVBuffer) != Status::OK) {
+            return INT64_MIN;
+        }
+        EXPECT_EQ(output.mediaAVBuffer->pts_, 0);
+        EXPECT_EQ(output.mediaAVBuffer->dts_, 0);
+        return output.mediaAVBuffer->duration_;
+    };
+
+    // time_scale / (2 * num_units_in_tick) = 90000/3600 -> 25/1, plausible -> 40 ms.
+    EXPECT_EQ(readFirstDuration(true, 25, 1), expectedPlausibleDurationUs);
+    // Bogus rate like HandBrake 90000/1 fails the plausibility check and keeps duration 0.
+    EXPECT_EQ(readFirstDuration(true, 45000, 1), bogusRateDurationUs);
+    // Without parsed SPS timing the nominal stts delta (3600 ticks at 90 kHz) is used.
+    EXPECT_EQ(readFirstDuration(false, 0, 0), expectedPlausibleDurationUs);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoRFrameRatePacketDurationCtts_001
+ * @tc.desc: Verify ctts H.264/HEVC packets derive duration from the estimated r_frame_rate
+ *           (FFmpeg compute_frame_duration branch 1) instead of the nominal stts delta.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoRFrameRatePacketDurationCtts_001, TestSize.Level1)
+{
+    constexpr uint32_t testSttsDelta = 3600;
+    const std::vector<uint8_t> sampleData = {0x00, 0x01};
+    auto readFirstDuration = [sampleData](const std::string& mime, int32_t timeScale,
+        bool rateParsed, uint32_t rateNum, uint32_t rateDen) -> int64_t {
+        Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+        VideoDurationTrackConfig config {sampleData, mime,
+            {{static_cast<uint32_t>(sampleData.size()), testSttsDelta}}, true, timeScale};
+        auto track = PrepareVideoDurationTestTrack(plugin, config);
+        if (track == nullptr) {
+            return INT64_MIN;
+        }
+        if (rateParsed) {
+            track->rFrameRateParsed = true;
+            track->rFrameRateNum = rateNum;
+            track->rFrameRateDen = rateDen;
+        }
+        plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+        if (plugin.dataSource_ == nullptr) {
+            return INT64_MIN;
+        }
+        AVBufferWrapper output(VIDEO_DURATION_READ_BUFFER_SIZE);
+        if (plugin.ReadSample(0, output.mediaAVBuffer) != Status::OK) {
+            return INT64_MIN;
+        }
+        EXPECT_EQ(output.mediaAVBuffer->pts_, 0);
+        EXPECT_EQ(output.mediaAVBuffer->dts_, 0);
+        return output.mediaAVBuffer->duration_;
+    };
+
+    // 90 kHz / (355/12) rounded down to stream ticks: 3042 ticks -> 33800 us (line61 mode).
+    EXPECT_EQ(readFirstDuration(MimeType::VIDEO_HEVC, 90000, true, 355, 12), 33800);
+    // 90 kHz / (24000/1001): 3753 ticks -> 41700 us (bsover mode).
+    EXPECT_EQ(readFirstDuration(MimeType::VIDEO_HEVC, 90000, true, 24000, 1001), 41700);
+    // 90 kHz / (48000/1001): 1876 ticks -> 20844 us (H265 broken stts mode).
+    EXPECT_EQ(readFirstDuration(MimeType::VIDEO_HEVC, 90000, true, 48000, 1001), 20844);
+    // 15360 / (30/1): 512 ticks -> 33333 us (AVC_high mode).
+    EXPECT_EQ(readFirstDuration(MimeType::VIDEO_AVC, 15360, true, 30, 1), 33333);
+    // Without an estimated rate the nominal stts delta (3600 ticks at 90 kHz) is kept.
+    EXPECT_EQ(readFirstDuration(MimeType::VIDEO_HEVC, 90000, false, 0, 0), 40000);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoRFrameRatePacketDurationNoCtts_001
+ * @tc.desc: Verify zero-dts video packets (broken edit list like line61/line77) derive duration
+ *           from r_frame_rate while packets with a valid stts step keep the stts delta.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoRFrameRatePacketDurationNoCtts_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> sampleData = {0x00, 0x01, 0x02};
+
+    // AVC: first two samples share dts 0 (zeroed timeline), so the first packet uses the
+    // r_frame_rate fallback (3042 ticks -> 33800 us) and the second keeps the stts delta 3040.
+    EXPECT_EQ(ReadDurationsWithRFrameRate(sampleData, MimeType::VIDEO_AVC, {{1, 0}, {2, 3040}}, 355, 12),
+        std::vector<int64_t>({33800, 33777, 33777}));
+    // HEVC: same zero-dts pattern with r_frame_rate 89/3 (3033 ticks -> 33700 us).
+    EXPECT_EQ(ReadDurationsWithRFrameRate(sampleData, MimeType::VIDEO_HEVC, {{1, 0}, {2, 3031}}, 89, 3),
+        std::vector<int64_t>({33700, 33677, 33677}));
+}
+
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoTailStreamEndKeepsZeroDuration_001
+ * @tc.desc: Verify a video tail whose dts equals the stream end keeps duration 0 when the SPS
+ *           codec framerate is bogus (FFmpeg compute_frame_duration branch 4 fails), instead of
+ *           reusing the nominal STTS spacing.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoTailStreamEndKeepsZeroDuration_001,
+    TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 1000000;
+    constexpr int64_t testFrameTicks = 19330;
+    constexpr int64_t expectedFrameUs = 19330;
+    const std::vector<uint8_t> sampleData(5, 0x01);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    VideoDurationTrackConfig config {sampleData, MimeType::VIDEO_AVC,
+        {{4, testFrameTicks}, {1, 0}}, false, testTimeScale};
+    auto track = PrepareVideoDurationTestTrack(plugin, config);
+    ASSERT_NE(track, nullptr);
+    // mdhd duration equals the STTS total: the tail dts hits the stream end exactly.
+    track->duration = 4 * testFrameTicks;
+    // HandBrake-style SPS timing (1000000/1) fails the plausibility check, so FFmpeg keeps 0.
+    track->codecFrameRateParsed = true;
+    track->codecFrameRateNum = 1000000;
+    track->codecFrameRateDen = 1;
+    plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(VIDEO_DURATION_READ_BUFFER_SIZE);
+    for (size_t index = 0; index < 4; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+    ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(output.mediaAVBuffer->duration_, 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoTailPlausibleSpsKeepsNominalSpacing_001
+ * @tc.desc: Verify a video tail at the stream end with a plausible SPS codec framerate keeps the
+ *           nominal STTS spacing, matching FFmpeg compute_frame_duration (r_frame_rate / codec
+ *           framerate equals the stream spacing for constant-rate tracks, with the H.264 parser
+ *           repeat_pict quirk also yielding the spacing).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoTailPlausibleSpsKeepsNominalSpacing_001,
+    TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 90000;
+    constexpr int64_t testFrameTicks = 1500;
+    constexpr int64_t expectedFrameUs = 16666;
+    const std::vector<uint8_t> sampleData(5, 0x01);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    VideoDurationTrackConfig config {sampleData, MimeType::VIDEO_AVC,
+        {{4, testFrameTicks}, {1, 0}}, false, testTimeScale};
+    auto track = PrepareVideoDurationTestTrack(plugin, config);
+    ASSERT_NE(track, nullptr);
+    // mdhd duration equals the STTS total: the tail dts hits the stream end exactly.
+    track->duration = 4 * testFrameTicks;
+    // Plausible SPS timing (60/1) does not block the backfill, so the nominal spacing applies.
+    track->codecFrameRateParsed = true;
+    track->codecFrameRateNum = 60;
+    track->codecFrameRateDen = 1;
+    plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(VIDEO_DURATION_READ_BUFFER_SIZE);
+    for (size_t index = 0; index < 5; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AuxVideoTailKeepsNominalSpacing_001
+ * @tc.desc: Verify an auxiliary video track tail at the stream end keeps the nominal STTS spacing
+ *           (FFmpeg estimates r_frame_rate for auxiliary video streams too; the mpeg4 demuxer has
+ *           no per-track rate for auxiliary tracks, so the spacing backfill applies).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AuxVideoTailKeepsNominalSpacing_001,
+    TestSize.Level1)
+{
+    constexpr int32_t testTimeScale = 90000;
+    constexpr int64_t testFrameTicks = 3000;
+    constexpr int64_t expectedFrameUs = 33333;
+    const std::vector<uint8_t> sampleData(5, 0x01);
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    VideoDurationTrackConfig config {sampleData, MimeType::VIDEO_HEVC,
+        {{4, testFrameTicks}, {1, 0}}, false, testTimeScale};
+    auto track = PrepareVideoDurationTestTrack(plugin, config);
+    ASSERT_NE(track, nullptr);
+    track->codecParms.trackType = Plugins::MPEG4::AUXILIARY_TYPE;
+    // mdhd duration equals the STTS total: the tail dts hits the stream end exactly.
+    track->duration = 4 * testFrameTicks;
+    plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+    AVBufferWrapper output(VIDEO_DURATION_READ_BUFFER_SIZE);
+    for (size_t index = 0; index < 5; ++index) {
+        ASSERT_EQ(plugin.ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ(output.mediaAVBuffer->duration_, expectedFrameUs) << "sample " << index;
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_RFrameRateEstimateFromStts_001
+ * @tc.desc: Verify r_frame_rate is estimated from the first 100 raw stts timestamps exactly like
+ *           FFmpeg ff_rfps_calculate for H.264/HEVC tracks (gcd and standard-rate branches).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_RFrameRateEstimateFromStts_001, TestSize.Level1)
+{
+    // line61 HEVC audio-shifted pattern: 355/12 @ 90 kHz.
+    auto track0 = BuildRFrameRateTestTrack(MimeType::VIDEO_HEVC, 90000, RFPS_LINE61_STTS);
+    // line77 HEVC zeroed-timeline pattern: 89/3 @ 90 kHz.
+    auto track1 = BuildRFrameRateTestTrack(MimeType::VIDEO_HEVC, 90000, BuildLine77Stts());
+    // H265_Main_L4 broken stts (1-tick runs) pattern: 48000/1001 @ 90 kHz.
+    auto track2 = BuildRFrameRateTestTrack(MimeType::VIDEO_HEVC, 90000, RFPS_H265_L4_STTS);
+    // AVC_high uniform 30 fps @ 15360: 30/1.
+    auto track3 = BuildRFrameRateTestTrack(MimeType::VIDEO_AVC, 15360, RFPS_AVC_HIGH_STTS);
+    ASSERT_NE(track0, nullptr);
+    ASSERT_NE(track1, nullptr);
+    ASSERT_NE(track2, nullptr);
+    ASSERT_NE(track3, nullptr);
+    track0->next = track1;
+    track1->next = track2;
+    track2->next = track3;
+
+    auto parser = std::make_shared<Plugins::MPEG4::MPEG4AtomParser>();
+    ASSERT_NE(parser, nullptr);
+    parser->firstTrack_ = track0;
+    parser->lastTrack_ = track3;
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    plugin.InitBaseInfoByAtomParser(parser);
+
+    EXPECT_TRUE(track0->rFrameRateParsed);
+    EXPECT_EQ(track0->rFrameRateNum, 355);
+    EXPECT_EQ(track0->rFrameRateDen, 12);
+    EXPECT_TRUE(track1->rFrameRateParsed);
+    EXPECT_EQ(track1->rFrameRateNum, 89);
+    EXPECT_EQ(track1->rFrameRateDen, 3);
+    EXPECT_TRUE(track2->rFrameRateParsed);
+    EXPECT_EQ(track2->rFrameRateNum, 48000);
+    EXPECT_EQ(track2->rFrameRateDen, 1001);
+    EXPECT_TRUE(track3->rFrameRateParsed);
+    EXPECT_EQ(track3->rFrameRateNum, 30);
+    EXPECT_EQ(track3->rFrameRateDen, 1);
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_SeekToStart_ResetEosState_001
  * @tc.desc: Verify SeekToStart resets async EOS state even when sample index is already zero.
  * @tc.type: FUNC
@@ -3649,6 +5505,49 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StpsPartialSync_001, Tes
     ASSERT_EQ(helper.SetPartialSyncSampleParams(0, stps.size()), Status::OK);
     EXPECT_FALSE(helper.emptyStss_);
     EXPECT_EQ(helper.GetSyncSamplesIndexFromStssEntry(), std::vector<uint32_t>({0, 60}));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_EmptyStssAudioAllSync_001
+ * @tc.desc: Verify an empty stss marks every sample of an audio/aux-audio track as sync (FFmpeg
+ *           mov_read_stss keyframe_absent + mov_build_index need_parse_audio_info), while other
+ *           tracks keep only the first sample.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_EmptyStssAudioAllSync_001, TestSize.Level1)
+{
+    constexpr uint32_t testSampleCount = 4;
+    auto audioHelper = BuildEmptyStssSyncTestHelper(Plugins::MPEG4::AUDIO_TYPE, MimeType::AUDIO_AAC);
+    ASSERT_NE(audioHelper, nullptr);
+    ASSERT_EQ(audioHelper->FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(audioHelper->EnsureDenseIndex(), Status::OK);
+    ASSERT_EQ(audioHelper->GetSampleCount(), testSampleCount);
+    for (uint32_t index = 0; index < testSampleCount; ++index) {
+        EXPECT_TRUE(audioHelper->IsSyncSample(index));
+    }
+    auto auxAudioHelper = BuildEmptyStssSyncTestHelper(Plugins::MPEG4::AUXILIARY_TYPE, MimeType::AUDIO_AAC);
+    ASSERT_NE(auxAudioHelper, nullptr);
+    ASSERT_EQ(auxAudioHelper->FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(auxAudioHelper->EnsureDenseIndex(), Status::OK);
+    for (uint32_t index = 0; index < testSampleCount; ++index) {
+        EXPECT_TRUE(auxAudioHelper->IsSyncSample(index));
+    }
+    auto videoHelper = BuildEmptyStssSyncTestHelper(Plugins::MPEG4::VIDEO_TYPE, MimeType::VIDEO_AVC);
+    ASSERT_NE(videoHelper, nullptr);
+    ASSERT_EQ(videoHelper->FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(videoHelper->EnsureDenseIndex(), Status::OK);
+    EXPECT_TRUE(videoHelper->IsSyncSample(0));
+    for (uint32_t index = 1; index < testSampleCount; ++index) {
+        EXPECT_FALSE(videoHelper->IsSyncSample(index));
+    }
+    auto videoAudioMimeHelper = BuildEmptyStssSyncTestHelper(Plugins::MPEG4::VIDEO_TYPE, MimeType::AUDIO_AAC);
+    ASSERT_NE(videoAudioMimeHelper, nullptr);
+    ASSERT_EQ(videoAudioMimeHelper->FinalizeSampleTables(), Status::OK);
+    ASSERT_EQ(videoAudioMimeHelper->EnsureDenseIndex(), Status::OK);
+    EXPECT_TRUE(videoAudioMimeHelper->IsSyncSample(0));
+    for (uint32_t index = 1; index < testSampleCount; ++index) {
+        EXPECT_FALSE(videoAudioMimeHelper->IsSyncSample(index));
+    }
 }
 
 /**
@@ -4051,6 +5950,57 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetReadTimeoutForInit_Ti
     ASSERT_EQ(plugin->SetReadTimeoutForInitSeek(100), Status::OK);
     EXPECT_NE(plugin->SetDataSource(dataSource), Status::OK);
     close(fd);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetDataSource_ZeroCountSttsUlawUnsupported_001
+ * @tc.desc: A moov whose stts carries sampleCount==0 must not fail at the stts table; parsing
+ *           continues to the sample entry where the unsupported 'ulaw' codec surfaces
+ *           ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT so the plugin manager falls back to ffmpeg.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetDataSource_ZeroCountSttsUlawUnsupported_001,
+    TestSize.Level1)
+{
+    auto dataSource = CreateDataSourceForBytes(BuildMinimalMp4WithZeroCountSttsAndUlaw());
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    EXPECT_EQ(plugin->SetDataSource(dataSource), Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParseHeader_TrailingBytesLessThanAtomHeader_001
+ * @tc.desc: A seekable mp4 with fewer than 8 trailing bytes (e.g. "末尾多7个无效字节.mp4") must
+ *           init successfully: FFmpeg stops at EOF when a full atom header cannot be read and
+ *           keeps the parsed moov, so mpeg4 must not fail the whole init with ERROR_INVALID_DATA.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseHeader_TrailingBytesLessThanAtomHeader_001,
+    TestSize.Level1)
+{
+    for (size_t trailingBytes = 0; trailingBytes < MP4_ATOM_HEADER_SIZE; ++trailingBytes) {
+        AtomParserTestContext context(BuildMinimalMp4WithTrailingBytes(trailingBytes));
+        EXPECT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+            Plugins::DemuxerMode::FULL_PARSE), Status::OK) << "trailingBytes=" << trailingBytes;
+        EXPECT_TRUE(context.parser.moovFound_) << "trailingBytes=" << trailingBytes;
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParseHeader_TrailingAtomHeaderExceedsSource_001
+ * @tc.desc: A full 8-byte atom header remains but its declared size exceeds the source: this is a
+ *           genuinely truncated file and must fail init instead of being tolerated like trailing
+ *           garbage bytes that cannot form an atom header.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseHeader_TrailingAtomHeaderExceedsSource_001,
+    TestSize.Level1)
+{
+    auto file = BuildMinimalMp4WithTrailingBytes(0);
+    auto truncatedHeader = BuildAtomHeader(MP4_ATOM_HEADER_SIZE, Plugins::MPEG4::FourccType("xxxx"), false);
+    file.insert(file.end(), truncatedHeader.begin(), truncatedHeader.end());
+    AtomParserTestContext context(file);
+    EXPECT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::ERROR_INVALID_DATA);
 }
 
 /**
@@ -4806,6 +6756,1084 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPsConfig_001, TestSiz
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_AacSyncExtensionSbr_001
+ * @tc.desc: Verify an AAC_LC ASC with an 0x2B7 sync extension reports SBR sample rate and
+ *           doubled samples per frame, matching ffmpeg ff_mpeg4audio_get_config_gb.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacSyncExtensionSbr_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    ASSERT_NE(track, nullptr);
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    ASSERT_NE(track->sampleHelper, nullptr);
+    parser.lastTrack_ = track;
+    parser.mediaInfo_.tracks.resize(1);
+
+    uint32_t sampleRate = 0;
+    uint32_t channels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.ParseAACConfig(AAC_TEST_SYNC_EXTENSION_SBR_CONFIG,
+        sizeof(AAC_TEST_SYNC_EXTENSION_SBR_CONFIG), sampleRate, channels, layout));
+    EXPECT_EQ(sampleRate, AAC_TEST_96KHZ_SAMPLE_RATE);
+    EXPECT_EQ(channels, static_cast<uint32_t>(AAC_TEST_CHANNEL_COUNT));
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, static_cast<int32_t>(AAC_TEST_96KHZ_SBR_SAMPLES_PER_FRAME));
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_SYNC_EXTENSION_SBR_CONFIG,
+        sizeof(AAC_TEST_SYNC_EXTENSION_SBR_CONFIG)));
+    int32_t parsedSampleRate = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(parsedSampleRate));
+    EXPECT_EQ(parsedSampleRate, static_cast<int32_t>(AAC_TEST_96KHZ_SAMPLE_RATE));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacPceConfig_001
+ * @tc.desc: Verify channelConfiguration zero uses a valid PCE channel count.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPceConfig_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    auto config = BuildAacPceSpecificConfig(false);
+    const std::vector<uint8_t> expected(AAC_TEST_PCE_CONFIG, AAC_TEST_PCE_CONFIG + sizeof(AAC_TEST_PCE_CONFIG));
+    ASSERT_EQ(config, expected);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(config.data(), config.size()));
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    int32_t sampleRate = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(outputChannels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(sampleRate, AAC_TEST_PCE_SAMPLE_RATE);
+    EXPECT_EQ(layout, AudioChannelLayout::CH_5POINT1);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacTruncatedPceFallback_001
+ * @tc.desc: Verify a truncated PCE preserves valid sample-entry channel metadata.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacTruncatedPceFallback_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    parser.mediaInfo_.tracks[0].Set<Tag::AUDIO_CHANNEL_COUNT>(AAC_TEST_PCE_CHANNEL_COUNT);
+    parser.mediaInfo_.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNELS>(AAC_TEST_PCE_CHANNEL_COUNT);
+    parser.mediaInfo_.tracks[0].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::CH_5POINT1);
+    parser.mediaInfo_.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::CH_5POINT1);
+    auto config = BuildAacPceSpecificConfig(true);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(config.data(), config.size()));
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(outputChannels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::CH_5POINT1);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacExplicitChannelConfigOverride_001
+ * @tc.desc: Verify an expressible ASC channel configuration overrides sample-entry metadata.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacExplicitChannelConfigOverride_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    parser.mediaInfo_.tracks[0].Set<Tag::AUDIO_CHANNEL_COUNT>(AAC_TEST_PCE_CHANNEL_COUNT);
+    parser.mediaInfo_.tracks[0].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::CH_5POINT1);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_EXPLICIT_STEREO_CONFIG,
+        sizeof(AAC_TEST_EXPLICIT_STEREO_CONFIG)));
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+    EXPECT_EQ(outputChannels, AAC_TEST_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacPceOddBackLayout_001
+ * @tc.desc: Verify an odd BACK channel count resolves through the position center
+ *           slot (BL/BR/BC), matching FFmpeg assign_channels.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPceOddBackLayout_001, TestSize.Level1)
+{
+    // FRONT: SCE,CPE -> 3 (FC,FL,FR); BACK: CPE,SCE -> 3 (BL,BR,BC). The combined
+    // mask FC|FL|FR|BL|BR|BC equals AudioChannelLayout::HEXAGONAL.
+    auto config = BuildAacPceConfigWithElements(2, 0, 2, {AAC_TEST_PCE_SINGLE_CHANNEL_ELEMENT,
+        AAC_TEST_PCE_CHANNEL_PAIR_ELEMENT}, {}, {AAC_TEST_PCE_CHANNEL_PAIR_ELEMENT,
+        AAC_TEST_PCE_SINGLE_CHANNEL_ELEMENT});
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(config.data(), config.size()));
+    int32_t channels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::HEXAGONAL);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacEldFrameLength_001
+ * @tc.desc: Verify ER-AAC-ELD frame length follows frameLengthFlag (480/512),
+ *           matching FFmpeg aac_decode_er_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacEldFrameLength_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_ELD_SHORT_FRAME_CONFIG,
+        sizeof(AAC_TEST_ELD_SHORT_FRAME_CONFIG)));
+    int32_t samplesPerFrame = 0;
+    int32_t sampleRate = 0;
+    int32_t channels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    EXPECT_EQ(samplesPerFrame, AAC_TEST_ELD_SHORT_SAMPLES_PER_FRAME);
+    EXPECT_EQ(sampleRate, AAC_TEST_PCE_SAMPLE_RATE);
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+
+    Plugins::MPEG4::MPEG4AtomParser longParser;
+    ASSERT_NE(PrepareAacConfigTestParser(longParser), nullptr);
+    ASSERT_TRUE(longParser.ParseAACSpecificConfig(AAC_TEST_ELD_LONG_FRAME_CONFIG,
+        sizeof(AAC_TEST_ELD_LONG_FRAME_CONFIG)));
+    ASSERT_TRUE(longParser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, AAC_TEST_ELD_LONG_SAMPLES_PER_FRAME);
+}
+
+namespace {
+// FFmpeg avformat_find_stream_info default probesize (options_table.h); the
+// demuxer keeps it for MP4, so AAC tracks beyond it are never probe-decoded.
+constexpr int64_t AAC_PROBE_TEST_FFMPEG_PROBE_SIZE = 5000000;
+constexpr uint32_t AAC_PROBE_TEST_VIDEO_TIMESCALE = 90000;
+constexpr uint32_t AAC_PROBE_TEST_AUDIO_TIMESCALE = 48000;
+constexpr uint32_t AAC_PROBE_TEST_AUDIO_DELTA = 1024;
+constexpr uint32_t AAC_PROBE_TEST_VIDEO_DELTA = 1;
+constexpr int32_t AAC_PROBE_TEST_AUDIO_SAMPLE_SIZE = 200;
+constexpr int32_t AAC_PROBE_TEST_SMALL_VIDEO_SAMPLE_SIZE = 100000;
+constexpr int32_t AAC_PROBE_TEST_LARGE_VIDEO_SAMPLE_SIZE = 2000000;
+constexpr int32_t AAC_PROBE_TEST_SAMPLES_PER_FRAME = 1024;
+constexpr uint32_t AAC_PROBE_TEST_TRACK_COUNT = 2;
+// bbcnews-original.mp4 video track: stts (159,0),(1,29),(2442,40) at a 1 kHz time base.
+// The FFmpeg probe reaches max_stream_analyze_duration (5 s) through the long zero-delta
+// run before the audio track is ever read, so the AAC frame size is not exported.
+constexpr uint32_t AAC_PROBE_TEST_R5_VIDEO_TIMESCALE = 1000;
+constexpr uint32_t AAC_PROBE_TEST_R5_VIDEO_SAMPLE_COUNT = 2602;
+constexpr int32_t AAC_PROBE_TEST_R5_VIDEO_SAMPLE_SIZE = 1000;
+constexpr int64_t AAC_PROBE_TEST_R5_AUDIO_OFFSET = 3000000;
+// ASC bytes with AOT=AAC-LC and samplingFrequencyIndex=4 (0x12 0x10), used by the
+// lightweight probe frame-structure check to pick the NUM_SWB table.
+constexpr uint8_t AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4[] = {0x12, 0x10};
+constexpr size_t AAC_PROBE_TEST_ASC_SIZE = 2;
+constexpr uint8_t AAC_PROBE_TEST_COMMON_WINDOW_BITS = 1;
+constexpr uint8_t AAC_PROBE_TEST_ICS_RESERVED_BITS = 1;
+constexpr uint8_t AAC_PROBE_TEST_WINDOW_SEQUENCE_BITS = 2;
+constexpr uint8_t AAC_PROBE_TEST_WINDOW_SHAPE_BITS = 1;
+constexpr uint8_t AAC_PROBE_TEST_MAX_SFB_BITS = 6;
+constexpr uint8_t AAC_PROBE_TEST_PREDICTOR_PRESENT_BITS = 1;
+constexpr uint8_t AAC_PROBE_TEST_MS_MASK_PRESENT_BITS = 2;
+constexpr uint8_t AAC_PROBE_TEST_GLOBAL_GAIN_BITS = 8;
+constexpr uint8_t AAC_PROBE_TEST_SECTION_TYPE_BITS = 4;
+constexpr uint8_t AAC_PROBE_TEST_BAND_INCR_BITS = 5;
+constexpr uint32_t AAC_PROBE_TEST_MAX_SFB = 1;
+constexpr uint32_t AAC_PROBE_TEST_INVALID_MAX_SFB = 50;
+constexpr uint32_t AAC_PROBE_TEST_SECTION_TYPE = 1;
+constexpr uint32_t AAC_PROBE_TEST_BAND_INCR = 1;
+// EIGHT_SHORT_SEQUENCE = 2 in FFmpeg's enum WindowSequence (aac.h).
+constexpr uint8_t AAC_PROBE_TEST_SHORT_WINDOW_SEQUENCE = 2;
+constexpr uint8_t AAC_PROBE_TEST_MAX_SFB_SHORT_BITS = 4;
+constexpr uint32_t AAC_PROBE_TEST_SHORT_MAX_SFB = 10;
+constexpr uint8_t AAC_PROBE_TEST_GROUPING_BITS = 7;
+constexpr uint32_t AAC_PROBE_TEST_WINDOW_GROUP_COUNT = 2;
+constexpr uint8_t AAC_PROBE_TEST_MS_MASK_BITS = AAC_PROBE_TEST_WINDOW_GROUP_COUNT *
+    AAC_PROBE_TEST_SHORT_MAX_SFB;
+constexpr uint8_t AAC_PROBE_TEST_BAND_INCR_SHORT_BITS = 3;
+constexpr uint32_t AAC_PROBE_TEST_MAX_SHORT_INCR = 7;
+constexpr uint32_t AAC_PROBE_TEST_FINAL_SHORT_INCR = 3;
+// scale_factor_grouping 0111111: the first (MSB) zero opens the second window group and
+// the six set bits extend it, so FFmpeg decode_ics_info counts two window groups.
+constexpr uint32_t AAC_PROBE_TEST_GROUP_EXTEND_MASK = 0x3F;
+// DSE/PCE/CCE element payloads mirroring the parser-side probe checks (ISO/IEC 14496-3
+// table 4.x): the DSE count escape 255 -> +8 bits, and band type 12 that FFmpeg
+// decode_band_types rejects ("invalid band type").
+constexpr uint32_t AAC_PROBE_TEST_DSE_PAYLOAD_COUNT = 1;
+constexpr uint32_t AAC_PROBE_TEST_DSE_COUNT_ESCAPE = 255;
+constexpr uint32_t AAC_PROBE_TEST_DSE_ESCAPE_ADD_COUNT = 2;
+constexpr uint32_t AAC_PROBE_TEST_DSE_TRUNCATED_COUNT = 8;
+constexpr uint32_t AAC_PROBE_TEST_DSE_TRUNCATED_PAYLOAD_BYTES = 4;
+constexpr uint32_t AAC_PROBE_TEST_PCE_FRONT_COUNT = 1;
+constexpr uint32_t AAC_PROBE_TEST_PCE_BACK_COUNT = 1;
+constexpr uint32_t AAC_PROBE_TEST_PREDICTOR_PRESENT = 1;
+constexpr uint32_t AAC_PROBE_TEST_INVALID_SECTION_TYPE = 12;
+// Parser-side AAC_MAX_FRAME_VALIDATE_SIZE (16 KiB): a raw-data block beyond this cap is
+// rejected before any read so a corrupt stsz cannot force a multi-MB probe allocation.
+constexpr int32_t AAC_PROBE_TEST_OVERSIZE_SAMPLE_SIZE = 16 * 1024 + 1;
+
+std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper> BuildProbeTestSampleHelper(
+    Plugins::MPEG4::TrackType trackType, const std::vector<int32_t>& sampleSizes,
+    uint32_t sttsDelta, int64_t baseOffset)
+{
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (helper == nullptr) {
+        return nullptr;
+    }
+    const uint32_t sampleCount = static_cast<uint32_t>(sampleSizes.size());
+    helper->trackType_ = trackType;
+    helper->sttsEntry_ = {{sampleCount, sttsDelta}};
+    helper->stscEntry_ = {{0, sampleCount, 1}};
+    helper->sampleSizes_ = sampleSizes;
+    helper->sampleSizeCount_ = sampleCount;
+    helper->chunkOffsets_ = {baseOffset};
+    if (helper->FinalizeSampleTables() != Status::OK) {
+        return nullptr;
+    }
+    return helper;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper> BuildProbeTestSampleHelperWithStts(
+    Plugins::MPEG4::TrackType trackType, const std::vector<int32_t>& sampleSizes,
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry>& sttsEntries,
+    int64_t baseOffset)
+{
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (helper == nullptr) {
+        return nullptr;
+    }
+    const uint32_t sampleCount = static_cast<uint32_t>(sampleSizes.size());
+    helper->trackType_ = trackType;
+    helper->sttsEntry_ = sttsEntries;
+    helper->stscEntry_ = {{0, sampleCount, 1}};
+    helper->sampleSizes_ = sampleSizes;
+    helper->sampleSizeCount_ = sampleCount;
+    helper->chunkOffsets_ = {baseOffset};
+    if (helper->FinalizeSampleTables() != Status::OK) {
+        return nullptr;
+    }
+    return helper;
+}
+
+std::vector<uint8_t> PackAacTestBits(const std::vector<uint8_t>& bits)
+{
+    std::vector<uint8_t> data((bits.size() + AAC_TEST_BITS_PER_BYTE - 1) / AAC_TEST_BITS_PER_BYTE, 0);
+    for (size_t index = 0; index < bits.size(); ++index) {
+        data[index / AAC_TEST_BITS_PER_BYTE] |= static_cast<uint8_t>(
+            bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
+    }
+    return data;
+}
+
+// Shared CPE core used by the probe frame builders: common_window=1 long window with
+// max_sfb/predictor/section type passed by the caller, ms_mask absent, one band section.
+void AppendAacProbeCpeBits(std::vector<uint8_t>& bits, uint32_t maxSfb, uint32_t predictorPresent,
+    uint32_t sectionType)
+{
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_CPE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 1, AAC_PROBE_TEST_COMMON_WINDOW_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_ICS_RESERVED_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_WINDOW_SEQUENCE_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_WINDOW_SHAPE_BITS);
+    AppendAacTestBits(bits, maxSfb, AAC_PROBE_TEST_MAX_SFB_BITS);
+    AppendAacTestBits(bits, predictorPresent, AAC_PROBE_TEST_PREDICTOR_PRESENT_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_MS_MASK_PRESENT_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_GLOBAL_GAIN_BITS);
+    AppendAacTestBits(bits, sectionType, AAC_PROBE_TEST_SECTION_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_BAND_INCR, AAC_PROBE_TEST_BAND_INCR_BITS);
+}
+
+std::vector<uint8_t> BuildAacProbeCpeFrame(uint32_t maxSfb, uint32_t predictorPresent, uint32_t sectionType)
+{
+    std::vector<uint8_t> bits;
+    AppendAacProbeCpeBits(bits, maxSfb, predictorPresent, sectionType);
+    return PackAacTestBits(bits);
+}
+
+// A single CPE with a shared ICS window: element type/tag, common_window=1, reserved=0,
+// long window, max_sfb (1 valid / 50 invalid for samplingFrequencyIndex=4), predictor
+// absent, ms_mask_present=0, global_gain, then one band-type section.
+std::vector<uint8_t> BuildAacProbeCpeRawDataBlock(bool validMaxSfb)
+{
+    return BuildAacProbeCpeFrame(validMaxSfb ? AAC_PROBE_TEST_MAX_SFB : AAC_PROBE_TEST_INVALID_MAX_SFB,
+        0, AAC_PROBE_TEST_SECTION_TYPE);
+}
+
+// A DSE raw-data-block element followed by a valid CPE: element type/tag,
+// data_byte_align_flag=0, count (255 -> +8 escape when requested), count payload bytes,
+// then the valid CPE. Exercises SkipAacProbeDataStreamElement in ValidateAacProbeFrame.
+std::vector<uint8_t> BuildAacProbeDsePrefixedFrame(bool escapeCount)
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_DSE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_DSE_ALIGN_FLAG_BITS);
+    uint32_t payloadBytes = 0;
+    if (escapeCount) {
+        AppendAacTestBits(bits, AAC_PROBE_TEST_DSE_COUNT_ESCAPE, AAC_TEST_DSE_COUNT_BITS);
+        AppendAacTestBits(bits, AAC_PROBE_TEST_DSE_ESCAPE_ADD_COUNT, AAC_TEST_DSE_COUNT_BITS);
+        payloadBytes = AAC_PROBE_TEST_DSE_COUNT_ESCAPE + AAC_PROBE_TEST_DSE_ESCAPE_ADD_COUNT;
+    } else {
+        AppendAacTestBits(bits, AAC_PROBE_TEST_DSE_PAYLOAD_COUNT, AAC_TEST_DSE_COUNT_BITS);
+        payloadBytes = AAC_PROBE_TEST_DSE_PAYLOAD_COUNT;
+    }
+    for (uint32_t i = 0; i < payloadBytes; ++i) {
+        AppendAacTestBits(bits, 0, AAC_TEST_BITS_PER_BYTE);
+    }
+    AppendAacProbeCpeBits(bits, AAC_PROBE_TEST_MAX_SFB, 0, AAC_PROBE_TEST_SECTION_TYPE);
+    return PackAacTestBits(bits);
+}
+
+// A DSE element declaring more payload bytes than the packet provides, so the probe
+// BitsLeft check fails and the first sample is rejected.
+std::vector<uint8_t> BuildAacProbeTruncatedDseFrame()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_DSE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_DSE_ALIGN_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_DSE_TRUNCATED_COUNT, AAC_TEST_DSE_COUNT_BITS);
+    for (uint32_t i = 0; i < AAC_PROBE_TEST_DSE_TRUNCATED_PAYLOAD_BYTES; ++i) {
+        AppendAacTestBits(bits, 0, AAC_TEST_BITS_PER_BYTE);
+    }
+    return PackAacTestBits(bits);
+}
+
+// An unaligned FIL element followed by a DSE with data_byte_align_flag=1: the DSE
+// count ends off the byte boundary and AlignToByte() consumes the padding, then the
+// count payload and a valid CPE follow. Exercises both SkipAacProbeFillElement and
+// the DSE byte-alignment branch in ValidateAacProbeFrame.
+std::vector<uint8_t> BuildAacProbeDseAlignedFrame()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_FIL, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_FILL_COUNT, AAC_TEST_FILL_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_EXTENSION_OTHER, AAC_TEST_EXTENSION_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_PAYLOAD_BITS - AAC_TEST_EXTENSION_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_DSE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 1, AAC_TEST_DSE_ALIGN_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_DSE_PAYLOAD_COUNT, AAC_TEST_DSE_COUNT_BITS);
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    AppendAacTestBits(bits, 0, AAC_TEST_BITS_PER_BYTE);
+    AppendAacProbeCpeBits(bits, AAC_PROBE_TEST_MAX_SFB, 0, AAC_PROBE_TEST_SECTION_TYPE);
+    return PackAacTestBits(bits);
+}
+
+// A PCE raw-data-block element (object type/sampling index, one front CPE, one back SCE,
+// a mono mixdown tag, empty comment) followed by a valid CPE. Exercises
+// SkipAacProbeProgramConfigElement including the relative byte alignment.
+std::vector<uint8_t> BuildAacProbePcePrefixedFrame()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_PCE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_AAC_LC_OBJECT_TYPE, AAC_TEST_PCE_OBJECT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX, AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_PCE_FRONT_COUNT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_PCE_BACK_COUNT, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_LFE_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ASSOC_DATA_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, 1, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacPceChannelElement(bits, AAC_TEST_PCE_CHANNEL_PAIR_ELEMENT, AAC_TEST_PCE_ZERO_VALUE);
+    AppendAacPceChannelElement(bits, AAC_TEST_PCE_SINGLE_CHANNEL_ELEMENT, AAC_TEST_PCE_SECONDARY_TAG);
+    // FFmpeg decode_pce aligns the comment field to a byte boundary relative to the
+    // raw-data-block start (payload_alignment), so the builder pads before comment_len.
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_COMMENT_COUNT_BITS);
+    AppendAacProbeCpeBits(bits, AAC_PROBE_TEST_MAX_SFB, 0, AAC_PROBE_TEST_SECTION_TYPE);
+    return PackAacTestBits(bits);
+}
+
+// A PCE element with zero channel counts and no comment field: the relative byte
+// alignment succeeds but the comment read runs out of bits and rejects the frame.
+std::vector<uint8_t> BuildAacProbeTruncatedPceFrame()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_PCE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_AAC_LC_OBJECT_TYPE, AAC_TEST_PCE_OBJECT_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_48KHZ_SAMPLE_RATE_INDEX, AAC_TEST_SAMPLING_FREQUENCY_INDEX_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_LFE_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ASSOC_DATA_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_ELEMENT_COUNT_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    AppendAacTestBits(bits, AAC_TEST_PCE_ZERO_VALUE, AAC_TEST_PCE_FLAG_BITS);
+    return PackAacTestBits(bits);
+}
+
+// A CCE raw-data-block element: coupling_point=0, num_coupled=1 (one CPE couple with
+// ch_select, one SCE couple), then a valid first-channel SCE (global_gain/ics/band types).
+std::vector<uint8_t> BuildAacProbeCceFrame()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_CCE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_COUPLING_POINT_BITS);
+    AppendAacTestBits(bits, 1, AAC_TEST_CCE_NUM_COUPLED_BITS);
+    AppendAacTestBits(bits, 1, AAC_TEST_CCE_IS_CPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_ID_SELECT_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_CH_SELECT_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_IS_CPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_ID_SELECT_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_COUPLING_POINT_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_SIGN_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_SCALE_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_GLOBAL_GAIN_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_ICS_RESERVED_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_WINDOW_SEQUENCE_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_WINDOW_SHAPE_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_MAX_SFB, AAC_PROBE_TEST_MAX_SFB_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_PREDICTOR_PRESENT_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_SECTION_TYPE, AAC_PROBE_TEST_SECTION_TYPE_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_BAND_INCR, AAC_PROBE_TEST_BAND_INCR_BITS);
+    return PackAacTestBits(bits);
+}
+
+// A CCE element with num_coupled=1 but only one per-couple entry: the second iteration
+// runs out of bits and the probe rejects the frame.
+std::vector<uint8_t> BuildAacProbeTruncatedCceFrame()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_CCE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_COUPLING_POINT_BITS);
+    AppendAacTestBits(bits, 1, AAC_TEST_CCE_NUM_COUPLED_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_IS_CPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_CCE_ID_SELECT_BITS);
+    return PackAacTestBits(bits);
+}
+
+// A CPE with a shared EIGHT_SHORT ICS window and two window groups (scale_factor_grouping
+// 0,1,1,1,1,1,1): the ms_mask is num_window_groups * max_sfb bits and the band-type
+// sections restart per group with a zero/escaping increment, matching the real frames of
+// the 44.1 kHz meta* resources that the previous single-run check wrongly rejected.
+std::vector<uint8_t> BuildAacProbeShortCpeRawDataBlock()
+{
+    std::vector<uint8_t> bits;
+    AppendAacTestBits(bits, AAC_TEST_ELEMENT_CPE, AAC_TEST_ELEMENT_TYPE_BITS);
+    AppendAacTestBits(bits, 0, AAC_TEST_INSTANCE_TAG_BITS);
+    AppendAacTestBits(bits, 1, AAC_PROBE_TEST_COMMON_WINDOW_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_ICS_RESERVED_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_SHORT_WINDOW_SEQUENCE, AAC_PROBE_TEST_WINDOW_SEQUENCE_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_WINDOW_SHAPE_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_SHORT_MAX_SFB, AAC_PROBE_TEST_MAX_SFB_SHORT_BITS);
+    AppendAacTestBits(bits, AAC_PROBE_TEST_GROUP_EXTEND_MASK, AAC_PROBE_TEST_GROUPING_BITS);
+    AppendAacTestBits(bits, 1, AAC_PROBE_TEST_MS_MASK_PRESENT_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_MS_MASK_BITS);
+    AppendAacTestBits(bits, 0, AAC_PROBE_TEST_GLOBAL_GAIN_BITS);
+    for (uint32_t group = 0; group < AAC_PROBE_TEST_WINDOW_GROUP_COUNT; ++group) {
+        AppendAacTestBits(bits, AAC_PROBE_TEST_SECTION_TYPE, AAC_PROBE_TEST_SECTION_TYPE_BITS);
+        AppendAacTestBits(bits, AAC_PROBE_TEST_MAX_SHORT_INCR, AAC_PROBE_TEST_BAND_INCR_SHORT_BITS);
+        AppendAacTestBits(bits, AAC_PROBE_TEST_FINAL_SHORT_INCR, AAC_PROBE_TEST_BAND_INCR_SHORT_BITS);
+    }
+    while (bits.size() % AAC_TEST_BITS_PER_BYTE != 0) {
+        bits.push_back(0);
+    }
+    std::vector<uint8_t> data(bits.size() / AAC_TEST_BITS_PER_BYTE, 0);
+    for (size_t index = 0; index < bits.size(); ++index) {
+        data[index / AAC_TEST_BITS_PER_BYTE] |= static_cast<uint8_t>(
+            bits[index] << (AAC_TEST_BITS_PER_BYTE - 1 - index % AAC_TEST_BITS_PER_BYTE));
+    }
+    return data;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareProbeTestTracks(
+    Plugins::MPEG4::MPEG4AtomParser& parser,
+    const std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper>& videoHelper,
+    const std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper>& audioHelper)
+{
+    auto video = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto audio = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    if (video == nullptr || audio == nullptr) {
+        return nullptr;
+    }
+    video->trackIndex = 0;
+    video->timeScale = AAC_PROBE_TEST_VIDEO_TIMESCALE;
+    video->sampleHelper = videoHelper;
+    audio->trackIndex = 1;
+    audio->timeScale = AAC_PROBE_TEST_AUDIO_TIMESCALE;
+    audio->sampleHelper = audioHelper;
+    video->next = audio;
+    parser.firstTrack_ = video;
+    parser.mediaInfo_.tracks.resize(AAC_PROBE_TEST_TRACK_COUNT);
+    parser.mediaInfo_.tracks[0].Set<Tag::MIME_TYPE>(MimeType::VIDEO_AVC);
+    parser.mediaInfo_.tracks[1].Set<Tag::MIME_TYPE>(MimeType::AUDIO_AAC);
+    parser.mediaInfo_.tracks[1].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(AAC_PROBE_TEST_SAMPLES_PER_FRAME);
+    return audio;
+}
+
+bool RunAacProbeFrameValidation(const std::vector<uint8_t>& payload, int32_t sampleSize)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {sampleSize}, AAC_PROBE_TEST_AUDIO_DELTA, 0);
+    if (audioHelper == nullptr) {
+        return false;
+    }
+    auto audio = PrepareProbeTestTracks(parser, nullptr, audioHelper);
+    if (audio == nullptr) {
+        return false;
+    }
+    audio->codecParms.data = std::make_unique<uint8_t[]>(AAC_PROBE_TEST_ASC_SIZE);
+    std::copy(std::begin(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4),
+        std::end(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4), audio->codecParms.data.get());
+    audio->codecParms.extradataSize = static_cast<int64_t>(AAC_PROBE_TEST_ASC_SIZE);
+    parser.dataReader_ = CreateReaderForBytes(payload);
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    return parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame);
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeWindowReached_KeepsSamplePerFrame_001
+ * @tc.desc: Verify AAC keeps audio_samples_per_frame when the FFmpeg probe window
+ *           reaches the first audio sample (interleaved dts order).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeWindowReached_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto videoHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::VIDEO_TYPE,
+        {AAC_PROBE_TEST_SMALL_VIDEO_SAMPLE_SIZE}, AAC_PROBE_TEST_VIDEO_DELTA, 0);
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {AAC_PROBE_TEST_AUDIO_SAMPLE_SIZE}, AAC_PROBE_TEST_AUDIO_DELTA, AAC_PROBE_TEST_SMALL_VIDEO_SAMPLE_SIZE);
+    auto audio = PrepareProbeTestTracks(parser, videoHelper, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(videoHelper, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, AAC_PROBE_TEST_SAMPLES_PER_FRAME);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeWindowExhausted_RemovesSamplePerFrame_001
+ * @tc.desc: Verify AAC drops audio_samples_per_frame when cumulative video packets
+ *           before the first audio sample already exhaust the FFmpeg probe window.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeWindowExhausted_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    std::vector<int32_t> videoSizes = {AAC_PROBE_TEST_LARGE_VIDEO_SAMPLE_SIZE,
+        AAC_PROBE_TEST_LARGE_VIDEO_SAMPLE_SIZE, AAC_PROBE_TEST_LARGE_VIDEO_SAMPLE_SIZE};
+    const int64_t audioOffset = static_cast<int64_t>(AAC_PROBE_TEST_LARGE_VIDEO_SAMPLE_SIZE) * 3;
+    auto videoHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::VIDEO_TYPE, videoSizes,
+        AAC_PROBE_TEST_VIDEO_DELTA, 0);
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {AAC_PROBE_TEST_AUDIO_SAMPLE_SIZE}, AAC_PROBE_TEST_AUDIO_DELTA, audioOffset);
+    auto audio = PrepareProbeTestTracks(parser, videoHelper, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(videoHelper, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+
+    const int64_t videoBytesBeforeAudio = static_cast<int64_t>(AAC_PROBE_TEST_LARGE_VIDEO_SAMPLE_SIZE) * 3;
+    EXPECT_GE(videoBytesBeforeAudio, AAC_PROBE_TEST_FFMPEG_PROBE_SIZE);
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeWindowAudioFirst_KeepsSamplePerFrame_001
+ * @tc.desc: Verify an AAC track selected first by the probe window keeps the value.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeWindowAudioFirst_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {AAC_PROBE_TEST_AUDIO_SAMPLE_SIZE}, AAC_PROBE_TEST_AUDIO_DELTA, 0);
+    auto audio = PrepareProbeTestTracks(parser, nullptr, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, AAC_PROBE_TEST_SAMPLES_PER_FRAME);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeWindowNoSamples_RemovesSamplePerFrame_001
+ * @tc.desc: Verify an AAC track without samples never reaches the probe decoder.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeWindowNoSamples_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto audio = PrepareProbeTestTracks(parser, nullptr, nullptr);
+    ASSERT_NE(audio, nullptr);
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeFragmentedUnseekable_KeepsSamplePerFrame_001
+ * @tc.desc: Verify a fragmented unseekable input keeps the ASC-exported AAC frame size: the
+ *           FFmpeg probe interleave model does not apply and the probe window is skipped.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeFragmentedUnseekable_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {AAC_PROBE_TEST_AUDIO_SAMPLE_SIZE}, AAC_PROBE_TEST_AUDIO_DELTA, 0);
+    auto audio = PrepareProbeTestTracks(parser, nullptr, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+    parser.hasMoofBox_ = true;
+    parser.seekable_ = Seekable::UNSEEKABLE;
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, AAC_PROBE_TEST_SAMPLES_PER_FRAME);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeMaxAnalyzeDuration_RemovesSamplePerFrame_001
+ * @tc.desc: Verify the probe stops on max_stream_analyze_duration (5 s) inside a video-first
+ *           zero-duration stts run (bbcnews-original.mp4 shape) before the audio track is
+ *           reached, so audio_samples_per_frame is not exported.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeMaxAnalyzeDuration_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SttsEntry> sttsEntries = {
+        {159, 0}, {1, 29}, {2442, 40}};
+    std::vector<int32_t> videoSizes(AAC_PROBE_TEST_R5_VIDEO_SAMPLE_COUNT,
+        AAC_PROBE_TEST_R5_VIDEO_SAMPLE_SIZE);
+    auto videoHelper = BuildProbeTestSampleHelperWithStts(Plugins::MPEG4::VIDEO_TYPE, videoSizes,
+        sttsEntries, 0);
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {AAC_PROBE_TEST_AUDIO_SAMPLE_SIZE}, AAC_PROBE_TEST_AUDIO_DELTA, AAC_PROBE_TEST_R5_AUDIO_OFFSET);
+    auto audio = PrepareProbeTestTracks(parser, videoHelper, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(videoHelper, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+    parser.firstTrack_->timeScale = AAC_PROBE_TEST_R5_VIDEO_TIMESCALE;
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeFirstSampleValid_KeepsSamplePerFrame_001
+ * @tc.desc: Verify the lightweight AAC frame-structure check accepts a structurally valid
+ *           first packet and keeps audio_samples_per_frame (R6/R8 shape).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeFirstSampleValid_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    std::vector<uint8_t> payload = BuildAacProbeCpeRawDataBlock(true);
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {static_cast<int32_t>(payload.size())}, AAC_PROBE_TEST_AUDIO_DELTA, 0);
+    auto audio = PrepareProbeTestTracks(parser, nullptr, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+    audio->codecParms.data = std::make_unique<uint8_t[]>(AAC_PROBE_TEST_ASC_SIZE);
+    std::copy(std::begin(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4),
+        std::end(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4), audio->codecParms.data.get());
+    audio->codecParms.extradataSize = static_cast<int64_t>(AAC_PROBE_TEST_ASC_SIZE);
+    parser.dataReader_ = CreateReaderForBytes(payload);
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, AAC_PROBE_TEST_SAMPLES_PER_FRAME);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeFirstSampleInvalid_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a structurally invalid first AAC packet (max_sfb beyond the sampling-rate
+ *           table) never reaches the probe decoder and drops audio_samples_per_frame (R7 shape).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeFirstSampleInvalid_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    std::vector<uint8_t> payload = BuildAacProbeCpeRawDataBlock(false);
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {static_cast<int32_t>(payload.size())}, AAC_PROBE_TEST_AUDIO_DELTA, 0);
+    auto audio = PrepareProbeTestTracks(parser, nullptr, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+    audio->codecParms.data = std::make_unique<uint8_t[]>(AAC_PROBE_TEST_ASC_SIZE);
+    std::copy(std::begin(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4),
+        std::end(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4), audio->codecParms.data.get());
+    audio->codecParms.extradataSize = static_cast<int64_t>(AAC_PROBE_TEST_ASC_SIZE);
+    parser.dataReader_ = CreateReaderForBytes(payload);
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeShortWindowGroups_KeepsSamplePerFrame_001
+ * @tc.desc: Verify a real EIGHT_SHORT CPE first packet (meta* resources shape: two window
+ *           groups, ms_mask over num_window_groups * max_sfb, band sections per group)
+ *           passes the probe check and keeps audio_samples_per_frame = 1024.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeShortWindowGroups_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    std::vector<uint8_t> payload = BuildAacProbeShortCpeRawDataBlock();
+    auto audioHelper = BuildProbeTestSampleHelper(Plugins::MPEG4::AUDIO_TYPE,
+        {static_cast<int32_t>(payload.size())}, AAC_PROBE_TEST_AUDIO_DELTA, 0);
+    auto audio = PrepareProbeTestTracks(parser, nullptr, audioHelper);
+    ASSERT_NE(audio, nullptr);
+    ASSERT_NE(audioHelper, nullptr);
+    audio->codecParms.data = std::make_unique<uint8_t[]>(AAC_PROBE_TEST_ASC_SIZE);
+    std::copy(std::begin(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4),
+        std::end(AAC_PROBE_TEST_ASC_SAMPLE_INDEX_4), audio->codecParms.data.get());
+    audio->codecParms.extradataSize = static_cast<int64_t>(AAC_PROBE_TEST_ASC_SIZE);
+    parser.dataReader_ = CreateReaderForBytes(payload);
+
+    parser.CalculateAacProbeSamplePerFrame();
+    parser.NormalizeAudioAttributes(audio);
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[1].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame, AAC_PROBE_TEST_SAMPLES_PER_FRAME);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeDsePrefix_KeepsSamplePerFrame_001
+ * @tc.desc: Verify a DSE raw-data-block element before the first channel is skipped
+ *           (FFmpeg skip_data_stream_element) and a valid trailing CPE still keeps
+ *           audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeDsePrefix_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeDsePrefixedFrame(false);
+    EXPECT_TRUE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeDseEscapeCount_KeepsSamplePerFrame_001
+ * @tc.desc: Verify the DSE 255 -> +8 count escape path (FFmpeg skip_data_stream_element)
+ *           is accepted when enough payload bytes follow.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeDseEscapeCount_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeDsePrefixedFrame(true);
+    EXPECT_TRUE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeDseByteAlign_KeepsSamplePerFrame_001
+ * @tc.desc: Verify a DSE with data_byte_align_flag=1 after an unaligned FIL element
+ *           skips to the byte boundary and a valid trailing CPE keeps
+ *           audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeDseByteAlign_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeDseAlignedFrame();
+    EXPECT_TRUE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeDseTruncated_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a DSE payload shorter than its count field fails the probe check
+ *           and drops audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeDseTruncated_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeTruncatedDseFrame();
+    EXPECT_FALSE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbePcePrefix_KeepsSamplePerFrame_001
+ * @tc.desc: Verify a PCE raw-data-block element (element counts, mixdown tag, channel
+ *           maps, relative byte alignment, comment) is skipped and a valid trailing CPE
+ *           keeps audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbePcePrefix_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbePcePrefixedFrame();
+    EXPECT_TRUE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbePceTruncated_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a PCE element missing its comment field fails the probe check and
+ *           drops audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbePceTruncated_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeTruncatedPceFrame();
+    EXPECT_FALSE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeCceFirst_KeepsSamplePerFrame_001
+ * @tc.desc: Verify a CCE raw-data-block element parsed as the first audio element keeps
+ *           audio_samples_per_frame when its first coupled channel decodes cleanly.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeCceFirst_KeepsSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeCceFrame();
+    EXPECT_TRUE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeCceTruncated_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a CCE whose per-couple entries are cut short fails the probe check
+ *           and drops audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeCceTruncated_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeTruncatedCceFrame();
+    EXPECT_FALSE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbePredictorPresent_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a long-window CPE with predictor_data_present=1 is rejected like the
+ *           AAC-LC decoder ("Prediction is not allowed in AAC-LC") and drops
+ *           audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbePredictorPresent_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeCpeFrame(AAC_PROBE_TEST_MAX_SFB,
+        AAC_PROBE_TEST_PREDICTOR_PRESENT, AAC_PROBE_TEST_SECTION_TYPE);
+    EXPECT_FALSE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeInvalidSectionType_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a band section with sect_band_type=12 (FFmpeg "invalid band type")
+ *           fails the probe check and drops audio_samples_per_frame.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeInvalidSectionType_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeCpeFrame(AAC_PROBE_TEST_MAX_SFB, 0,
+        AAC_PROBE_TEST_INVALID_SECTION_TYPE);
+    EXPECT_FALSE(RunAacProbeFrameValidation(payload, static_cast<int32_t>(payload.size())));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeOversizedSample_RemovesSamplePerFrame_001
+ * @tc.desc: Verify a first AAC sample larger than the 16 KiB validation cap is rejected
+ *           before any read so a corrupt stsz cannot force a multi-MB probe allocation.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeOversizedSample_RemovesSamplePerFrame_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> payload = BuildAacProbeCpeRawDataBlock(true);
+    EXPECT_FALSE(RunAacProbeFrameValidation(payload, AAC_PROBE_TEST_OVERSIZE_SAMPLE_SIZE));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacLfeProbeKeepsLayoutUnknown_001
+ * @tc.desc: Verify a pure LFE first element only proves a channel count and keeps
+ *           the layout UNKNOWN instead of reporting a mono front channel.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacLfeProbeKeepsLayoutUnknown_001, TestSize.Level1)
+{
+    auto data = BuildAacLfeRawDataBlock();
+    MediaInfo mediaInfo = MakeAacFrameMediaInfo();
+    mediaInfo.tracks[0].Remove(Tag::AUDIO_CHANNEL_COUNT);
+    Plugins::MPEG4::MPEG4AudioParser parser;
+    EXPECT_EQ(parser.ParseAudioFrame(data.data(), data.size(), MimeType::AUDIO_AAC, 0, mediaInfo), Status::OK);
+    int32_t channels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_MONO_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::UNKNOWN);
+
+    MediaInfo stereo = MakeAacFrameMediaInfo();
+    stereo.tracks[0].Set<Tag::AUDIO_CHANNEL_COUNT>(AAC_TEST_CHANNEL_COUNT);
+    stereo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNELS>(AAC_TEST_CHANNEL_COUNT);
+    stereo.tracks[0].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+    stereo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+    Plugins::MPEG4::MPEG4AudioParser stereoParser;
+    EXPECT_EQ(stereoParser.ParseAudioFrame(data.data(), data.size(), MimeType::AUDIO_AAC, 0, stereo), Status::OK);
+    ASSERT_TRUE(stereo.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(stereo.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacFrameChannelProbeRaisesMetadata_001
+ * @tc.desc: Verify a raw AAC CPE raises an understated ASC channel count, matching
+ *           FFmpeg stream-info probing where the decoded frame count wins.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacFrameChannelProbeRaisesMetadata_001, TestSize.Level1)
+{
+    MediaInfo mediaInfo = MakeAacFrameMediaInfo();
+    mediaInfo.tracks[0].Set<Tag::AUDIO_CHANNEL_COUNT>(AAC_TEST_MONO_CHANNEL_COUNT);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNELS>(AAC_TEST_MONO_CHANNEL_COUNT);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+    auto data = BuildAacRawDataBlock(AAC_TEST_EXTENSION_OTHER);
+    Plugins::MPEG4::MPEG4AudioParser parser;
+
+    EXPECT_EQ(parser.ParseAudioFrame(data.data(), data.size(), MimeType::AUDIO_AAC, 0, mediaInfo), Status::OK);
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+    EXPECT_EQ(outputChannels, AAC_TEST_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacFrameChannelProbePreservesHigherMetadata_001
+ * @tc.desc: Verify a raw AAC CPE never lowers a higher container/ASC channel count
+ *           (multi-CPE 5.1 frames probe as stereo from the first element only).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacFrameChannelProbePreservesHigherMetadata_001,
+    TestSize.Level1)
+{
+    MediaInfo mediaInfo = MakeAacFrameMediaInfo();
+    mediaInfo.tracks[0].Set<Tag::AUDIO_CHANNEL_COUNT>(AAC_TEST_PCE_CHANNEL_COUNT);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNELS>(AAC_TEST_PCE_CHANNEL_COUNT);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::CH_5POINT1);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::CH_5POINT1);
+    auto data = BuildAacRawDataBlock(AAC_TEST_EXTENSION_OTHER);
+    Plugins::MPEG4::MPEG4AudioParser parser;
+
+    EXPECT_EQ(parser.ParseAudioFrame(data.data(), data.size(), MimeType::AUDIO_AAC, 0, mediaInfo), Status::OK);
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(outputChannels, AAC_TEST_PCE_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::CH_5POINT1);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacFrameChannelProbeMonoLowerBound_001
+ * @tc.desc: Verify a mono SCE frame is a lower bound: it fills missing channel
+ *           metadata but never lowers a declared higher count.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacFrameChannelProbeMonoLowerBound_001, TestSize.Level1)
+{
+    auto data = BuildAacSceRawDataBlock();
+    MediaInfo mediaInfo = MakeAacFrameMediaInfo();
+    mediaInfo.tracks[0].Set<Tag::AUDIO_CHANNEL_COUNT>(AAC_TEST_CHANNEL_COUNT);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNELS>(AAC_TEST_CHANNEL_COUNT);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+    mediaInfo.tracks[0].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+    Plugins::MPEG4::MPEG4AudioParser parser;
+
+    EXPECT_EQ(parser.ParseAudioFrame(data.data(), data.size(), MimeType::AUDIO_AAC, 0, mediaInfo), Status::OK);
+    int32_t channels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(mediaInfo.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+
+    MediaInfo missing = MakeAacFrameMediaInfo();
+    missing.tracks[0].Remove(Tag::AUDIO_CHANNEL_COUNT);
+    Plugins::MPEG4::MPEG4AudioParser fillParser;
+    EXPECT_EQ(fillParser.ParseAudioFrame(data.data(), data.size(), MimeType::AUDIO_AAC, 0, missing), Status::OK);
+    ASSERT_TRUE(missing.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(missing.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(channels, AAC_TEST_MONO_CHANNEL_COUNT);
+    EXPECT_EQ(layout, AudioChannelLayout::MONO);
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_AacExplicitSbrAbsent_001
  * @tc.desc: Verify an explicit ASC SBR-absent signal prevents in-band SBR metadata promotion.
  * @tc.type: FUNC
@@ -5154,18 +8182,109 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_BufferConvert_
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcParser_InvalidInbandPps_001
+ * @tc.desc: Verify truncated and out-of-range in-band PPS units preserve avcC PPS and are not output
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_InvalidInbandPps_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> expected = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00,
+        0x01, 0x68, 0xCE, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    };
+    const std::vector<std::vector<uint8_t>> packets = {
+        {0x00, 0x00, 0x00, 0x02, 0x65, 0x88, 0x00, 0x00, 0x00, 0x01, 0x68},
+        {0x00, 0x00, 0x00, 0x02, 0x65, 0x88, 0x00, 0x00, 0x00, 0x04, 0x68, 0x00, 0x80, 0xE0},
+        {0x00, 0x00, 0x00, 0x02, 0x65, 0x88, 0x00, 0x00, 0x00, 0x03, 0x68, 0x82, 0x18},
+    };
+    for (const auto& packet : packets) {
+        Plugins::AvcParserImpl parser;
+        auto config = H264_AVCC_FIXTURE;
+        ASSERT_TRUE(parser.ConvertExtraDataToAnnexb(config.data(), static_cast<int32_t>(config.size())));
+        std::vector<uint8_t> output(expected.size(), 0);
+        int32_t outputSize = 0;
+        Plugins::PacketConvertToBufferInfo convertInfo(outputSize);
+        convertInfo.srcData = packet.data();
+        convertInfo.srcDataSize = static_cast<int32_t>(packet.size());
+        convertInfo.outBuffer = output.data();
+        convertInfo.outBufferSize = static_cast<int32_t>(output.size());
+        ASSERT_TRUE(parser.ConvertPacketToAnnexb(convertInfo));
+        EXPECT_EQ(outputSize, static_cast<int32_t>(expected.size()));
+        EXPECT_EQ(output, expected);
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcParser_ValidInbandPps_001
+ * @tc.desc: Verify a complete in-band PPS with valid IDs is retained in AnnexB output
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_ValidInbandPps_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> packet = {
+        0x00, 0x00, 0x00, 0x02, 0x68, 0xE0, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88,
+    };
+    const std::vector<uint8_t> expected = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00,
+        0x01, 0x68, 0xE0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    };
+    Plugins::AvcParserImpl parser;
+    auto config = H264_AVCC_FIXTURE;
+    ASSERT_TRUE(parser.ConvertExtraDataToAnnexb(config.data(), static_cast<int32_t>(config.size())));
+    std::vector<uint8_t> output(expected.size(), 0);
+    int32_t outputSize = 0;
+    Plugins::PacketConvertToBufferInfo convertInfo(outputSize);
+    convertInfo.srcData = packet.data();
+    convertInfo.srcDataSize = static_cast<int32_t>(packet.size());
+    convertInfo.outBuffer = output.data();
+    convertInfo.outBufferSize = static_cast<int32_t>(output.size());
+    ASSERT_TRUE(parser.ConvertPacketToAnnexb(convertInfo));
+    EXPECT_EQ(outputSize, static_cast<int32_t>(expected.size()));
+    EXPECT_EQ(output, expected);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcParser_InvalidPpsCallerBuffer_001
+ * @tc.desc: Verify an invalid PPS does not exceed a sample-plus-codec-config caller buffer
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_InvalidPpsCallerBuffer_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> packet = {
+        0x00, 0x00, 0x00, 0x02, 0x65, 0x88, 0x00, 0x00, 0x00, 0x04, 0x68, 0x00, 0x80, 0xE0,
+    };
+    const std::vector<uint8_t> expectedCodecConfig = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE,
+    };
+    const std::vector<uint8_t> expected = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00,
+        0x01, 0x68, 0xCE, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    };
+    Plugins::AvcParserImpl parser;
+    auto config = H264_AVCC_FIXTURE;
+    ASSERT_TRUE(parser.ConvertExtraDataToAnnexb(config.data(), static_cast<int32_t>(config.size())));
+    std::vector<uint8_t> output(packet.size() + expectedCodecConfig.size(), 0);
+    int32_t outputSize = 0;
+    Plugins::PacketConvertToBufferInfo convertInfo(outputSize);
+    convertInfo.srcData = packet.data();
+    convertInfo.srcDataSize = static_cast<int32_t>(packet.size());
+    convertInfo.outBuffer = output.data();
+    convertInfo.outBufferSize = static_cast<int32_t>(output.size());
+    ASSERT_TRUE(parser.ConvertPacketToAnnexb(convertInfo));
+    EXPECT_EQ(outputSize, static_cast<int32_t>(expected.size()));
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), output.begin(), output.begin() + outputSize));
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_AvcParser_ZeroLengthNals_001
  * @tc.desc: Verify zero-length AVCC NAL units produce FFmpeg-compatible empty packet.
  * @tc.type: FUNC
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_ZeroLengthNals_001, TestSize.Level1)
 {
-    const std::vector<uint8_t> avcc = {
-        0x01, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, 0x02, 0x67, 0x42, 0x01, 0x00, 0x02, 0x68, 0xCE,
-    };
     const std::vector<uint8_t> packet(12, 0);
     Plugins::AvcParserImpl parser;
-    auto config = avcc;
+    auto config = H264_AVCC_FIXTURE;
     ASSERT_TRUE(parser.ConvertExtraDataToAnnexb(config.data(), static_cast<int32_t>(config.size())));
     int32_t outputSize = -1;
     Plugins::PacketConvertToBufferInfo convertInfo(outputSize);
@@ -5180,6 +8299,29 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_ZeroLengthNals
     convertInfo.srcData = truncatedPacket.data();
     convertInfo.srcDataSize = static_cast<int32_t>(truncatedPacket.size());
     EXPECT_FALSE(parser.ConvertPacketToAnnexb(convertInfo));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcParser_InvalidPpsOnlyPacket_001
+ * @tc.desc: Verify a packet containing only an invalid in-band PPS yields an empty AnnexB packet
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcParser_InvalidPpsOnlyPacket_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> packet = {
+        0x00, 0x00, 0x00, 0x01, 0x68, // in-band PPS with no payload (NAL header only)
+    };
+    Plugins::AvcParserImpl parser;
+    auto config = H264_AVCC_FIXTURE;
+    ASSERT_TRUE(parser.ConvertExtraDataToAnnexb(config.data(), static_cast<int32_t>(config.size())));
+    int32_t outputSize = -1;
+    Plugins::PacketConvertToBufferInfo convertInfo(outputSize);
+    convertInfo.srcData = packet.data();
+    convertInfo.srcDataSize = static_cast<int32_t>(packet.size());
+    convertInfo.outBuffer = nullptr;
+    convertInfo.outBufferSize = 0;
+    EXPECT_TRUE(parser.ConvertPacketToAnnexb(convertInfo));
+    EXPECT_EQ(outputSize, 0);
 }
 
 /**
@@ -5988,7 +9130,59 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParserRefInfo_0001, Test
     ResetPlugin(mpeg4Plugin_, mpeg4Fd_);
     InitMpeg4Plugin(TEST_MP4_PATH_H264_B);
     Status ret = mpeg4Plugin_->ParserRefInfo();
-    EXPECT_EQ(ret, Status::ERROR_UNKNOWN);
+    EXPECT_TRUE(ret == Status::ERROR_UNKNOWN || ret == Status::ERROR_AGAIN);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParserRefInfoInvalidDataStopsAndKeepsCursor_001
+ * @tc.desc: Stop retrying invalid reference data without rewinding the playback sample cursor
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest,
+    Mpeg4DemuxerPlugin_ParserRefInfoInvalidDataStopsAndKeepsCursor_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    mpeg4Plugin_ = plugin;
+    ASSERT_NE(plugin, nullptr);
+    InitPlugin(TEST_MP4_PATH_H264_B, mpeg4Plugin_, mpeg4Fd_, mpeg4MediaInfo_);
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_GT(plugin->syncSamplesIndex_.size(), 1U);
+
+    auto track = plugin->trackOfRefParser_;
+    ASSERT_NE(track, nullptr);
+    const uint32_t gopId = 1;
+    const uint32_t playbackSampleIndex = plugin->syncSamplesIndex_[gopId] + 2;
+    ASSERT_LT(playbackSampleIndex, track->sampleHelper->GetSampleCount());
+    ASSERT_EQ(plugin->SelectTrack(static_cast<uint32_t>(plugin->refParserTrackIdx_)), Status::OK);
+    AVBufferWrapper buffer(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    ASSERT_NE(buffer.mediaAVBuffer, nullptr);
+    for (uint32_t sampleIndex = 0; sampleIndex < playbackSampleIndex; ++sampleIndex) {
+        ASSERT_EQ(ReadSampleWithRetry(plugin, static_cast<uint32_t>(plugin->refParserTrackIdx_),
+            buffer.mediaAVBuffer, ReadMode::COPY), Status::OK) << "sampleIndex=" << sampleIndex;
+    }
+    ASSERT_EQ(track->currentSampleIndex, playbackSampleIndex);
+
+    auto parserManager = std::make_shared<ReferenceParserManager>();
+    auto parser = std::make_unique<InvalidDataReferenceParser>();
+    ASSERT_NE(parserManager, nullptr);
+    ASSERT_NE(parser, nullptr);
+    auto parserPtr = parser.get();
+    parserManager->referenceParser_ = parserPtr;
+    plugin->referenceParser_ = parserManager;
+    plugin->isInit_ = true;
+    plugin->refParserCurGopId_ = static_cast<int32_t>(gopId);
+    plugin->refParserStartTime_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    plugin->refParserState_ = true;
+
+    EXPECT_EQ(plugin->ParserRefInfo(), Status::ERROR_UNKNOWN);
+    EXPECT_EQ(parserPtr->parserNalUnitsCalls, 1U);
+    EXPECT_EQ(track->currentSampleIndex, playbackSampleIndex);
+    EXPECT_EQ(plugin->ParserRefInfo(), Status::ERROR_UNKNOWN);
+    EXPECT_EQ(parserPtr->parserNalUnitsCalls, 1U);
+    EXPECT_EQ(track->currentSampleIndex, playbackSampleIndex);
+    parserManager->referenceParser_ = nullptr;
+    plugin->referenceParser_.reset();
 }
 
 /**
@@ -6256,6 +9450,41 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TimeToSample_ClipNegativ
     ASSERT_EQ(helper.SetTimeToSampleParams(0, data.size()), Status::OK);
     EXPECT_EQ(helper.GetSttsEntryCount(), 3U);
     EXPECT_EQ(helper.GetSampleDeltaOfSttsEntry(1), 1U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TimeToSample_ZeroCountEntrySkipped_001
+ * @tc.desc: Aligned with FFmpeg mov_read_stts(): a zero-count stts entry contributes no samples
+ *           and is skipped instead of failing the whole moov parse.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TimeToSample_ZeroCountEntrySkipped_001, TestSize.Level1)
+{
+    auto data = BuildSttsData({{0U, 1U}});
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.dataReader_ = CreateReaderForBytes(data);
+
+    ASSERT_EQ(helper.SetTimeToSampleParams(0, data.size()), Status::OK);
+    EXPECT_EQ(helper.GetSttsEntryCount(), 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TimeToSample_ZeroCountEntryThenValidEntry_001
+ * @tc.desc: A zero-count stts entry followed by a valid entry is skipped without shifting the
+ *           valid entry's delta mapping (FFmpeg-aligned re-indexing).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TimeToSample_ZeroCountEntryThenValidEntry_001,
+    TestSize.Level1)
+{
+    auto data = BuildSttsData({{0U, 1U}, {3U, 2U}});
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.dataReader_ = CreateReaderForBytes(data);
+
+    ASSERT_EQ(helper.SetTimeToSampleParams(0, data.size()), Status::OK);
+    EXPECT_EQ(helper.GetSttsEntryCount(), 1U);
+    EXPECT_EQ(helper.GetSampleCountOfSttsEntry(0), 3U);
+    EXPECT_EQ(helper.GetSampleDeltaOfSttsEntry(0), 2U);
 }
 
 /**
@@ -6624,6 +9853,29 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest,
     EXPECT_EQ(nestedZeroTest.parser.ParseAtomHeader(atom, typeStr, 1, isZeroSizeAtom, &nestedCtx), Status::OK);
     EXPECT_TRUE(isZeroSizeAtom);
     EXPECT_EQ(nestedCtx.offset, 4);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FtypZeroCompatibleBrandsAccepted_001
+ * @tc.desc: Verify a legal ftyp box with only major brand and no compatible brands is accepted
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FtypZeroCompatibleBrandsAccepted_001, TestSize.Level1)
+{
+    constexpr uint32_t ftypAtomSize = 16;
+    constexpr uint32_t ftypType = static_cast<uint32_t>(Plugins::MPEG4::FourccType("ftyp"));
+    constexpr uint32_t mp41Brand = static_cast<uint32_t>(Plugins::MPEG4::FourccType("mp41"));
+    std::vector<uint8_t> data;
+    AppendU32(data, ftypAtomSize);
+    AppendU32(data, ftypType);
+    AppendU32(data, mp41Brand);
+    AppendU32(data, 0); // minor version, no compatible brands
+    AtomParserTestContext test(data);
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+
+    ASSERT_EQ(test.parser.MPEG4ParseAtom(0, &ctx), Status::OK);
+    EXPECT_TRUE(test.parser.IsIsom());
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(data.size()));
 }
 
 /**
@@ -7126,5 +10378,760 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleIndexCttsRleConsum
     EXPECT_EQ(duration, 40);
     EXPECT_EQ(currentDts, 140);
 }
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcLowRefISliceSyncFlag_001
+ * @tc.desc: Verify a non-IDR I-slice with low SPS/PPS ref counts is marked as a sync frame like FFmpeg
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcLowRefISliceSyncFlag_001, TestSize.Level1)
+{
+    constexpr uint32_t testSampleCount = 5;
+    // Baseline profile SPS with max_num_ref_frames == 1 (no extended syntax fields).
+    const std::vector<uint8_t> lowRefSps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    // Non-IDR I-slice: NAL header type 1, first_mb_in_slice 0, slice_type 7 (I).
+    const std::vector<uint8_t> iSliceNal = {0x61, 0x88, 0xAA, 0xAA, 0xAA, 0xAA};
+    // P-slice: slice_type 0.
+    const std::vector<uint8_t> pSliceNal = {0x61, 0xC0, 0xAA, 0xAA, 0xAA, 0xAA};
+    // B-slice: slice_type 1.
+    const std::vector<uint8_t> bSliceNal = {0x61, 0xA0, 0xAA, 0xAA, 0xAA, 0xAA};
+    // IDR slice: NAL header type 5.
+    const std::vector<uint8_t> idrNal = {0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA};
+    // index 0: stss sync frame, index 3: IDR key via NAL type, index 4: non-IDR I-slice key via heuristic.
+    auto plugin = BuildAvcKeyHeuristicTestPlugin(lowRefSps,
+        {iSliceNal, pSliceNal, bSliceNal, idrNal, iSliceNal}, {{0}});
+    ASSERT_NE(plugin, nullptr);
+
+    constexpr uint32_t syncFlag = static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::SYNC_FRAME);
+    const std::vector<uint32_t> expectedSyncIndexes = {0, 3, 4};
+    AVBufferWrapper output(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    for (uint32_t index = 0; index < testSampleCount; ++index) {
+        ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+        bool expectSync = std::find(expectedSyncIndexes.begin(), expectedSyncIndexes.end(), index) !=
+            expectedSyncIndexes.end();
+        EXPECT_EQ((output.mediaAVBuffer->flag_ & syncFlag) != 0, expectSync) <<
+            "sample index " << index << " sync flag mismatch";
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcHighRefISliceNotSync_001
+ * @tc.desc: Verify a non-IDR I-slice with SPS max_num_ref_frames > 1 is not marked as a sync frame
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcHighRefISliceNotSync_001, TestSize.Level1)
+{
+    // Baseline profile SPS with max_num_ref_frames == 2.
+    const std::vector<uint8_t> highRefSps = {0x67, 0x42, 0xC0, 0x1E, 0xF6, 0x31, 0xB2};
+    const std::vector<uint8_t> iSliceNal = {0x61, 0x88, 0xAA, 0xAA, 0xAA, 0xAA};
+    auto plugin = BuildAvcKeyHeuristicTestPlugin(highRefSps, {iSliceNal}, {});
+    ASSERT_NE(plugin, nullptr);
+
+    constexpr uint32_t syncFlag = static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::SYNC_FRAME);
+    AVBufferWrapper output(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+    EXPECT_EQ((output.mediaAVBuffer->flag_ & syncFlag) != 0, false);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcPrefixNalEmbeddedIdrSyncFlag_001
+ * @tc.desc: Verify FFmpeg-style key detection for an Annex-B IDR inside an AVC Prefix NAL
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcPrefixNalEmbeddedIdrSyncFlag_001, TestSize.Level1)
+{
+    constexpr size_t testSampleCount = 4;
+    constexpr size_t annexbStartCodeOffset = AVC_PREFIX_NAL_TEST_SCAN_BUFFER_SIZE - 2;
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    const std::vector<uint8_t> idr = {0x6E, 0x00, 0x00, 0x00, 0x01, 0x06, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88};
+    const std::vector<uint8_t> sei = {0x6E, 0x00, 0x00, 0x00, 0x01, 0x06, 0x88};
+    const std::vector<uint8_t> truncated = {0x6E, 0x00, 0x00, 0x00, 0x01};
+    std::vector<uint8_t> crossChunkIdr(AVC_PREFIX_NAL_TEST_SCAN_BUFFER_SIZE + 3, 0xFF);
+    crossChunkIdr[0] = 0x6E;
+    crossChunkIdr[annexbStartCodeOffset + 1] = 0;
+    crossChunkIdr[annexbStartCodeOffset + 2] = 0;
+    crossChunkIdr[annexbStartCodeOffset + 3] = 1;
+    crossChunkIdr[annexbStartCodeOffset + 4] = 0x65;
+    auto plugin = BuildAvcKeyHeuristicTestPlugin(sps, {idr, sei, truncated, crossChunkIdr},
+        {{0}, {1}, {2}, {3}});
+    ASSERT_NE(plugin, nullptr);
+
+    constexpr uint32_t syncFlag = static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::SYNC_FRAME);
+    const std::array<bool, testSampleCount> expectedSync = {true, false, false, true};
+    AVBufferWrapper output(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    for (bool expectSync : expectedSync) {
+        ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+        EXPECT_EQ((output.mediaAVBuffer->flag_ & syncFlag) != 0, expectSync);
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcEmptyPrefixThenIdrSyncFlag_001
+ * @tc.desc: Verify an empty Prefix NAL does not stop FFmpeg-style scanning for a following IDR
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcEmptyPrefixThenIdrSyncFlag_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    const std::vector<uint8_t> emptyPrefix = {0x6E};
+    const std::vector<uint8_t> idr = {0x65, 0x88};
+    auto plugin = BuildAvcKeyHeuristicTestPlugin(sps, {emptyPrefix, idr}, {}, false);
+    ASSERT_NE(plugin, nullptr);
+
+    AVBufferWrapper output(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+    constexpr uint32_t syncFlag = static_cast<uint32_t>(Plugins::MPEG4::Sample::SampleFlag::SYNC_FRAME);
+    EXPECT_NE(output.mediaAVBuffer->flag_ & syncFlag, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekableVideoFirstFrameUsesFirstStssSync_001
+ * @tc.desc: Verify seekable video init probes the first stss sync sample instead of sample 0,
+ *           aligned with FFmpeg ParseVideoFirstFramesFull, and rewinds the sample cursor.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekableVideoFirstFrameUsesFirstStssSync_001,
+    TestSize.Level1)
+{
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    const std::vector<uint8_t> sample0 = {0x61, 0xC0, 0xAA, 0xAA}; // P-slice, 4 bytes.
+    const std::vector<uint8_t> sample1 = {0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA}; // IDR, 6 bytes.
+    auto plugin = BuildAvcKeyHeuristicTestPlugin(sps, {sample0, sample1}, {{1}});
+    ASSERT_NE(plugin, nullptr);
+    plugin->streamParsers_ = std::make_shared<MultiStreamParserManager>();
+    ASSERT_NE(plugin->streamParsers_, nullptr);
+    ASSERT_EQ(plugin->streamParsers_->Create(0, VideoStreamType::AVC), Status::OK);
+
+    ASSERT_EQ(plugin->ParseAVFirstFrameForTrack(0), Status::OK);
+    auto firstFrame = plugin->firstFrameMap_.find(0);
+    ASSERT_NE(firstFrame, plugin->firstFrameMap_.end());
+    ASSERT_NE(firstFrame->second, nullptr);
+    EXPECT_EQ(firstFrame->second->size, static_cast<int32_t>(BuildLengthPrefixedNal(sample1).size()));
+    EXPECT_EQ(plugin->firstTrack_->currentSampleIndex, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekableVideoFirstFrameFallsBackToSampleZero_001
+ * @tc.desc: Verify an out-of-range stss first entry (dropped by FinalizeSampleTables) falls back
+ *           to sample 0 for the metadata probe, matching FFmpeg keyframe_absent video fallback.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekableVideoFirstFrameFallsBackToSampleZero_001,
+    TestSize.Level1)
+{
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    const std::vector<uint8_t> sample0 = {0x61, 0xC0, 0xAA, 0xAA}; // P-slice, 4 bytes.
+    const std::vector<uint8_t> sample1 = {0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA}; // IDR, 6 bytes.
+    auto plugin = BuildAvcKeyHeuristicTestPlugin(sps, {sample0, sample1}, {{5}});
+    ASSERT_NE(plugin, nullptr);
+    plugin->streamParsers_ = std::make_shared<MultiStreamParserManager>();
+    ASSERT_NE(plugin->streamParsers_, nullptr);
+    ASSERT_EQ(plugin->streamParsers_->Create(0, VideoStreamType::AVC), Status::OK);
+
+    ASSERT_EQ(plugin->ParseAVFirstFrameForTrack(0), Status::OK);
+    auto firstFrame = plugin->firstFrameMap_.find(0);
+    ASSERT_NE(firstFrame, plugin->firstFrameMap_.end());
+    ASSERT_NE(firstFrame->second, nullptr);
+    EXPECT_EQ(firstFrame->second->size, static_cast<int32_t>(BuildLengthPrefixedNal(sample0).size()));
+    EXPECT_EQ(plugin->firstTrack_->currentSampleIndex, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_StssFirstIdrKeepsInBandSpsPps_001
+ * @tc.desc: Verify an stss-first IDR metadata probe does not re-insert SPS/PPS before the IDR when
+ *           the first read sample (sample 0) already carries in-band SPS/PPS, matching FFmpeg
+ *           h264_mp4toannexb which keeps the in-band parameter-set seen state per packet.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StssFirstIdrKeepsInBandSpsPps_001, TestSize.Level1)
+{
+    constexpr uint32_t sample0Size = 19;
+    constexpr uint32_t sample1Size = 10;
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    // In-band PPS must be byte-identical to the avcC PPS (BuildAvcCTestConfig) so the parser state
+    // after sample 0 matches FFmpeg's bsf: the seen in-band parameter sets suppress XPS insertion.
+    const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80};
+    const std::vector<uint8_t> idr = {0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA};
+    std::vector<uint8_t> sampleData;
+    std::vector<uint8_t> spsPacket = BuildLengthPrefixedNal(sps);
+    std::vector<uint8_t> ppsPacket = BuildLengthPrefixedNal(pps);
+    std::vector<uint8_t> idrPacket = BuildLengthPrefixedNal(idr);
+    sampleData.insert(sampleData.end(), spsPacket.begin(), spsPacket.end());
+    sampleData.insert(sampleData.end(), ppsPacket.begin(), ppsPacket.end());
+    sampleData.insert(sampleData.end(), idrPacket.begin(), idrPacket.end());
+    // Only sample 1 (IDR) is a sync sample; the metadata probe must read sample 1.
+    auto plugin = BuildAvcMultiNalSampleTestPlugin(sps, sampleData, {sample0Size, sample1Size}, {{1}});
+    ASSERT_NE(plugin, nullptr);
+    plugin->streamParsers_ = std::make_shared<MultiStreamParserManager>();
+    ASSERT_NE(plugin->streamParsers_, nullptr);
+    ASSERT_EQ(plugin->streamParsers_->Create(0, VideoStreamType::AVC), Status::OK);
+
+    ASSERT_EQ(plugin->ParseAVFirstFrameForTrack(0), Status::OK);
+    auto firstFrame = plugin->firstFrameMap_.find(0);
+    ASSERT_NE(firstFrame, plugin->firstFrameMap_.end());
+    ASSERT_NE(firstFrame->second, nullptr);
+    EXPECT_EQ(firstFrame->second->size, static_cast<int32_t>(sample1Size));
+    EXPECT_EQ(plugin->firstTrack_->currentSampleIndex, 0U);
+
+    AVBufferWrapper output(MPEG4_DEMUXER_PLUGIN_TEST_DEFAULT_BUFFER_SIZE);
+    // Sample 0: Annex-B SPS+PPS only; the XPS reset at the first read sample must not alter this.
+    ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+    const std::vector<uint8_t> expectedSample0 = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+    };
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), static_cast<int32_t>(expectedSample0.size()));
+    EXPECT_TRUE(std::equal(expectedSample0.begin(), expectedSample0.end(),
+        output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()));
+
+    // Sample 1 (stss-first IDR): the in-band SPS/PPS seen state from sample 0 must suppress the
+    // XPS insertion; re-inserting avcC SPS/PPS here would add 24 bytes and regress line58.mp4.
+    ASSERT_EQ(plugin->ReadSample(0, output.mediaAVBuffer), Status::OK);
+    const std::vector<uint8_t> expectedSample1 = {
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA,
+    };
+    EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), static_cast<int32_t>(expectedSample1.size()));
+    EXPECT_TRUE(std::equal(expectedSample1.begin(), expectedSample1.end(),
+        output.mediaAVBuffer->memory_->GetAddr(),
+        output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_NegativeDtsKeepsXpsSeenState_001
+ * @tc.desc: Verify with a valid first frame, non-positive DTS on later samples does not re-reset
+ *           the XPS send state: a PPS+slice sample (no in-band SPS) keeps the SPS seen state from
+ *           sample 0, so no out-of-band SPS is prepended (CVPA1_TOSHIBA_B_err_pic0-1-10-16), while
+ *           a later IDR after a slice still re-inserts SPS/PPS like FFmpeg h264_mp4toannexb.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_NegativeDtsKeepsXpsSeenState_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2};
+    const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80}; // avcC PPS.
+    const std::vector<uint8_t> idr = {0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA};
+    const std::vector<uint8_t> slice = {0x61, 0xC0, 0xAA, 0xAA};
+    std::vector<uint8_t> sampleData;
+    std::vector<int32_t> sampleSizes;
+    BuildAvcMultiSampleData({{sps, pps, idr}, {pps, slice}, {idr}}, sampleData, sampleSizes);
+    // Samples 0 and 2 are sync samples; the stss-first metadata probe reads sample 0.
+    auto plugin = BuildAvcMultiNalSampleTestPlugin(sps, sampleData, sampleSizes, {{0}, {2}});
+    ASSERT_NE(plugin, nullptr);
+    plugin->streamParsers_ = std::make_shared<MultiStreamParserManager>();
+    ASSERT_NE(plugin->streamParsers_, nullptr);
+    ASSERT_EQ(plugin->streamParsers_->Create(0, VideoStreamType::AVC), Status::OK);
+    // Negative DTS like an edit list at stream start (CVPA1_TOSHIBA_B_err_pic0-1-10-16).
+    // The default index is sparse (sampleIndexEntry_ empty); materialize the dense index first
+    // so the per-sample DTS override below targets real entries instead of an empty vector.
+    ASSERT_EQ(plugin->firstTrack_->sampleHelper->EnsureDenseIndex(), Status::OK);
+    plugin->firstTrack_->sampleHelper->sampleIndexEntry_[0].dts = -40000;
+    plugin->firstTrack_->sampleHelper->sampleIndexEntry_[1].dts = -20000;
+    plugin->firstTrack_->sampleHelper->sampleIndexEntry_[2].dts = 20000;
+
+    ASSERT_EQ(plugin->ParseAVFirstFrameForTrack(0), Status::OK);
+    auto firstFrame = plugin->firstFrameMap_.find(0);
+    ASSERT_NE(firstFrame, plugin->firstFrameMap_.end());
+    ASSERT_NE(firstFrame->second, nullptr);
+    EXPECT_EQ(firstFrame->second->size, static_cast<int32_t>(sampleSizes[0]));
+
+    // Sample 0 IDR keeps in-band SPS/PPS; the probe-state reset must not leak into later samples.
+    ExpectReadSampleAnnexb(plugin.get(), {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA,
+    });
+    // Sample 1 (negative DTS): in-band SPS seen state from sample 0 suppresses XPS insertion;
+    // re-inserting avcC SPS here would add 13 bytes and regress CVPA1_TOSHIBA.
+    ExpectReadSampleAnnexb(plugin.get(), {
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x61, 0xC0, 0xAA, 0xAA,
+    });
+    // Sample 2 (IDR after a slice): per-slice reset clears the seen state, so SPS/PPS are
+    // re-inserted before the IDR, matching FFmpeg h264_mp4toannexb.
+    ExpectReadSampleAnnexb(plugin.get(), {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xF4, 0x31, 0xB2,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xAA, 0xAA, 0xAA, 0xAA,
+    });
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_EditProjectedVideoDelay_001
+ * @tc.desc: Verify H.264 delay uses edit-projected output timestamps like FFmpeg mov_fix_index
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_EditProjectedVideoDelay_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleSize = 1;
+    constexpr uint32_t testSampleCount = 3;
+    constexpr uint32_t sampleDuration = 10;
+    constexpr int64_t firstSampleDts = -static_cast<int64_t>(sampleDuration);
+    constexpr int64_t reorderedSamplePts = static_cast<int64_t>(sampleDuration) + sampleDuration;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.sttsEntry_ = {{testSampleCount, sampleDuration}};
+    helper.cttsEntry_ = {{testSampleCount, 0}};
+    helper.sampleTableSummary_.rawSampleCount = testSampleCount;
+    helper.sampleIndexEntry_ = {
+        // SampleIndexEntry stores PTS as a non-negative offset from DTS. These normalized DTS values preserve
+        // the edit-projected PTS order {0, 20, 10}, which has one frame of display reordering.
+        MakeSampleIndexEntry(0, firstSampleDts, 0, sampleSize),
+        MakeSampleIndexEntry(1, 0, reorderedSamplePts, sampleSize),
+        MakeSampleIndexEntry(2, sampleDuration, sampleDuration, sampleSize),
+    };
+    helper.editListApplied_ = true;
+    EXPECT_EQ(helper.EstimateVideoDelay(), 1U);
+
+    helper.editListApplied_ = false;
+    EXPECT_EQ(helper.EstimateVideoDelay(), 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SparseEditProjectedVideoDelay_001
+ * @tc.desc: Verify sparse edit output delay matches FFmpeg-style projected PTS ordering
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SparseEditProjectedVideoDelay_001, TestSize.Level1)
+{
+    constexpr uint32_t testSampleCount = 3;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.mimeType_ = MimeType::VIDEO_AVC;
+    helper.allSamplesSync_ = true;
+    helper.sttsEntry_ = {{testSampleCount, 10}};
+    helper.cttsEntry_ = {{1, 0}, {1, 10}, {1, -10}};
+    helper.stscEntry_ = {{0, testSampleCount, 1}};
+    helper.sampleSizes_.assign(testSampleCount, 1);
+    helper.sampleSizeCount_ = testSampleCount;
+    helper.chunkOffsets_ = {0};
+    helper.SetEditListParams({{0, 30, 1, 0}}, 1, 1);
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    EXPECT_EQ(helper.GetSampleIndexState(), Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::UNBUILT);
+    EXPECT_EQ(helper.EstimateVideoDelay(), 1U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcSpsDelayOverridesZeroCtts_001
+ * @tc.desc: Verify codec SPS reorder evidence raises a zero MOV CTTS delay like FFmpeg probing
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcSpsDelayOverridesZeroCtts_001, TestSize.Level1)
+{
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> ctts = {
+        {VIDEO_DELAY_TEST_SUPPORTED_SAMPLE_COUNT, 0},
+    };
+    EXPECT_EQ(CalculateAvcVideoDelayForTest(H264_REORDER_TWO_AVCC_FIXTURE, ctts,
+        VIDEO_DELAY_TEST_SUPPORTED_SAMPLE_COUNT), static_cast<int32_t>(VIDEO_DELAY_TEST_SPS_REORDER));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcSpsDelayRaisesLowerCtts_001
+ * @tc.desc: Verify FFmpeg FFMAX semantics retain the larger SPS reorder depth when CTTS is nonzero
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcSpsDelayRaisesLowerCtts_001, TestSize.Level1)
+{
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> ctts = {
+        {1, 0}, {1, 1}, {1, -1}, {1, 0},
+    };
+    EXPECT_EQ(CalculateAvcVideoDelayForTest(H264_REORDER_TWO_AVCC_FIXTURE, ctts,
+        VIDEO_DELAY_TEST_SUPPORTED_SAMPLE_COUNT), static_cast<int32_t>(VIDEO_DELAY_TEST_SPS_REORDER));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcCttsDelayRetainedWithoutSps_001
+ * @tc.desc: Verify a valid MOV CTTS estimate is retained when codec reorder parsing is unavailable
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcCttsDelayRetainedWithoutSps_001, TestSize.Level1)
+{
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> ctts = {
+        {1, 0}, {1, 1}, {1, -1}, {1, 0},
+    };
+    EXPECT_EQ(CalculateAvcVideoDelayForTest({}, ctts, VIDEO_DELAY_TEST_SUPPORTED_SAMPLE_COUNT), 1);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcSpsDelayWithoutCtts_001
+ * @tc.desc: Verify codec SPS reorder evidence supplies delay when MOV CTTS is absent
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcSpsDelayWithoutCtts_001, TestSize.Level1)
+{
+    EXPECT_EQ(CalculateAvcVideoDelayForTest(H264_REORDER_TWO_AVCC_FIXTURE, {},
+        VIDEO_DELAY_TEST_SUPPORTED_SAMPLE_COUNT), static_cast<int32_t>(VIDEO_DELAY_TEST_SPS_REORDER));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcSpsDelayNeedsEnoughSamples_001
+ * @tc.desc: Verify SPS delay is not exposed when the track cannot contain the reorder depth
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcSpsDelayNeedsEnoughSamples_001, TestSize.Level1)
+{
+    EXPECT_EQ(CalculateAvcVideoDelayForTest(H264_REORDER_TWO_AVCC_FIXTURE, {},
+        VIDEO_DELAY_TEST_INSUFFICIENT_SAMPLE_COUNT), 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AuxEditListMinCorrectedPtsShift_001
+ * @tc.desc: Verify auxiliary video-like tracks apply the min corrected PTS shift like FFmpeg need_parse_video_info
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AuxEditListMinCorrectedPtsShift_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleSize = 100;
+    constexpr int64_t emptyEditDuration = 2005;
+    constexpr int64_t mediaEditDuration = 1068;
+    constexpr int64_t mediaTime = -1;
+    constexpr int64_t mediaEditTime = 0;
+    constexpr int32_t movieTimeScale = 1000;
+    constexpr int32_t trackTimeScale = 90000;
+    // Empty edit (2005 ms, mediaTime -1) + media edit starting at media time 0;
+    // ctts offsets shift min PTS to 2 ticks. EditListEntry fields are (mediaTime, duration).
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::EditListEntry> editList = {
+        {mediaTime, emptyEditDuration, 1, 0},
+        {mediaEditTime, mediaEditDuration, 1, 0},
+    };
+    const std::vector<Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry> entries = {
+        MakeSampleIndexEntry(0, 0, 2, sampleSize),
+        MakeSampleIndexEntry(1, 1, 51021, sampleSize),
+        MakeSampleIndexEntry(2, 2, 96039, sampleSize),
+    };
+    const std::vector<int64_t> expectedDts = {180448, 180449, 180450};
+    const std::vector<int64_t> expectedPts = {180450, 231469, 276487};
+    for (auto trackType : {Plugins::MPEG4::VIDEO_TYPE, Plugins::MPEG4::AUXILIARY_TYPE}) {
+        Plugins::MPEG4::MPEG4SampleHelper helper;
+        helper.trackType_ = trackType;
+        helper.mimeType_ = MimeType::VIDEO_HEVC;
+        helper.allSamplesSync_ = true;
+        helper.sampleIndexEntry_ = entries;
+        helper.SetEditListParams(editList, movieTimeScale, trackTimeScale);
+        ASSERT_EQ(helper.ApplyEditList(), Status::OK);
+        for (uint32_t index = 0; index < expectedDts.size(); ++index) {
+            int64_t dts = 0;
+            int64_t pts = 0;
+            ASSERT_EQ(helper.GetSampleDts(index, dts), Status::OK);
+            ASSERT_EQ(helper.GetSamplePts(index, pts), Status::OK);
+            EXPECT_EQ(dts, expectedDts[index]) << "trackType " << static_cast<int32_t>(trackType) << " dts";
+            EXPECT_EQ(pts, expectedPts[index]) << "trackType " << static_cast<int32_t>(trackType) << " pts";
+        }
+    }
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_IlstStringNulPaddingTrim_001
+ * @tc.desc: Verify udta/ilst string metadata is trimmed at the first NUL to align with FFmpeg av_dict_set
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_IlstStringNulPaddingTrim_001, TestSize.Level1)
+{
+    const std::string expectedComment = "SANYO DIGITAL CAMERA HD2000";
+    constexpr size_t nulPaddingCount = 23;
+
+    std::vector<uint8_t> dataPayload;
+    AppendU32(dataPayload, 1); // dataType: UTF-8
+    AppendU32(dataPayload, 0); // reserved
+    dataPayload.insert(dataPayload.end(), expectedComment.begin(), expectedComment.end());
+    dataPayload.insert(dataPayload.end(), nulPaddingCount, '\0');
+    auto dataBox = BuildAtomHeader(dataPayload.size(), Plugins::MPEG4::FourccType("data"), false);
+    dataBox.insert(dataBox.end(), dataPayload.begin(), dataPayload.end());
+
+    auto infBox = BuildAtomHeader(dataBox.size(), Plugins::MPEG4::FourccType("\xA9inf"), false);
+    infBox.insert(infBox.end(), dataBox.begin(), dataBox.end());
+
+    auto ilstBox = BuildAtomHeader(infBox.size(), Plugins::MPEG4::FourccType("ilst"), false);
+    ilstBox.insert(ilstBox.end(), infBox.begin(), infBox.end());
+
+    std::vector<uint8_t> metaPayload;
+    AppendU32(metaPayload, 0); // version/flags
+    metaPayload.insert(metaPayload.end(), ilstBox.begin(), ilstBox.end());
+    auto metaBox = BuildAtomHeader(metaPayload.size(), Plugins::MPEG4::FourccType("meta"), false);
+    metaBox.insert(metaBox.end(), metaPayload.begin(), metaPayload.end());
+
+    auto udtaBox = BuildAtomHeader(metaBox.size(), Plugins::MPEG4::FourccType("udta"), false);
+    udtaBox.insert(udtaBox.end(), metaBox.begin(), metaBox.end());
+
+    auto moovBox = BuildAtomHeader(udtaBox.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moovBox.insert(moovBox.end(), udtaBox.begin(), udtaBox.end());
+
+    AtomParserTestContext test(moovBox);
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ASSERT_EQ(test.parser.MPEG4ParseAtom(0, &ctx), Status::OK);
+
+    std::string actualComment;
+    ASSERT_TRUE(test.parser.mediaInfo_.general.Get<Tag::MEDIA_COMMENT>(actualComment));
+    EXPECT_EQ(actualComment, expectedComment);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TraditionalEmptyCopyrightPreserved_001
+ * @tc.desc: Verify a recognized zero-length cprt value remains present like FFmpeg metadata
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TraditionalEmptyCopyrightPreserved_001, TestSize.Level1)
+{
+    auto file = BuildTraditionalMetadataFile(Plugins::MPEG4::FourccType("cprt"), {});
+    AtomParserTestContext test(file);
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ASSERT_EQ(test.parser.MPEG4ParseAtom(0, &ctx), Status::OK);
+
+    std::string copyrightValue = "unexpected";
+    ASSERT_TRUE(test.parser.mediaInfo_.general.Get<Tag::MEDIA_COPYRIGHT>(copyrightValue));
+    EXPECT_TRUE(copyrightValue.empty());
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TraditionalNulCopyrightPreserved_001
+ * @tc.desc: Verify a recognized NUL-only cprt value is trimmed but not removed
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TraditionalNulCopyrightPreserved_001, TestSize.Level1)
+{
+    auto file = BuildTraditionalMetadataFile(Plugins::MPEG4::FourccType("cprt"), {'\0'});
+    AtomParserTestContext test(file);
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ASSERT_EQ(test.parser.MPEG4ParseAtom(0, &ctx), Status::OK);
+
+    std::string copyrightValue = "unexpected";
+    ASSERT_TRUE(test.parser.mediaInfo_.general.Get<Tag::MEDIA_COPYRIGHT>(copyrightValue));
+    EXPECT_TRUE(copyrightValue.empty());
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ZeroLengthMetadataDataType_001
+ * @tc.desc: Verify zero-length numeric and unsupported metadata follow FFmpeg type handling
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ZeroLengthMetadataDataType_001, TestSize.Level1)
+{
+    constexpr uint32_t reservedType = 0;
+    constexpr uint32_t utf8Type = 1;
+    constexpr uint32_t utf8SortType = 4;
+    constexpr uint32_t signedIntegerType = 21;
+    constexpr uint32_t unsignedIntegerType = 22;
+    constexpr uint32_t floatType = 23;
+    constexpr uint32_t signedIntegerAltType = 67;
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    std::string key = "copyright";
+    ASSERT_EQ(parser.ReadMetadataString(key, 0, 0, signedIntegerType, &ctx), Status::OK);
+    std::string value;
+    ASSERT_TRUE(parser.mediaInfo_.general.Get<Tag::MEDIA_COPYRIGHT>(value));
+    EXPECT_EQ(value, "0");
+
+    Plugins::MPEG4::MPEG4AtomParser unsupportedParser;
+    ASSERT_EQ(unsupportedParser.ReadMetadataString(key, 0, 0, floatType, &ctx), Status::OK);
+    EXPECT_FALSE(unsupportedParser.mediaInfo_.general.Get<Tag::MEDIA_COPYRIGHT>(value));
+
+    Plugins::MPEG4::MPEG4AtomParser userParser;
+    ctx.isUserMeta = true;
+    for (uint32_t textType : {reservedType, utf8Type, utf8SortType}) {
+        key = "empty_text_" + std::to_string(textType);
+        EXPECT_EQ(userParser.ReadMetadataString(key, 0, 0, textType, &ctx), Status::OK);
+        EXPECT_FALSE(userParser.userFormat_->GetData(key, value));
+    }
+    userParser.userFormat_.reset();
+    EXPECT_EQ(userParser.ReadMetadataString(key, 0, 0, utf8Type, &ctx), Status::OK);
+    userParser.userFormat_ = std::make_shared<Meta>();
+    key = "signed";
+    ASSERT_EQ(userParser.ReadMetadataString(key, 0, 0, signedIntegerType, &ctx), Status::OK);
+    int32_t integerValue = -1;
+    ASSERT_TRUE(userParser.userFormat_->GetData(key, integerValue));
+    EXPECT_EQ(integerValue, 0);
+    key = "unsigned";
+    ASSERT_EQ(userParser.ReadMetadataString(key, 0, 0, unsignedIntegerType, &ctx), Status::OK);
+    ASSERT_TRUE(userParser.userFormat_->GetData(key, value));
+    EXPECT_EQ(value, "0");
+    key = "signed_alt";
+    ASSERT_EQ(userParser.ReadMetadataString(key, 0, 0, signedIntegerAltType, &ctx), Status::OK);
+    ASSERT_TRUE(userParser.userFormat_->GetData(key, integerValue));
+    EXPECT_EQ(integerValue, 0);
+    key = "float";
+    EXPECT_EQ(userParser.ReadMetadataString(key, 0, 0, floatType, &ctx), Status::OK);
+    EXPECT_FALSE(userParser.userFormat_->GetData(key, value));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_UserMetaStringNulPaddingTrim_001
+ * @tc.desc: Verify moov-level user metadata (mdta keys) strings are trimmed at the first NUL like FFmpeg
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_UserMetaStringNulPaddingTrim_001, TestSize.Level1)
+{
+    const std::string expectedValue = "Some Artist Name";
+    constexpr size_t nulPaddingCount = 12;
+    const std::string metaKey = "com.apple.quicktime.artist";
+
+    std::vector<uint8_t> hdlrPayload;
+    AppendU32(hdlrPayload, 0); // version/flags
+    AppendU32(hdlrPayload, 0); // pre_defined
+    AppendU32(hdlrPayload, Plugins::MPEG4::FourccType("mdta"));
+    hdlrPayload.insert(hdlrPayload.end(), 12, '\0'); // reserved
+    hdlrPayload.insert(hdlrPayload.end(), {'m', 'd', 't', 'a', '\0'});
+    auto hdlrBox = BuildAtomHeader(hdlrPayload.size(), Plugins::MPEG4::FourccType("hdlr"), false);
+    hdlrBox.insert(hdlrBox.end(), hdlrPayload.begin(), hdlrPayload.end());
+
+    std::vector<uint8_t> keysPayload;
+    AppendU32(keysPayload, 0); // version/flags
+    AppendU32(keysPayload, 1); // entry_count
+    AppendU32(keysPayload, static_cast<uint32_t>(8 + metaKey.size())); // key_size
+    AppendU32(keysPayload, Plugins::MPEG4::FourccType("mdta"));
+    keysPayload.insert(keysPayload.end(), metaKey.begin(), metaKey.end());
+    auto keysBox = BuildAtomHeader(keysPayload.size(), Plugins::MPEG4::FourccType("keys"), false);
+    keysBox.insert(keysBox.end(), keysPayload.begin(), keysPayload.end());
+
+    std::vector<uint8_t> dataPayload;
+    AppendU32(dataPayload, 1); // dataType: UTF-8
+    AppendU32(dataPayload, 0); // reserved
+    dataPayload.insert(dataPayload.end(), expectedValue.begin(), expectedValue.end());
+    dataPayload.insert(dataPayload.end(), nulPaddingCount, '\0');
+    auto dataBox = BuildAtomHeader(dataPayload.size(), Plugins::MPEG4::FourccType("data"), false);
+    dataBox.insert(dataBox.end(), dataPayload.begin(), dataPayload.end());
+
+    auto indexBox = BuildAtomHeader(dataBox.size(), 1, false); // 1 = metadata key index (BE)
+    indexBox.insert(indexBox.end(), dataBox.begin(), dataBox.end());
+
+    auto ilstBox = BuildAtomHeader(indexBox.size(), Plugins::MPEG4::FourccType("ilst"), false);
+    ilstBox.insert(ilstBox.end(), indexBox.begin(), indexBox.end());
+
+    std::vector<uint8_t> metaPayload;
+    AppendU32(metaPayload, 0); // version/flags
+    metaPayload.insert(metaPayload.end(), hdlrBox.begin(), hdlrBox.end());
+    metaPayload.insert(metaPayload.end(), keysBox.begin(), keysBox.end());
+    metaPayload.insert(metaPayload.end(), ilstBox.begin(), ilstBox.end());
+    auto metaBox = BuildAtomHeader(metaPayload.size(), Plugins::MPEG4::FourccType("meta"), false);
+    metaBox.insert(metaBox.end(), metaPayload.begin(), metaPayload.end());
+
+    auto udtaBox = BuildAtomHeader(metaBox.size(), Plugins::MPEG4::FourccType("udta"), false);
+    udtaBox.insert(udtaBox.end(), metaBox.begin(), metaBox.end());
+
+    auto moovBox = BuildAtomHeader(udtaBox.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moovBox.insert(moovBox.end(), udtaBox.begin(), udtaBox.end());
+
+    AtomParserTestContext test(moovBox);
+    test.parser.userFormat_ = std::make_shared<Meta>();
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ASSERT_EQ(test.parser.MPEG4ParseAtom(0, &ctx), Status::OK);
+
+    std::string actualValue;
+    ASSERT_TRUE(test.parser.userFormat_->GetData(metaKey, actualValue));
+    EXPECT_EQ(actualValue, expectedValue);
+}
+
+constexpr uint32_t EOF_STRADDLE_SAMPLE_SIZE = 4;
+constexpr uint32_t EOF_STRADDLE_PARTIAL_AVAILABLE_SIZE = 2;
+constexpr uint32_t EOF_STRADDLE_BUFFER_CAPACITY = 64;
+constexpr int32_t EOF_STRADDLE_TIMESCALE = 32000;
+constexpr uint32_t EOF_STRADDLE_SAMPLE_COUNT = 2;
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> PrepareEofStraddleTestTrack(
+    Plugins::MPEG4::MPEG4DemuxerPlugin& plugin)
+{
+    constexpr uint32_t testTrackId = 0;
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    if (track == nullptr || helper == nullptr) {
+        return nullptr;
+    }
+    helper->sampleIndexEntry_ = {
+        MakeSampleIndexEntry(0, 0, 0, EOF_STRADDLE_SAMPLE_SIZE),
+        MakeSampleIndexEntry(EOF_STRADDLE_SAMPLE_SIZE, AAC_TEST_CORE_SAMPLES_PER_FRAME,
+            AAC_TEST_CORE_SAMPLES_PER_FRAME, EOF_STRADDLE_SAMPLE_SIZE),
+    };
+    helper->allSamplesSync_ = true;
+    helper->trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper->mimeType_ = MimeType::AUDIO_AAC;
+    helper->rawTotalDuration_ = EOF_STRADDLE_SAMPLE_COUNT * AAC_TEST_CORE_SAMPLES_PER_FRAME;
+    if (helper->AddDurationOverride(EOF_STRADDLE_SAMPLE_COUNT - 1,
+        AAC_TEST_CORE_SAMPLES_PER_FRAME) != Status::OK) {
+        return nullptr;
+    }
+    track->trackIndex = testTrackId;
+    track->trackId = static_cast<int32_t>(testTrackId);
+    track->timeScale = EOF_STRADDLE_TIMESCALE;
+    track->duration = EOF_STRADDLE_SAMPLE_COUNT * AAC_TEST_CORE_SAMPLES_PER_FRAME;
+    track->codecParms.trackType = Plugins::MPEG4::AUDIO_TYPE;
+    track->sampleHelper = helper;
+    plugin.firstTrack_ = track;
+    plugin.lastTrack_ = track;
+    plugin.mediaInfo_.tracks.resize(1);
+    plugin.mediaInfo_.tracks[testTrackId].Set<Tag::MIME_TYPE>(MimeType::AUDIO_AAC);
+    plugin.mediaInfo_.tracks[testTrackId].Set<Tag::AUDIO_SAMPLE_RATE>(EOF_STRADDLE_TIMESCALE);
+    plugin.mediaInfo_.tracks[testTrackId].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(
+        AAC_TEST_CORE_SAMPLES_PER_FRAME);
+    plugin.trackMtx_[testTrackId] = std::make_shared<std::mutex>();
+    plugin.inited_ = true;
+    plugin.seekable_ = Seekable::SEEKABLE;
+    plugin.selectedTrackIds_ = {testTrackId};
+    return track;
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_EofStraddlePartialReadAndEos_001
+ * @tc.desc: Verify a sample extending past EOF is delivered as the available short read (FFmpeg
+ *           mov alignment) and a sample fully beyond EOF terminates with the EOS flag instead of
+ *           looping on END_OF_STREAM without the flag.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_EofStraddlePartialReadAndEos_001, TestSize.Level1)
+{
+    // 6-byte source: EOF_STRADDLE_SAMPLE_SIZE bytes for the first sample, then
+    // EOF_STRADDLE_PARTIAL_AVAILABLE_SIZE bytes available for the truncated second sample.
+    const std::vector<uint8_t> sampleData = {
+        0xAA, 0xBB, 0xCC, 0xDD,
+        0x11, 0x22,
+    };
+    const std::vector<uint8_t> firstExpected = {0xAA, 0xBB, 0xCC, 0xDD};
+    const std::vector<uint8_t> partialExpected = {0x11, 0x22};
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin(MPEG4_PLUGIN_NAME);
+    auto track = PrepareEofStraddleTestTrack(plugin);
+    ASSERT_NE(track, nullptr);
+    plugin.dataSource_ = CreateDataSourceForBytes(sampleData);
+    ASSERT_NE(plugin.dataSource_, nullptr);
+
+    AVBufferWrapper first(EOF_STRADDLE_BUFFER_CAPACITY);
+    ASSERT_EQ(plugin.ReadSample(0, first.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(first.mediaAVBuffer->memory_->GetSize(), EOF_STRADDLE_SAMPLE_SIZE);
+    EXPECT_EQ((first.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)), 0U);
+    const uint8_t* firstData = static_cast<const uint8_t*>(first.mediaAVBuffer->memory_->GetAddr());
+    EXPECT_EQ(std::vector<uint8_t>(firstData, firstData + EOF_STRADDLE_SAMPLE_SIZE), firstExpected);
+
+    AVBufferWrapper partial(EOF_STRADDLE_BUFFER_CAPACITY);
+    ASSERT_EQ(plugin.ReadSample(0, partial.mediaAVBuffer), Status::OK);
+    EXPECT_EQ(partial.mediaAVBuffer->memory_->GetSize(), EOF_STRADDLE_PARTIAL_AVAILABLE_SIZE);
+    EXPECT_EQ((partial.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)), 0U);
+    const uint8_t* partialData = static_cast<const uint8_t*>(partial.mediaAVBuffer->memory_->GetAddr());
+    EXPECT_EQ(std::vector<uint8_t>(partialData, partialData + EOF_STRADDLE_PARTIAL_AVAILABLE_SIZE),
+        partialExpected);
+
+    AVBufferWrapper eos(EOF_STRADDLE_BUFFER_CAPACITY);
+    ASSERT_EQ(plugin.ReadSample(0, eos.mediaAVBuffer), Status::OK);
+    EXPECT_NE((eos.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)), 0U);
+
+    AVBufferWrapper eosAgain(EOF_STRADDLE_BUFFER_CAPACITY);
+    ASSERT_EQ(plugin.ReadSample(0, eosAgain.mediaAVBuffer), Status::OK);
+    EXPECT_NE((eosAgain.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)), 0U);
+}
+
 } // namespace Media
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacProbeDtsDiffOverflow_001
+ * @tc.desc: Regression: the AAC probe tie-break must not wrap on extreme dts. The fixture holds
+ *           two audio tracks with dtsUs ~ 9223372036854000000 and -1000000, whose difference
+ *           overflows a signed subtraction.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeDtsDiffOverflow_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    ASSERT_NE(plugin, nullptr);
+    int32_t fd = -1;
+    MediaInfo mediaInfo;
+
+    // Pre-fix code aborts here under a signed-integer-overflow sanitizer.
+    InitPlugin(TEST_MP4_PATH_AAC_PROBE_DTS_OVERFLOW, plugin, fd, mediaInfo);
+    EXPECT_GE(mediaInfo.tracks.size(), 1);
+}
+
 } // namespace OHOS
