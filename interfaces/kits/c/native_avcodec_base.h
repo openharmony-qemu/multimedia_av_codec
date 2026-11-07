@@ -366,7 +366,7 @@ extern const char *OH_AVCODEC_MIMETYPE_VIDEO_H263;
 /**
  * @brief Enumerates the MIME type of video WMV1 codec.
  *
- * @since 26.2.0
+ * @since 26.1.0
  */
 extern const char *OH_AVCODEC_MIMETYPE_VIDEO_WMV1;
 
