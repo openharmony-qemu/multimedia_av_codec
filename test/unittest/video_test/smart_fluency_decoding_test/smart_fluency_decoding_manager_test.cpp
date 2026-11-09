@@ -829,7 +829,7 @@ HWTEST_F(SFDManagerTest, CleanResources_DrainsReentrantCallback_042, TestSize.Le
  * @tc.desc: MV upload must not be requested in I-frame-only mode.
  * @tc.type: FUNC
  */
-HWTEST_F(SFDManagerTest, EnableMVOutput_IframeOnly_027, TestSize.Level1)
+HWTEST_F(SFDManagerTest, EnableMVOutput_IframeOnly_043, TestSize.Level1)
 {
     SmartFluencyDecodingManager manager("video/avc", AVCODEC_TYPE_VIDEO_DECODER);
     Format format;
