@@ -100,6 +100,7 @@ ohos_executable("av_codec_demo") {
     "./e2e_demo/avcodec_e2e_demo.cpp",
     "./e2e_demo/avcodec_e2e_demo_api10.cpp",
     "./video_demo/avcodec_video_decoder_demo.cpp",
+    "./video_demo/avcodec_video_decoder_iframe_demo.cpp",
     "./video_demo/avcodec_video_decoder_inner_demo.cpp",
   ]
 

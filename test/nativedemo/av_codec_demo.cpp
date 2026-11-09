@@ -37,6 +37,7 @@
 #include "avcodec_audio_g711mu_encoder_demo.h"
 #include "codeclist_demo.h"
 #include "avcodec_video_decoder_demo.h"
+#include "avcodec_video_decoder_iframe_demo.h"
 #include "avcodec_video_decoder_inner_demo.h"
 #include "avcodec_audio_avbuffer_decoder_demo.h"
 #include "avcodec_e2e_demo.h"
@@ -330,6 +331,32 @@ static int RunVideoDecoder()
     return 0;
 }
 
+static int RunVideoIframeDecoder()
+{
+    cout << "I-frame-only H264 software decoder demo" << endl;
+    cout << "input file (default: /data/test/test.h264): ";
+    string inputPath;
+    (void)getline(cin, inputPath);
+    if (inputPath.empty()) {
+        inputPath = "/data/test/test.h264";
+    }
+    cout << "output yuv file (default: /data/test/out.yuv): ";
+    string outputPath;
+    (void)getline(cin, outputPath);
+    if (outputPath.empty()) {
+        outputPath = "/data/test/out.yuv";
+    }
+
+    auto videoDec = std::make_unique<VDecIframeDemo>();
+    if (videoDec == nullptr) {
+        cout << "video iframe decoder is null" << endl;
+        return 0;
+    }
+    videoDec->RunCase(inputPath, outputPath);
+    cout << "demo video iframe decoder end" << endl;
+    return 0;
+}
+
 static int RunVideoDecoderDrm()
 {
     cout << "RunVideoDecoderDrm: " << endl;
@@ -433,6 +460,7 @@ static void OptionPrint()
     cout << "11:Video Decoder DRM" << endl;
     cout << "12:E2E demo" << endl;
     cout << "13:Audio AVBuffer Decoder with DRM" << endl;
+    cout << "14:Video Decoder I-frame only" << endl;
 }
 
 int main()
@@ -466,6 +494,8 @@ int main()
         (void)RunE2EDemo();
     } else if (mode == "13") {
         (void)RunAudioAVBufferDecoderDrm();
+    } else if (mode == "14") {
+        (void)RunVideoIframeDecoder();
     } else {
         cout << "no that selection" << endl;
     }
