@@ -19,20 +19,43 @@
 
 namespace OHOS {
 namespace Memory {
+// Never construct a real MemMgrClient here: it is an IPC stub
+// (IRemoteStub<IStandardMemMgrClient>) whose construction requires binder IPC
+// infrastructure and aborts in the unit test sandbox (see crash in
+// ReclaimManager_TruncateWatermarkTrigger_027). The weak stub functions below
+// never dereference `this`, so returning a reference to raw static storage is
+// enough and keeps the unit test free of IPC dependencies.
 __attribute__((weak)) MemMgrClient &MemMgrClient::GetInstance()
 {
-    static MemMgrClient instance;
-    return instance;
+    alignas(MemMgrClient) static char storage[sizeof(MemMgrClient)] = { 0 };
+    return *reinterpret_cast<MemMgrClient *>(storage);
 }
 
 __attribute__((weak)) MemMgrClient::MemMgrClient() = default;
 __attribute__((weak)) MemMgrClient::~MemMgrClient() = default;
 
+__attribute__((weak)) int32_t MemMgrClient::NotifyProcessStatus(pid_t pid, int32_t status, int32_t start, int32_t saId)
+{
+    (void)pid;
+    (void)status;
+    (void)start;
+    (void)saId;
+    return 0;
+}
+
+__attribute__((weak)) int32_t MemMgrClient::SetCritical(pid_t pid, bool flag, int32_t saId)
+{
+    (void)pid;
+    (void)flag;
+    (void)saId;
+    return 0;
+}
+
 __attribute__((weak)) int32_t MemMgrClient::GetProcessPriority(const std::vector<pid_t> &pids,
-                                                               ProcessPriorityList &result)
+                                                               ProcessPrioritiesList &result)
 {
     for (size_t i = 0; i < pids.size(); ++i) {
-        result.Add(pids[i], i == 0 ? 0 : 500);
+        result.AddProcessInfo(pids[i], i == 0 ? 0 : 500);
     }
     return 0;
 }

@@ -14,7 +14,6 @@
  */
 
 #include "reclaim_common.h"
-#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <iostream>

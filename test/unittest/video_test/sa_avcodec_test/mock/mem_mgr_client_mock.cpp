@@ -68,6 +68,15 @@ int32_t MemMgrClient::SetCritical(pid_t pid, bool flag, int32_t saId)
     return mock->SetCritical(pid, flag, saId);
 }
 
+int32_t MemMgrClient::GetProcessPriority(const std::vector<pid_t> &pids, ProcessPriorityList &result)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    UNITTEST_INFO_LOG("pids size:%zu", pids.size());
+    auto mock = g_mockObject.lock();
+    UNITTEST_CHECK_AND_RETURN_RET_LOG(mock != nullptr, AVCS_ERR_UNKNOWN, "mock object is nullptr");
+    return mock->GetProcessPriority(pids, result);
+}
+
 // Mock functions for AVCodecServerManager function pointers
 int32_t MockSetCriticalForFuncPtr(int32_t pid, bool critical, int32_t saId)
 {

@@ -15,15 +15,21 @@
 #ifndef VIDEODEC_RECLAIM_COMMON_H
 #define VIDEODEC_RECLAIM_COMMON_H
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <sys/types.h>
+#include <unistd.h>
 #include <vector>
 #include "avcodec_errors.h"
 
 #if defined(VIDEODEC_CAPI_UNIT_TEST) || defined(VIDEODEC_INNER_UNIT_TEST)
+#include <thread>
+#include "avcodec_monitor.h"
 #include "videodec_reclaim_sample.h"
 #endif
 
