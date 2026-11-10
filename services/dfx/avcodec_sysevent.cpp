@@ -23,7 +23,6 @@
 #include <openssl/evp.h>
 #include "hisysevent.h"
 #include <nlohmann/json.hpp>
-#include <iomanip>
 
 using Json = nlohmann::json;
 namespace {
@@ -157,22 +156,41 @@ void FaultRecordAudioEventWrite(AudioSourceFaultInfo& audioSourceFaultInfo)
 
 void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
 {
-    // 使用泄漏式存储避免进程退出期分离线程访问已析构的函数级 static（heap-use-after-free）
     static auto* lastUpdateTime = new std::chrono::system_clock::time_point(std::chrono::system_clock::now());
     static auto* reportMap = new std::map<std::string, SourceStatisticsInfo>();
     static auto* sourceMutex = new std::mutex();
+
     std::lock_guard<std::mutex> lock(*sourceMutex);
-    PushReportInfoToMap(*reportMap, sourceReportInfo);
+    Json json;
+    uint8_t hash[EVP_MAX_MD_SIZE];
+    uint32_t hashLen;
+    EVP_Digest(sourceReportInfo.ca_.c_str(), sourceReportInfo.ca_.size(), hash, &hashLen, EVP_sha256(), NULL);
+    json["APP_NAME"] = sourceReportInfo.appName_;
+    json["MEDIA_EVENTS"]["SOURCE_TYPE"] = sourceReportInfo.sourceType_;
+    json["MEDIA_EVENTS"]["SOURCE_URI"] = sourceReportInfo.sourceUri_;
+    json["MEDIA_EVENTS"]["PLAY_STRATEGY_DURATION"] = sourceReportInfo.playStrategyDuration_;
+    json["MEDIA_EVENTS"]["PLAY_STRATEGY_BUFFER_DURATION_FOR_PLAYING"] =
+        sourceReportInfo.playStrateBufferDurationForPlaying_;
+    json["MEDIA_EVENTS"]["BITRATE"] = sourceReportInfo.bitRate_;
+    json["MEDIA_EVENTS"]["VIDEO_STREAM_CNT"] = sourceReportInfo.videoStreamCnt_;
+    json["MEDIA_EVENTS"]["AUDIO_STREAM_CNT"] = sourceReportInfo.audioStreamCnt_;
+    json["MEDIA_EVENTS"]["SUBTITLE_STREAM_CNT"] = sourceReportInfo.subtitleCnt_;
+    json["MEDIA_EVENTS"]["CERT_ISSUER_NAMES"] = sourceReportInfo.ca_;
+    json["MEDIA_EVENTS"]["CERT_HASH"] = hash;
+    std::string jsonString = json.dump();
+    reportInfoList.push_back(jsonString);
     auto currentTime = std::chrono::system_clock::now();
-    auto diff = currentTime - *lastUpdateTime;
+    auto diff = currentTime - lastUpdateTime;
     auto hour = std::chrono::duration_cast<std::chrono::hours>(diff).count();
-    if (hour >= SOURCE_STATISTICS_REPORT_HOURS || reportMap->size() >= SOURCE_STATISTICS_SIZE_MAX) {
-        HiSysEventWrite(OHOS::HiviewDFX::HiSysEvent::Domain::MULTI_MEDIA,
-            "SOURCE_STATISTICS",
-            OHOS::HiviewDFX::HiSysEvent::EventType::STATISTIC,
-            "EVENTS", SourceStatisticsReportInfoMapToString(*reportMap));
-        *lastUpdateTime = currentTime;
-        reportMap->clear();
+    if (hour >= SOURCE_STATISTICS_REPORT_HOURS) {
+        for (auto& report : reportInfoList) {
+            HiSysEventWrite(OHOS::HiviewDFX::HiSysEvent::Domain::MULTI_MEDIA,
+                "SOURCE_STATISTICS",
+                OHOS::HiviewDFX::HiSysEvent::EventType::STATISTIC,
+                "EVENTS", report);
+        }
+        reportInfoList.clear();
+        lastUpdateTime = currentTime;
     }
 }
 } // namespace MediaAVCodec
