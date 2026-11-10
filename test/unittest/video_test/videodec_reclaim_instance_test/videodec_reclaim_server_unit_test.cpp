@@ -16,6 +16,7 @@
 #include "reclaim_common.h"
 #include <gmock/gmock.h>
 #include <shared_mutex>
+#include <unordered_map>
 #include <utility>
 #include "avcodec_info.h"
 #include "avcodec_server_manager.h"
@@ -399,6 +400,270 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_042, TestSiz
 
     EXPECT_EQ(AVCS_ERR_OK, server->Reset());
     EXPECT_EQ(CodecServer::INITIALIZED, server->status_);
+}
+
+/**
+ * Start 失败·DMA 内存不足（MEM_INSUFFICIENT）场景的 stub 触发层用例。
+ * 口径与业务代码一致（codec_service_stub.cpp Start）：
+ *  - 触发：硬解视频解码 Start 返回 AVCS_ERR_NO_MEMORY（带参 lackSize 出参，无 >0 门槛）
+ *  - 判停：ReclaimLoop 累计释放 freed >= lackSize（requireNonZeroDma=true，零计量候选白杀）
+ *  - 收尾：无论是否凑够缺口都重试一次 Start；本实例被 ReserveVictim 预定时取消评估门，
+ *    以原始 NO_MEMORY 返回不重试
+ */
+class ReclaimStartDmaTest : public ReclaimStartErrorTest {
+public:
+    static constexpr pid_t VICTIM_PID = 7201;
+    static constexpr int32_t FIRST_VICTIM_INSTANCE_ID = 92500;
+
+    void TearDown(void) override
+    {
+        // 用例 6 预设的 victim 预定需清理，避免泄漏到同 binary 后续用例
+        ReclaimManager::GetInstance().ClearVictimReservation(ReclaimStartErrorTest::TEST_INSTANCE_ID);
+        RemoveVictimInstances();
+        ReclaimStartErrorTest::TearDown();
+    }
+
+    static void AddVictimInstance(int32_t instanceId, uint32_t dmaUsage)
+    {
+        sptr<CodecServiceStub> stub = CodecServiceStub::Create(instanceId);
+        ASSERT_TRUE(stub != nullptr);
+        sptr<IRemoteObject> object = stub->AsObject();
+        ASSERT_TRUE(object != nullptr);
+
+        InstanceInfo info;
+        info.instanceId = instanceId;
+        info.caller.pid = VICTIM_PID;
+        info.codecType = AVCODEC_TYPE_VIDEO_DECODER;
+        info.videoCodecType = VideoCodecType::DECODER_HARDWARE;
+        info.isReclaimSubscribed = true;
+        info.dmaUsage = dmaUsage;
+
+        auto &mgr = AVCodecServerManager::GetInstance();
+        std::lock_guard<std::shared_mutex> lock(mgr.mutex_);
+        mgr.codecStubMap_.emplace(VICTIM_PID, std::make_pair(object, info));
+    }
+
+    static bool HasVictim(int32_t instanceId)
+    {
+        return AVCodecServerManager::GetInstance().GetInstanceInfoByInstanceId(instanceId).has_value();
+    }
+
+private:
+    static void RemoveVictimInstances()
+    {
+        auto &mgr = AVCodecServerManager::GetInstance();
+        std::vector<sptr<IRemoteObject>> released;
+        {
+            std::lock_guard<std::shared_mutex> lock(mgr.mutex_);
+            auto range = mgr.codecStubMap_.equal_range(VICTIM_PID);
+            for (auto it = range.first; it != range.second;) {
+                released.push_back(it->second.first);
+                it = mgr.codecStubMap_.erase(it);
+            }
+        }
+        released.clear();
+    }
+};
+
+/**
+ * @tc.name      : ReclaimStart_DmaInsufficientReclaimRetry_036
+ * @tc.desc      : Start NO_MEMORY with lackSize triggers MEM_INSUFFICIENT reclaim, retry succeeds
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaInsufficientReclaimRetry_036, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2) // 首次失败(带缺口出参)，回收后重试成功
+        .WillOnce(DoAll(SetArgPointee<0>(250), Return(AVCS_ERR_NO_MEMORY)))
+        .WillOnce(Return(AVCS_ERR_OK));
+
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 300); // dma 300 >= lack 250：回收该候选即达标
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID)); // victim 已被回收凑缺口
+}
+
+/**
+ * @tc.name      : ReclaimStart_DmaNoCandidateStillRetry_038
+ * @tc.desc      : No candidate: reclaim frees nothing, Start still retries once
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaNoCandidateStillRetry_038, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
+        .WillOnce(DoAll(SetArgPointee<0>(250), Return(AVCS_ERR_NO_MEMORY)))
+        .WillOnce(Return(AVCS_ERR_OK));
+
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_OK, stub->Start()); // 收尾语义：无论是否凑够缺口都重试
+}
+
+/**
+ * @tc.name      : ReclaimStart_DmaPartialFreedStillRetry_038
+ * @tc.desc      : Candidates exhausted below lack: reclaim all, retry Start anyway
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaPartialFreedStillRetry_038, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
+        .WillOnce(DoAll(SetArgPointee<0>(1000), Return(AVCS_ERR_NO_MEMORY)))
+        .WillOnce(Return(AVCS_ERR_OK));
+
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 100); // 可释放总量 100 < 缺口 1000：候选耗尽仍重试
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID)); // 唯一候选已被消费
+}
+
+/**
+ * @tc.name      : ReclaimStart_DmaZeroLackNoReclaimButRetry_038
+ * @tc.desc      : lackSize 0: stop condition met immediately, no reclaim, Start still retries
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroLackNoReclaimButRetry_038, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
+        .WillOnce(DoAll(SetArgPointee<0>(0), Return(AVCS_ERR_NO_MEMORY)))
+        .WillOnce(Return(AVCS_ERR_OK));
+
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 300); // 可回收，但 lack 0 使判停即刻满足
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_TRUE(HasVictim(FIRST_VICTIM_INSTANCE_ID)); // 零缺口：不回收任何实例
+}
+
+/**
+ * @tc.name      : ReclaimStart_DmaZeroDmaCandidateFiltered_038
+ * @tc.desc      : Zero-dma candidate is filtered as useless for the gap (requireNonZeroDma)
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroDmaCandidateFiltered_038, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
+        .WillOnce(DoAll(SetArgPointee<0>(50), Return(AVCS_ERR_NO_MEMORY)))
+        .WillOnce(Return(AVCS_ERR_OK));
+
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 0);       // 零计量：对凑缺口无贡献，白杀
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID + 1, 100); // 释放后 freed 100 >= lack 50 达标
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_TRUE(HasVictim(FIRST_VICTIM_INSTANCE_ID));      // 零计量候选不被实例级回收
+    EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID + 1)); // 有计量候选被回收凑缺口
+}
+
+/**
+ * @tc.name      : ReclaimStart_DmaVictimReservedNoRetry_036
+ * @tc.desc      : Trigger instance reserved as victim: evaluation canceled, original NO_MEMORY, no retry
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaVictimReservedNoRetry_036, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1) // 不重试：评估门被预定取消
+        .WillOnce(DoAll(SetArgPointee<0>(250), Return(AVCS_ERR_NO_MEMORY)));
+
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    // 模拟另一条编排正将本实例选为 victim（持锁等待评估槽期间被预定）
+    ReclaimManager::GetInstance().ReserveVictim(ReclaimStartErrorTest::TEST_INSTANCE_ID);
+    EXPECT_EQ(AVCS_ERR_NO_MEMORY, stub->Start()); // 以原始内存不足错误退出
+}
+
+/**
+ * @tc.name      : ReclaimStart_DmaRetryStillNoMemory_036
+ * @tc.desc      : Retry after reclaim still fails with NO_MEMORY
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaRetryStillNoMemory_036, TestSize.Level1)
+{
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
+        .WillOnce(DoAll(SetArgPointee<0>(250), Return(AVCS_ERR_NO_MEMORY)))
+        .WillOnce(Return(AVCS_ERR_NO_MEMORY)); // 重试仍失败：资源依旧不足
+
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 300);
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_NO_MEMORY, stub->Start());
+    EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID)); // 重试前回收已发生
+}
+
+/**
+ * MEM_INSUFFICIENT 路线 AMS 兜底候选过滤（直接调用 manager 收集段私有接口，
+ * -Dprivate=public 下与既有 codecStubMap_ 直访同范式）。
+ */
+class ReclaimDmaKillFilterTest : public testing::Test {
+public:
+    static void SetUpTestCase(void) {}
+    static void TearDownTestCase(void) {}
+};
+
+/**
+ * @tc.name      : ReclaimManager_LocalKillCandidateZeroDmaFiltered_051
+ * @tc.desc      : DMA route filters zero-dma pids from AMS kill candidates; watermark route keeps them
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_LocalKillCandidateZeroDmaFiltered_051, TestSize.Level1)
+{
+    auto &mgr = AVCodecServerManager::GetInstance();
+    // 两个本地 owner 均达分数线(500 >= 250)且严格低于触发方(500 > 0)：仅 dma 取值不同
+    std::vector<KillCandidate> owners = {
+        KillCandidate{ 7201, 0, 0, false, "", -1 },    // 零计量：杀之对凑缺口无贡献
+        KillCandidate{ 7202, 100, 0, false, "", -1 },  // dma 100：可被计入累计释放
+    };
+    std::unordered_map<pid_t, int32_t> prioMap = { { 7201, 500 }, { 7202, 500 } };
+    constexpr int32_t triggerPrio = 0;
+
+    std::vector<KillCandidate> cands;
+    mgr.AppendLocalKillCandidates(owners, prioMap, triggerPrio, true, cands); // requireNonZeroDma
+    ASSERT_EQ(1u, cands.size());
+    EXPECT_EQ(7202, cands.front().pid); // DMA 路线：仅保留有计量 pid
+
+    cands.clear();
+    mgr.AppendLocalKillCandidates(owners, prioMap, triggerPrio, false, cands); // 水位路线不过滤
+    EXPECT_EQ(2u, cands.size());
+}
+
+/**
+ * @tc.name      : ReclaimManager_ExternalKillCandidateExcludedDmaRoute_051
+ * @tc.desc      : DMA route excludes external (lake-side) kill candidates
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_ExternalKillCandidateExcludedDmaRoute_051, TestSize.Level1)
+{
+    auto &mgr = AVCodecServerManager::GetInstance();
+    // 湖内候选：按 bundleName 查杀、无 dma 计量（CollectKillOwners 恒置 0）
+    std::vector<KillCandidate> owners = {
+        KillCandidate{ 8100, 0, 0, true, "com.example.external", 0 },
+    };
+    std::unordered_map<pid_t, int32_t> prioMap = { { 8100, 500 } };
+    constexpr pid_t triggerPid = 9999; // 与 owner pid 不同：不整组排除
+    constexpr int32_t triggerPrio = 0;
+
+    std::vector<KillCandidate> cands;
+    mgr.AppendExternalKillCandidates(triggerPid, triggerPrio, owners, prioMap, true, cands); // requireNonZeroDma
+    EXPECT_TRUE(cands.empty()); // DMA 路线：湖内候选全不参与
+
+    mgr.AppendExternalKillCandidates(triggerPid, triggerPrio, owners, prioMap, false, cands); // 水位路线可杀
+    ASSERT_EQ(1u, cands.size());
+    EXPECT_EQ(8100, cands.front().pid);
+    EXPECT_EQ("com.example.external", cands.front().bundleName);
 }
 
 class ReclaimMemInsufficientTest : public testing::Test {
