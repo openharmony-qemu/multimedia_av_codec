@@ -23,6 +23,7 @@
 #include <openssl/evp.h>
 #include "hisysevent.h"
 #include <nlohmann/json.hpp>
+#include <iomanip>
 
 using Json = nlohmann::json;
 namespace {
