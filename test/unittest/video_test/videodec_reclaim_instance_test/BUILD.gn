@@ -268,7 +268,7 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   }
 
   sources = [
-    "./mock/process_priority_stub.cpp",
+    "./mock/mem_mgr_priority_stub.cpp",
     "$av_codec_root_dir/frameworks/native/common/avcodec_errors.cpp",
     "$av_codec_root_dir/services/dfx/avcodec_dfx_component.cpp",
     "$av_codec_root_dir/services/services/codec/ipc/codec_listener_proxy.cpp",
