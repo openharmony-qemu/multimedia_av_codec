@@ -55,9 +55,12 @@ void PlayListDownloader::Init()
             std::forward<decltype(request)>(request));
     };
     updateTask_ = std::make_shared<Task>(std::string("OS_FragmentListUpdate"), "", TaskType::SINGLETON);
-    updateTask_->RegisterJob([this] {
-        UpdateManifest();
-        size_t updateTime = GetLiveUpdateGap();
+    updateTask_->RegisterJob([weakDownloader] {
+        auto shareDownloader = weakDownloader.lock();
+        FALSE_RETURN_V_MSG_E(shareDownloader != nullptr, static_cast<size_t>(PLAYLIST_UPDATE_RATE),
+            "task job, playlist downloader already destructed.");
+        shareDownloader->UpdateManifest();
+        size_t updateTime = shareDownloader->GetLiveUpdateGap();
         if (updateTime > 0 && updateTime > static_cast<size_t>(PLAYLIST_UPDATE_RATE)) {
             return updateTime;
         }
