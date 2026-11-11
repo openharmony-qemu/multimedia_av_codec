@@ -1602,7 +1602,7 @@ extern const char *OH_MD_KEY_VIDEO_SET_DMABUF_NAME_SUFFIX;
  * Query the {@link OH_AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME} and configure the decoder,
  * This key takes effect only in the {@link OH_VideoDecoder_Configure} configuration.
  * Phase.
- * @since 26.2.0
+ * @since 26.1.0
  */
 extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
 
