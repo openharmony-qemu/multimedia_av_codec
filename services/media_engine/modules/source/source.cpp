@@ -405,7 +405,7 @@ void Source::SetInterruptState(bool isInterruptNeeded)
     std::unique_lock<std::mutex> lock(mutex_);
     isInterruptNeeded_ = isInterruptNeeded;
     {
-        std::lock_guard<std::mutex> lock(pluginMutex_);
+        std::lock_guard<std::mutex> pluginLock(pluginMutex_);
         if (plugin_) {
             plugin_->SetInterruptState(isInterruptNeeded_);
         }
