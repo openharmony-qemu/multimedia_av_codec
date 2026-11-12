@@ -38,11 +38,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_RegisterBeforePrepare_001, Te
 }
 
 /**
- * @tc.name      : VideoDecReclaim_RegisterAfterPrepare_008
+ * @tc.name      : VideoDecReclaim_RegisterAfterPrepare_005
  * @tc.desc      : Registering after Prepare succeeds per current implementation
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_RegisterAfterPrepare_008, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_RegisterAfterPrepare_005, TestSize.Level1)
 {
     auto victim = CreateVictim();
     ASSERT_NE(nullptr, victim);
@@ -54,11 +54,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_RegisterAfterPrepare_008, Tes
 }
 
 /**
- * @tc.name      : VideoDecReclaim_Reregister_009
+ * @tc.name      : VideoDecReclaim_Reregister_006
  * @tc.desc      : Duplicate registration is rejected (no override)
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_Reregister_009, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_Reregister_006, TestSize.Level1)
 {
     auto victim = CreateVictim();
     ASSERT_NE(nullptr, victim);
@@ -82,11 +82,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_InnerRegisterInvalid_018, Tes
 }
 
 /**
- * @tc.name      : VideoDecReclaim_SoftwareCreateNoReclaim_024
+ * @tc.name      : VideoDecReclaim_SoftwareCreateNoReclaim_007
  * @tc.desc      : Software decoder creation does not trigger watermark evaluation
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SoftwareCreateNoReclaim_024, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SoftwareCreateNoReclaim_007, TestSize.Level1)
 {
     auto capability = CodecListMockFactory::GetCapabilityByCategory(CodecMimeType::VIDEO_AVC.data(), false,
                                                                   AVCodecCategory::AVCODEC_SOFTWARE);
@@ -108,11 +108,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SoftwareCreateNoReclaim_024, 
 }
 
 /**
- * @tc.name      : VideoDecReclaim_SecureDecoderByName_033
+ * @tc.name      : VideoDecReclaim_SecureDecoderByName_010
  * @tc.desc      : byname secure decoder (name ends .secure) is identified as secure
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderByName_033, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderByName_010, TestSize.Level1)
 {
     auto codeclist = AVCodecListFactory::CreateAVCodecList();
     if (codeclist == nullptr) { GTEST_SKIP() << "No codeclist available"; }
@@ -148,11 +148,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderByName_033, Test
 }
 
 /**
- * @tc.name      : VideoDecReclaim_SecureDecoderLimit_034
+ * @tc.name      : VideoDecReclaim_SecureDecoderLimit_011
  * @tc.desc      : Secure decoder at capability limit: create fails, no reclaim or kill
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderLimit_034, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderLimit_011, TestSize.Level1)
 {
     auto codeclist = AVCodecListFactory::CreateAVCodecList();
     if (codeclist == nullptr) { GTEST_SKIP() << "No codeclist available"; }
@@ -193,11 +193,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderLimit_034, TestS
 }
 
 /**
- * @tc.name      : VideoDecReclaim_UnreclaimedNoCallback_055
+ * @tc.name      : VideoDecReclaim_UnreclaimedNoCallback_022
  * @tc.desc      : Non-reclaimed instance never receives reclaim callback during lifecycle
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_UnreclaimedNoCallback_055, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_UnreclaimedNoCallback_022, TestSize.Level1)
 {
     auto victim = CreateVictim();
     ASSERT_NE(nullptr, victim);
@@ -224,11 +224,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_UnreclaimedNoCallback_055, Te
 }
 
 /**
- * @tc.name      : VideoDecReclaim_CreateLatencyBelow_063
+ * @tc.name      : VideoDecReclaim_CreateLatencyBelow_028
  * @tc.desc      : Create latency below watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateLatencyBelow_063, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateLatencyBelow_028, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     std::vector<int64_t> samples =
@@ -238,11 +238,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateLatencyBelow_063, TestS
 }
 
 /**
- * @tc.name      : VideoDecReclaim_CreateLatencyAt_063
+ * @tc.name      : VideoDecReclaim_CreateLatencyAt_028
  * @tc.desc      : Create latency at watermark including reclaim evaluation overhead
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateLatencyAt_063, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateLatencyAt_028, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
@@ -253,11 +253,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_CreateLatencyAt_063, TestSize
 }
 
 /**
- * @tc.name      : VideoDecReclaim_StartLatencyBelow_064
+ * @tc.name      : VideoDecReclaim_StartLatencyBelow_029
  * @tc.desc      : Start latency below DMA watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_StartLatencyBelow_064, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_StartLatencyBelow_029, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     std::vector<int64_t> samples =
@@ -267,11 +267,11 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_StartLatencyBelow_064, TestSi
 }
 
 /**
- * @tc.name      : VideoDecReclaim_StartLatencyAt_064
+ * @tc.name      : VideoDecReclaim_StartLatencyAt_029
  * @tc.desc      : Start latency at DMA watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_StartLatencyAt_064, TestSize.Level1)
+HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_StartLatencyAt_029, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
