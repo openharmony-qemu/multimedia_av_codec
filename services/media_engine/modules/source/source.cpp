@@ -565,6 +565,7 @@ Status Source::FindPlugin(const std::shared_ptr<MediaSource>& source)
     }
     auto plugin = Plugins::PluginManagerV2::Instance().CreatePluginByMime(Plugins::PluginType::SOURCE, protocol_);
     if (plugin != nullptr) {
+        std::lock_guard<std::mutex> lock(mutex_);
         plugin_ = std::static_pointer_cast<SourcePlugin>(plugin);
         plugin_->SetInterruptState(isInterruptNeeded_);
         return Status::OK;
