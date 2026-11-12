@@ -1070,7 +1070,15 @@ int32_t CodecServer::SetParameter(const Format &format)
 
     if (sfdManager_) {
         bool wasReportable = sfdManager_->ShouldReportDfx();
-        sfdManager_->Configure(format);
+        // ONLY_I_FRAME takes effect only in Configure. Ignore it in SetParameter; if it
+        // is the only key of this update, skip the SFD update entirely.
+        Format sfdFormat = format;
+        sfdFormat.RemoveKey(Media::Tag::VIDEO_DECODER_ONLY_I_FRAME);
+        std::vector<std::string> sfdKeys;
+        sfdFormat.GetKeys(sfdKeys);
+        if (!sfdKeys.empty()) {
+            sfdManager_->Configure(sfdFormat);
+        }
         bool isReportable = sfdManager_->ShouldReportDfx();
         if (!wasReportable && isReportable) {
             OnInstanceAdvancedFeatureEvent("SmartFluencyDecoding", nullptr);

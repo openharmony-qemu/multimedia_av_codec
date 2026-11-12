@@ -293,9 +293,14 @@ bool SmartFluencyDecodingManager::ShouldReportDfx() const
 void SmartFluencyDecodingManager::EnableMVOutput(Media::Format& format)
 {
     std::shared_lock<std::shared_mutex> lock(sfdMutex_);
-    if (sfd_ != nullptr && !sfd_->IsIframeOnly()) {
-        format.PutIntValue(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, 1);
+    if (sfd_ == nullptr) {
+        return;
     }
+    if (sfd_->IsIframeOnly()) {
+        format.RemoveKey(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD);
+        return;
+    }
+    format.PutIntValue(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, 1);
 }
 
 bool SmartFluencyDecodingManager::IsCodecSupported(const std::string& codecMime, AVCodecType codecType, bool isSecure)

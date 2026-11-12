@@ -108,6 +108,10 @@ std::unique_ptr<SmartFluencyDecoding> SmartFluencyDecodingBuilder::Build()
     auto instance = std::make_unique<SmartFluencyDecoding>();
     CHECK_AND_RETURN_RET_LOG(instance != nullptr, nullptr, "Failed to create SmartFluencyDecoding instance");
     int32_t ret = instance->Initialize(config_);
+    if (ret == AVCS_ERR_UNSUPPORT) {
+        AVCODEC_LOGW("I-frame-only unavailable and no SFD config configured, SFD is not created");
+        return nullptr;
+    }
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, nullptr, "Failed to initialize SmartFluencyDecoding"
         ",ret=%{public}d", ret);
     if (playbackSpeed_.has_value()) {

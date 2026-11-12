@@ -78,7 +78,7 @@ int32_t SmartFluencyDecoding::Initialize(const SFDConfig& config)
         AVCS_ERR_INVALID_VAL, "Unsupported codec type");
     config_ = config;
     int32_t ret = InitializeInternal();
-    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == 0, AVCS_ERR_UNKNOWN, "Failed to initialize internal components");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Failed to initialize internal components");
     isInitialized_ = true;
     AVCODEC_LOGI_WITH_TAG("sfd initialized: %{public}dx%{public}d, codecType=%{public}d, mode=%{public}d",
         config.width, config.height, static_cast<int32_t>(config.codecType), static_cast<int32_t>(config.initMode));
@@ -88,17 +88,25 @@ int32_t SmartFluencyDecoding::Initialize(const SFDConfig& config)
 int32_t SmartFluencyDecoding::InitializeInternal()
 {
     if (config_.subFeature == SfdSubFeature::IFRAME_ONLY) {
+        if (config_.initMode != RetentionStrategyType::INVALID || config_.retentionRatio.has_value()) {
+            AVCODEC_LOGW_WITH_TAG("I-frame-only is enabled; SFD retention config "
+                "(mode=%{public}d, ratio=%{public}.3f) is ignored",
+                static_cast<int32_t>(config_.initMode), config_.retentionRatio.value_or(-1.0));
+        }
         EnsureNaluAnalyzer();
         if (naluAnalyzer_ != nullptr && naluAnalyzer_->IsShouldDropSupported()) {
             strategy_ = std::make_unique<IframeOnlyStrategy>();
         } else {
             // Degrade: follow the ordinary SFD configuration instead.
+            // No packet-level pre-drop happens in this case. fcodec still applies
+            // AVDISCARD_NONINTRA for H.264, which keeps all I slices including non-IDR
+            // I frames, so the decoded output may contain non-IDR I frames.
             AVCODEC_LOGW_WITH_TAG("I-frame-only unavailable (%{public}s), follow SFD config",
                 (naluAnalyzer_ == nullptr) ? "analyzer-load-failed" : "missing-should-drop-symbol");
             config_.subFeature = SfdSubFeature::RATIO;
             if (config_.initMode == RetentionStrategyType::INVALID) {
-                // No retention configured: passthrough, keeping strategy_ non-null.
-                config_.initMode = RetentionStrategyType::FULL;
+                // No SFD config to fall back to: keep the original behavior (no SFD instance).
+                return AVCS_ERR_UNSUPPORT;
             }
         }
     }
@@ -374,6 +382,7 @@ void SmartFluencyDecoding::ExecutePreDrop(uint32_t index, std::shared_ptr<AVBuff
         });
     }
 }
+
 std::shared_ptr<AVBuffer> SmartFluencyDecoding::FetchInputBufferAndCapabilities(
     uint32_t index, StrategyCaps& caps)
 {
@@ -547,10 +556,8 @@ void SmartFluencyDecoding::UpdateRetentionFeedback(bool shouldRetain)
 bool SmartFluencyDecoding::MakePostDecodeDecision(uint32_t index, int64_t pts,
     const sptr<SurfaceBuffer> surfaceBuffer, bool mvCacheInvalidated)
 {
-    if (IsIframeOnly()) {
-        // I-frame-only: no post-decode filtering, everything decoded is delivered.
-        return true;
-    }
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(IsIframeOnly(), true,
+        "I-frame-only: no post-decode filtering, everything decoded is delivered.");
     PostDecCost cost;
 #ifdef SFD_DEBUG
     cost.startUs = GetCurrentSysTimeUs();
