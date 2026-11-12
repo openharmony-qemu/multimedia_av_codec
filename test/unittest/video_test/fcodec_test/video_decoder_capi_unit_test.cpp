@@ -1184,6 +1184,50 @@ HWTEST_F(VideoCodeCapiDecoderUnitTest, videoDecoder_getOutputBuffer_01, TestSize
     EXPECT_NE(AV_ERR_OK, OH_VideoDecoder_RenderOutputData(videoDec_, -1));
     EXPECT_NE(AV_ERR_OK, OH_VideoDecoder_RenderOutputData(videoDec_, 1024));
 }
+
+/**
+ * @tc.name: videoDecoder_iframeOnly_01
+ * @tc.desc: Test H264 software decoder in I-frame-only mode.
+ * @tc.type: FUNC
+ */
+HWTEST_F(VideoCodeCapiDecoderUnitTest, videoDecoder_iframeOnly_01, TestSize.Level1)
+{
+    ProceFunc();
+    OH_AVFormat_SetIntValue(format_, OH_MD_KEY_WIDTH, DEFAULT_WIDTH);
+    OH_AVFormat_SetIntValue(format_, OH_MD_KEY_HEIGHT, DEFAULT_HEIGHT);
+    OH_AVFormat_SetIntValue(format_, OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME, 1);
+
+    ASSERT_EQ(OH_AVErrCode::AV_ERR_OK, OH_VideoDecoder_Configure(videoDec_, format_));
+    isRunning_.store(true);
+
+    inputLoop_ = make_unique<thread>(&VideoCodeCapiDecoderUnitTest::InputFunc, this);
+    ASSERT_NE(nullptr, inputLoop_);
+
+    outputLoop_ = make_unique<thread>(&VideoCodeCapiDecoderUnitTest::OutputFunc, this);
+    ASSERT_NE(nullptr, outputLoop_);
+
+    ASSERT_EQ(OH_AVErrCode::AV_ERR_OK, OH_VideoDecoder_Start(videoDec_));
+    while (isRunning_.load()) {
+        sleep(1); // sleep 1s
+    }
+
+    isRunning_.store(false);
+    if (inputLoop_ != nullptr && inputLoop_->joinable()) {
+        unique_lock<mutex> lock(signal_->inMutex_);
+        signal_->inCond_.notify_all();
+        lock.unlock();
+        inputLoop_->join();
+    }
+    if (outputLoop_ != nullptr && outputLoop_->joinable()) {
+        unique_lock<mutex> lock(signal_->outMutex_);
+        signal_->outCond_.notify_all();
+        lock.unlock();
+        outputLoop_->join();
+    }
+
+    EXPECT_GT(g_writeFrameCount, 0u);
+    EXPECT_LT(g_writeFrameCount, ES_LENGTH_H264);
+}
 } // namespace VCodecUT
 } // namespace MediaAVCodec
 } // namespace OHOS
