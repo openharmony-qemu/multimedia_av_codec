@@ -2041,6 +2041,65 @@ HWTEST_F(CapsUnitTest, AVCaps_GetVideoSupportedPixelFormats_001, TestSize.Level1
     }
 }
 
+/**
+ * @tc.name: AVCaps_IsFeatureSupported_OnlyIFrame_Supported_001
+ * @tc.desc: AVCaps query VIDEO_DECODER_ONLY_I_FRAME supported decoders
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_OnlyIFrame_Supported_001, TestSize.Level1)
+{
+    auto queryAndReport = [](const char *mime, OH_AVCodecCategory category, const char *desc) {
+        OH_AVCapability *capability = OH_AVCodec_GetCapabilityByCategory(mime, false, category);
+        if (capability == nullptr) {
+            cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << " not available" << endl;
+            return;
+        }
+        bool supported = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
+        cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << ": "
+             << (supported ? "supported" : "not supported") << endl;
+        EXPECT_EQ(true, supported) << desc << " should support VIDEO_DECODER_ONLY_I_FRAME";
+    };
+
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AVC, HARDWARE, "H264 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, HARDWARE, "H265 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VVC, HARDWARE, "H266 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AVC, SOFTWARE, "H264 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, SOFTWARE, "H265 software decoder");
+}
+
+/**
+ * @tc.name: AVCaps_IsFeatureSupported_OnlyIFrame_Unsupported_001
+ * @tc.desc: AVCaps query VIDEO_DECODER_ONLY_I_FRAME unsupported decoders
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_OnlyIFrame_Unsupported_001, TestSize.Level1)
+{
+    auto queryAndReport = [](const char *mime, OH_AVCodecCategory category, const char *desc) {
+        OH_AVCapability *capability = OH_AVCodec_GetCapabilityByCategory(mime, false, category);
+        if (capability == nullptr) {
+            cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << " not available" << endl;
+            return;
+        }
+        bool supported = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
+        cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << ": "
+             << (supported ? "supported" : "not supported") << endl;
+        EXPECT_EQ(false, supported) << desc << " should not support VIDEO_DECODER_ONLY_I_FRAME";
+    };
+
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP8, HARDWARE, "VP8 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP9, HARDWARE, "VP9 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AV1, HARDWARE, "AV1 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_MPEG4, HARDWARE, "MPEG4 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_H263, HARDWARE, "H263 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP8, SOFTWARE, "VP8 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP9, SOFTWARE, "VP9 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AV1, SOFTWARE, "AV1 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_MPEG4, SOFTWARE, "MPEG4 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_H263, SOFTWARE, "H263 software decoder");
+}
+
 #endif
 } // namespace MediaAVCodec
 } // namespace OHOS
