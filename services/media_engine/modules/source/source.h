@@ -169,6 +169,7 @@ private:
     Plugins::Seekable seekable_;
 
     std::shared_ptr<Plugins::SourcePlugin> plugin_;
+    std::mutex pluginMutex_;
 
     std::shared_ptr<Plugins::PluginInfo> pluginInfo_{};
 
