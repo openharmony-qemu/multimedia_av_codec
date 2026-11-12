@@ -39,6 +39,13 @@ extern "C" {
 namespace OHOS {
 namespace MediaAVCodec {
 namespace VideoDemo {
+namespace {
+constexpr int32_t VIDEO_INBUF_SIZE = 10240;
+constexpr int32_t VIDEO_REFILL_THRESH = 4096;
+constexpr uint32_t FRAME_DURATION_US = 33000;
+constexpr int32_t WAIT_EOS_TIMEOUT_S = 60;
+} // namespace
+
 class IframeSignal {
 public:
     std::mutex inMutex_;
@@ -93,10 +100,6 @@ private:
     size_t dataSize_{0};
     uint8_t *data_{nullptr};
 
-    static constexpr int32_t VIDEO_INBUF_SIZE = 10240;
-    static constexpr int32_t VIDEO_REFILL_THRESH = 4096;
-    static constexpr uint32_t FRAME_DURATION_US = 33000;
-    static constexpr int32_t WAIT_EOS_TIMEOUT_S = 60;
     uint8_t inbuf_[VIDEO_INBUF_SIZE + AV_INPUT_BUFFER_PADDING_SIZE] = {0};
 };
 } // namespace VideoDemo

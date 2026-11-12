@@ -907,12 +907,12 @@ std::shared_ptr<OHOS::Media::AVBuffer> MakeAnnexBBuffer(uint8_t nalHeader)
         return nullptr;
     }
     uint8_t* addr = buffer->memory_->GetAddr();
-    addr[0] = 0x00;
-    addr[1] = 0x00;
-    addr[2] = 0x00;
-    addr[3] = 0x01;
-    addr[4] = nalHeader;
-    buffer->memory_->SetSize(5);
+    addr[0] = 0x00;              // 0: start code
+    addr[1] = 0x00;              // 1: start code
+    addr[2] = 0x00;              // 2: start code
+    addr[3] = 0x01;              // 3: nal header
+    addr[4] = nalHeader;         // 4: nal_ref_idc
+    buffer->memory_->SetSize(5); // 5: buffer size
     return buffer;
 }
 
