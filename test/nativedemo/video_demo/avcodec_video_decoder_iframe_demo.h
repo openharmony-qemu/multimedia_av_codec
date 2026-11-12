@@ -24,6 +24,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "nocopyable.h"
 #include "native_avcodec_videodecoder.h"
@@ -39,13 +40,6 @@ extern "C" {
 namespace OHOS {
 namespace MediaAVCodec {
 namespace VideoDemo {
-namespace {
-constexpr int32_t VIDEO_INBUF_SIZE = 10240;
-constexpr int32_t VIDEO_REFILL_THRESH = 4096;
-constexpr uint32_t FRAME_DURATION_US = 33000;
-constexpr int32_t WAIT_EOS_TIMEOUT_S = 60;
-} // namespace
-
 class IframeSignal {
 public:
     std::mutex inMutex_;
@@ -100,7 +94,7 @@ private:
     size_t dataSize_{0};
     uint8_t *data_{nullptr};
 
-    uint8_t inbuf_[VIDEO_INBUF_SIZE + AV_INPUT_BUFFER_PADDING_SIZE] = {0};
+    std::vector<uint8_t> inbuf_;
 };
 } // namespace VideoDemo
 } // namespace MediaAVCodec

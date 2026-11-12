@@ -36,6 +36,10 @@ using namespace std;
 namespace {
 constexpr uint32_t DEFAULT_WIDTH = 320;
 constexpr uint32_t DEFAULT_HEIGHT = 240;
+constexpr int32_t VIDEO_INBUF_SIZE = 10240;
+constexpr int32_t VIDEO_REFILL_THRESH = 4096;
+constexpr uint32_t FRAME_DURATION_US = 33000;
+constexpr int32_t WAIT_EOS_TIMEOUT_S = 60;
 
 // Statistics used to verify the I-frame-only behaviour.
 std::atomic<uint32_t> g_inputCbCount{0};
@@ -86,7 +90,7 @@ static void OnOutputBufferAvailable(OH_AVCodec *codec, uint32_t index, OH_AVMemo
     signal->outCond_.notify_all();
 }
 
-VDecIframeDemo::VDecIframeDemo()
+VDecIframeDemo::VDecIframeDemo() : inbuf_(VIDEO_INBUF_SIZE + AV_INPUT_BUFFER_PADDING_SIZE, 0)
 {
     codec_ = avcodec_find_decoder(AV_CODEC_ID_H264);
     DEMO_CHECK_AND_RETURN_LOG(codec_ != nullptr, "Fatal: find h264 decoder fail");
@@ -194,14 +198,14 @@ int32_t VDecIframeDemo::ExtractPacket()
 {
     int32_t len = 0;
     if (data_ == nullptr) {
-        data_ = inbuf_;
-        (void)inputFile_->read(reinterpret_cast<char *>(inbuf_), VIDEO_INBUF_SIZE);
+        data_ = inbuf_.data();
+        (void)inputFile_->read(reinterpret_cast<char *>(inbuf_.data()), VIDEO_INBUF_SIZE);
         dataSize_ = static_cast<size_t>(inputFile_->gcount());
     }
 
     if ((dataSize_ < VIDEO_REFILL_THRESH) && !fileEnd_) {
-        (void)memmove_s(inbuf_, dataSize_, data_, dataSize_);
-        data_ = inbuf_;
+        (void)memmove_s(inbuf_.data(), dataSize_, data_, dataSize_);
+        data_ = inbuf_.data();
         (void)inputFile_->read(reinterpret_cast<char *>(data_ + dataSize_), VIDEO_INBUF_SIZE - dataSize_);
         len = static_cast<int32_t>(inputFile_->gcount());
         if (len > 0) {
