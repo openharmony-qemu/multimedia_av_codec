@@ -404,7 +404,6 @@ void Source::SetInterruptState(bool isInterruptNeeded)
     MEDIA_LOG_D("Source OnInterrupted %{public}d", isInterruptNeeded);
     std::unique_lock<std::mutex> lock(mutex_);
     isInterruptNeeded_ = isInterruptNeeded;
-    seekCond_.notify_all();
     lock.unlock();
     std::shared_ptr<Plugins::SourcePlugin> plugin;
     {
@@ -412,8 +411,9 @@ void Source::SetInterruptState(bool isInterruptNeeded)
         plugin = plugin_;
     }
     if (plugin != nullptr) {
-        plugin->SetInterruptState(isInterruptNeeded_);
+        plugin->SetInterruptState(isInterruptNeeded);
     }
+    seekCond_.notify_all();
 }
 
 Plugins::Seekable Source::GetSeekable()
@@ -571,12 +571,12 @@ Status Source::FindPlugin(const std::shared_ptr<MediaSource>& source)
     }
     auto plugin = Plugins::PluginManagerV2::Instance().CreatePluginByMime(Plugins::PluginType::SOURCE, protocol_);
     if (plugin != nullptr) {
-        auto SourcePlugin = std::static_pointer_cast<SourcePlugin>(plugin);
+        auto sourcePlugin = std::static_pointer_cast<SourcePlugin>(plugin);
         {
             std::lock_guard<std::mutex> lock(pluginMutex_);
-            plugin_ = SourcePlugin;
+            plugin_ = sourcePlugin;
         }
-        SourcePlugin->SetInterruptState(isInterruptNeeded_);
+        sourcePlugin->SetInterruptState(isInterruptNeeded_);
         return Status::OK;
     }
     MEDIA_LOG_E("Cannot find any plugin");
