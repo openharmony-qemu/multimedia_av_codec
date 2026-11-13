@@ -131,7 +131,10 @@ void VideoDecReclaimTestBase::SetUp(void)
 
 void VideoDecReclaimTestBase::TearDown(void)
 {
-    if (sample_ != nullptr) { sample_->Release(); sample_ = nullptr; }
+    if (sample_ != nullptr) {
+        sample_->Release();
+        sample_ = nullptr;
+    }
 }
 
 std::shared_ptr<VideoDecReclaimSample> VideoDecReclaimTestBase::CreateVictim()

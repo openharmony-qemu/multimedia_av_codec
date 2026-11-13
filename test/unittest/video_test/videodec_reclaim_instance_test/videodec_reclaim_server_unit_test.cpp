@@ -35,6 +35,30 @@ using namespace testing;
 using namespace testing::ext;
 
 namespace {
+// Test data of the reclaim scenarios below.
+// Watermark truncation: the max hardware instance count is not divisible by 10.
+constexpr int32_t HW_CAP_NON_DIVISIBLE = 11;
+constexpr uint32_t HIGH_WATERMARK_TRUNCATED = 9; // static_cast<uint32_t>(11 * 0.9)
+constexpr uint32_t LOW_WATERMARK_TRUNCATED = 8;  // static_cast<uint32_t>(11 * 0.8)
+constexpr pid_t WATERMARK_TRIGGER_PID = 6000;
+constexpr pid_t WATERMARK_VICTIM_PID = 6001;
+constexpr int32_t WATERMARK_FIRST_INSTANCE_ID = 90000;
+// Start failure and retry.
+constexpr int32_t START_ERROR_TEST_INSTANCE_ID = 3701;
+constexpr char HW_DECODER_NAME[] = "video.H.Decoder.Name.00";
+constexpr pid_t VICTIM_PID = 7201;
+constexpr int32_t FIRST_VICTIM_INSTANCE_ID = 92500;
+// Insufficient memory.
+constexpr pid_t LACK_TRIGGER_PID = 7200;
+constexpr int32_t LACK_FIRST_INSTANCE_ID = 92000;
+// Reclaim candidate scope.
+constexpr pid_t SCOPE_TRIGGER_PID = 7300;
+constexpr pid_t OTHER_PID = 7301;
+constexpr int32_t SCOPE_FIRST_INSTANCE_ID = 93000;
+// Stub survival.
+constexpr pid_t TEST_PID = 7601;
+constexpr int32_t TEST_INSTANCE_ID = 96000;
+
 CapabilityData MakeHwCapability(int32_t maxInstance)
 {
     CapabilityData cap;
@@ -140,13 +164,6 @@ HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_ZeroMaxInstance_008, TestSize.Leve
 
 class ReclaimWatermarkTruncationTest : public testing::Test {
 public:
-    static constexpr int32_t HW_CAP_NON_DIVISIBLE = 11;
-    static constexpr uint32_t HIGH_WATERMARK_TRUNCATED = 9; // static_cast<uint32_t>(11 * 0.9)
-    static constexpr uint32_t LOW_WATERMARK_TRUNCATED = 8;  // static_cast<uint32_t>(11 * 0.8)
-    static constexpr pid_t TRIGGER_PID = 6000;
-    static constexpr pid_t VICTIM_PID = 6001;
-    static constexpr int32_t FIRST_TEST_INSTANCE_ID = 90000;
-
     static void SetUpTestCase(void) {}
     static void TearDownTestCase(void) {}
 
@@ -171,14 +188,14 @@ public:
 
         InstanceInfo info;
         info.instanceId = instanceId;
-        info.caller.pid = VICTIM_PID;
+        info.caller.pid = WATERMARK_VICTIM_PID;
         info.codecType = AVCODEC_TYPE_VIDEO_DECODER;
         info.videoCodecType = VideoCodecType::DECODER_HARDWARE;
         info.isReclaimSubscribed = subscribed;
 
         auto &mgr = AVCodecServerManager::GetInstance();
         std::lock_guard<std::shared_mutex> lock(mgr.mutex_);
-        mgr.codecStubMap_.emplace(VICTIM_PID, std::make_pair(object, info));
+        mgr.codecStubMap_.emplace(WATERMARK_VICTIM_PID, std::make_pair(object, info));
     }
 
     static void RemoveVictimInstances()
@@ -188,7 +205,7 @@ public:
         {
             std::lock_guard<std::shared_mutex> lock(mgr.mutex_);
             for (auto it = mgr.codecStubMap_.begin(); it != mgr.codecStubMap_.end();) {
-                if (it->first == VICTIM_PID) {
+                if (it->first == WATERMARK_VICTIM_PID) {
                     released.push_back(it->second.first);
                     it = mgr.codecStubMap_.erase(it);
                 } else {
@@ -212,12 +229,12 @@ HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkTrigger
 
     auto &mgr = AVCodecServerManager::GetInstance();
     for (int32_t i = 0; i < static_cast<int32_t>(HIGH_WATERMARK_TRUNCATED) + 1; ++i) {
-        AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + i, true); // true: subscribed, enters reclaim candidate set
+        AddHwDecoderInstance(WATERMARK_FIRST_INSTANCE_ID + i, true); // true: subscribed, enters reclaim candidate set
     }
     ASSERT_EQ(HIGH_WATERMARK_TRUNCATED + 1, mgr.CountTotalHwDec());
 
     ReclaimManager::EvaluateContext ctx;
-    ctx.callerPid = TRIGGER_PID;
+    ctx.callerPid = WATERMARK_TRIGGER_PID;
     // -1: no extra argument
     bool result = ReclaimManager::GetInstance().Evaluate(ReclaimManager::Trigger::CREATE_HW_OVER_LIMIT, ctx, -1);
 
@@ -237,12 +254,12 @@ HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkNoTrigg
 
     auto &mgr = AVCodecServerManager::GetInstance();
     for (int32_t i = 0; i < static_cast<int32_t>(HIGH_WATERMARK_TRUNCATED); ++i) {
-        AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + i, true); // true: subscribed, enters reclaim candidate set
+        AddHwDecoderInstance(WATERMARK_FIRST_INSTANCE_ID + i, true); // true: subscribed, enters reclaim candidate set
     }
     ASSERT_EQ(HIGH_WATERMARK_TRUNCATED, mgr.CountTotalHwDec());
 
     ReclaimManager::EvaluateContext ctx;
-    ctx.callerPid = TRIGGER_PID;
+    ctx.callerPid = WATERMARK_TRIGGER_PID;
     // -1: no extra argument
     bool result = ReclaimManager::GetInstance().Evaluate(ReclaimManager::Trigger::CREATE_HW_OVER_LIMIT, ctx, -1);
 
@@ -252,9 +269,6 @@ HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkNoTrigg
 
 class ReclaimStartErrorTest : public testing::Test {
 public:
-    static constexpr int32_t TEST_INSTANCE_ID = 3701;
-    static constexpr char HW_DECODER_NAME[] = "video.H.Decoder.Name.00";
-
     static void SetUpTestCase(void) {}
     static void TearDownTestCase(void) {}
     void SetUp(void) override
@@ -284,7 +298,7 @@ public:
 
     sptr<CodecServiceStub> CreateConfiguredHwDecoderStub()
     {
-        sptr<CodecServiceStub> stub = CodecServiceStub::Create(TEST_INSTANCE_ID);
+        sptr<CodecServiceStub> stub = CodecServiceStub::Create(START_ERROR_TEST_INSTANCE_ID);
         if (stub == nullptr) {
             return nullptr;
         }
@@ -405,12 +419,9 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_017, TestSiz
 
 class ReclaimStartDmaTest : public ReclaimStartErrorTest {
 public:
-    static constexpr pid_t VICTIM_PID = 7201;
-    static constexpr int32_t FIRST_VICTIM_INSTANCE_ID = 92500;
-
     void TearDown(void) override
     {
-        ReclaimManager::GetInstance().ClearVictimReservation(ReclaimStartErrorTest::TEST_INSTANCE_ID);
+        ReclaimManager::GetInstance().ClearVictimReservation(START_ERROR_TEST_INSTANCE_ID);
         RemoveVictimInstances();
         ReclaimStartErrorTest::TearDown();
     }
@@ -582,7 +593,7 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaVictimReservedNoRetry_036, TestSiz
     sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
     ASSERT_TRUE(stub != nullptr);
 
-    ReclaimManager::GetInstance().ReserveVictim(ReclaimStartErrorTest::TEST_INSTANCE_ID);
+    ReclaimManager::GetInstance().ReserveVictim(START_ERROR_TEST_INSTANCE_ID);
     EXPECT_EQ(AVCS_ERR_NO_MEMORY, stub->Start());
 }
 
@@ -614,7 +625,7 @@ public:
 
 /**
  * @tc.name      : ReclaimManager_LocalKillCandidateZeroDmaFiltered_054
- * @tc.desc      : DMA route filters zero-dma pids from AMS kill candidates; watermark route keeps them
+ * @tc.desc      : DMA route filters zero-dma pids from memory-manager kill candidates; watermark route keeps them
  * @tc.type      : FUNC
  */
 HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_LocalKillCandidateZeroDmaFiltered_054, TestSize.Level1)
@@ -664,10 +675,6 @@ HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_ExternalKillCandidateExcludedD
 
 class ReclaimMemInsufficientTest : public testing::Test {
 public:
-    static constexpr pid_t TRIGGER_PID = 7200;
-    static constexpr pid_t VICTIM_PID = 7201;
-    static constexpr int32_t FIRST_TEST_INSTANCE_ID = 92000;
-
     static void SetUpTestCase(void) {}
     static void TearDownTestCase(void) {}
     void SetUp(void) override
@@ -728,7 +735,7 @@ public:
     static bool EvaluateMemInsufficient(uint32_t lackMemorySize)
     {
         ReclaimManager::EvaluateContext ctx;
-        ctx.callerPid = TRIGGER_PID;
+        ctx.callerPid = LACK_TRIGGER_PID;
         ctx.lackMemorySize = lackMemorySize;
         return ReclaimManager::GetInstance().Evaluate(ReclaimManager::Trigger::MEM_INSUFFICIENT, ctx, -1);
     }
@@ -741,17 +748,17 @@ public:
  */
 HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackStop_013, TestSize.Level1)
 {
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 300);     // dma = 300: largest candidate, reclaimed first
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 200); // dma = 200
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 2, 100); // dma = 100: reclaiming 300 already meets lack, keep this
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 300);     // dma = 300: largest candidate, reclaimed first
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 200); // dma = 200
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 2, 100); // dma = 100: reclaiming 300 already meets lack, keep this
     ASSERT_EQ(3u, VictimInstanceCount());
 
     EXPECT_TRUE(EvaluateMemInsufficient(250));             // lack = 250
 
     EXPECT_EQ(2u, VictimInstanceCount());
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 1));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 2));
+    EXPECT_FALSE(HasInstance(LACK_FIRST_INSTANCE_ID));
+    EXPECT_TRUE(HasInstance(LACK_FIRST_INSTANCE_ID + 1));
+    EXPECT_TRUE(HasInstance(LACK_FIRST_INSTANCE_ID + 2));
 }
 
 /**
@@ -761,9 +768,9 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackStop_013, TestS
  */
 HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackAll_013, TestSize.Level1)
 {
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 100);     // dma = 100
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 150); // dma = 150
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 2, 200); // dma = 200
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 100);     // dma = 100
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 150); // dma = 150
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 2, 200); // dma = 200
     ASSERT_EQ(3u, VictimInstanceCount());
 
     EXPECT_TRUE(EvaluateMemInsufficient(450));             // lack = 450: equals total freeable memory 450, reclaim all
@@ -778,8 +785,8 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackAll_013, TestSi
  */
 HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroLack_013, TestSize.Level1)
 {
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 100);     // dma = 100
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 200); // dma = 200
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 100);     // dma = 100
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 200); // dma = 200
     ASSERT_EQ(2u, VictimInstanceCount());
 
     EXPECT_FALSE(EvaluateMemInsufficient(0));              // lack = 0: no shortage, no reclaim
@@ -793,13 +800,13 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroLack_013, T
  */
 HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroDma_013, TestSize.Level1)
 {
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 0);
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 100); // dma = 100: reclaiming it meets lack = 50
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 0);
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 100); // dma = 100: reclaiming it meets lack = 50
     ASSERT_EQ(2u, VictimInstanceCount());
 
     EXPECT_TRUE(EvaluateMemInsufficient(50));              // lack = 50: dma = 0 candidate filtered as no contribution
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID));
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 1));
+    EXPECT_TRUE(HasInstance(LACK_FIRST_INSTANCE_ID));
+    EXPECT_FALSE(HasInstance(LACK_FIRST_INSTANCE_ID + 1));
 }
 
 /**
@@ -809,17 +816,17 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroDma_013, Te
  */
 HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulatePartialSum_014, TestSize.Level1)
 {
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 250);     // dma = 250
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 150); // dma = 150
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 2, 100); // dma = 100: threshold met after reclaiming the first two
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 250);     // dma = 250
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 150); // dma = 150
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 2, 100); // dma = 100: threshold met after reclaiming the first two
     ASSERT_EQ(3u, VictimInstanceCount());
 
     EXPECT_TRUE(EvaluateMemInsufficient(400));             // lack = 400: 250+150 accumulated exactly meets it
 
     EXPECT_EQ(1u, VictimInstanceCount());
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID));
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 1));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 2));
+    EXPECT_FALSE(HasInstance(LACK_FIRST_INSTANCE_ID));
+    EXPECT_FALSE(HasInstance(LACK_FIRST_INSTANCE_ID + 1));
+    EXPECT_TRUE(HasInstance(LACK_FIRST_INSTANCE_ID + 2));
 }
 
 /**
@@ -829,8 +836,8 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulatePartialSum_014, Te
  */
 HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulateSamePid_014, TestSize.Level1)
 {
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID, 100);     // same-pid instance 1, dma = 100
-    AddHwDecoderInstance(FIRST_TEST_INSTANCE_ID + 1, 100); // same-pid instance 2, dma = 100
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 100);     // same-pid instance 1, dma = 100
+    AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 100); // same-pid instance 2, dma = 100
     ASSERT_EQ(2u, VictimInstanceCount());
 
     EXPECT_TRUE(EvaluateMemInsufficient(150));             // lack = 150
@@ -840,10 +847,6 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulateSamePid_014, TestS
 
 class ReclaimCandidateScopeTest : public testing::Test {
 public:
-    static constexpr pid_t TRIGGER_PID = 7300;
-    static constexpr pid_t OTHER_PID = 7301;
-    static constexpr int32_t FIRST_TEST_INSTANCE_ID = 93000;
-
     static void SetUpTestCase(void) {}
     static void TearDownTestCase(void) {}
     void SetUp(void) override
@@ -910,7 +913,7 @@ public:
         std::vector<sptr<IRemoteObject>> released;
         {
             std::lock_guard<std::shared_mutex> lock(mgr.mutex_);
-            const std::vector<pid_t> pids = {TRIGGER_PID, OTHER_PID};
+            const std::vector<pid_t> pids = {SCOPE_TRIGGER_PID, OTHER_PID};
             for (pid_t pid : pids) {
                 auto range = mgr.codecStubMap_.equal_range(pid);
                 for (auto it = range.first; it != range.second;) {
@@ -934,17 +937,17 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSecure_015, Tes
     ASSERT_EQ(3u, ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
 
     // dma = 100: normal hardware decoder
-    AddInstance(FIRST_TEST_INSTANCE_ID, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
-    AddInstance(FIRST_TEST_INSTANCE_ID + 1, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200,
+    AddInstance(SCOPE_FIRST_INSTANCE_ID, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 1, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200,
                 "OMX.test.video.decoder.avc.secure"); // secure hardware decoder, dma = 200 (reclaim target)
-    AddInstance(FIRST_TEST_INSTANCE_ID + 2, TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 0);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 2, SCOPE_TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 0);
     ASSERT_EQ(3u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 1));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 2));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 1));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 2));
 }
 
 /**
@@ -957,15 +960,15 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeTriggerSelf_015
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
 
     // dma = 100: should be reclaimed
-    AddInstance(FIRST_TEST_INSTANCE_ID, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     // dma = 1000: trigger process itself: not reclaimed even with largest dma
-    AddInstance(FIRST_TEST_INSTANCE_ID + 1, TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 1000);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 1, SCOPE_TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 1000);
     ASSERT_EQ(2u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 1));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 1));
 }
 
 /**
@@ -977,21 +980,21 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSwEncoder_015, 
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
     // dma = 100: normal hardware decoder (kept after sw/encoder excluded)
-    AddInstance(FIRST_TEST_INSTANCE_ID, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     // dma = 200: hardware decoder (reclaim target)
-    AddInstance(FIRST_TEST_INSTANCE_ID + 1, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 1, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
     // dma = 1000: software decoder: excluded regardless of dma
-    AddInstance(FIRST_TEST_INSTANCE_ID + 2, OTHER_PID, VideoCodecType::DECODER_SOFTWARE, true, 1000);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 2, OTHER_PID, VideoCodecType::DECODER_SOFTWARE, true, 1000);
     // dma = 1000: encoder: excluded
-    AddInstance(FIRST_TEST_INSTANCE_ID + 3, OTHER_PID, VideoCodecType::ENCODER_HARDWARE, true, 1000);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 3, OTHER_PID, VideoCodecType::ENCODER_HARDWARE, true, 1000);
     ASSERT_EQ(2u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 1));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 2));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 3));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 1));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 2));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 3));
 }
 
 /**
@@ -1004,18 +1007,18 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcludedCandidate_01
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
 
     // dma = 100 (kept after +11 reclaimed)
-    AddInstance(FIRST_TEST_INSTANCE_ID + 10, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 10, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     // dma = 200 largest (reclaim target)
-    AddInstance(FIRST_TEST_INSTANCE_ID + 11, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 11, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
     ASSERT_EQ(2u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 11));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 10));
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 11));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 10));
 
-    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(SCOPE_TRIGGER_PID, false);
     ASSERT_FALSE(candidates.empty());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 10, candidates.front().instanceId);
+    EXPECT_EQ(SCOPE_FIRST_INSTANCE_ID + 10, candidates.front().instanceId);
 }
 
 /**
@@ -1026,18 +1029,18 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcludedCandidate_01
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedTwiceIdempotent_018, TestSize.Level1)
 {
     // dma = 100: reclaim target instance
-    AddInstance(FIRST_TEST_INSTANCE_ID + 20, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 20, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
 
-    auto inst = AVCodecServerManager::GetInstance().GetCodecInstanceByInstanceId(FIRST_TEST_INSTANCE_ID + 20);
+    auto inst = AVCodecServerManager::GetInstance().GetCodecInstanceByInstanceId(SCOPE_FIRST_INSTANCE_ID + 20);
     ASSERT_TRUE(inst.has_value());
     auto *stub = static_cast<CodecServiceStub *>(inst->first.GetRefPtr());
     ASSERT_TRUE(stub != nullptr);
 
     EXPECT_TRUE(stub->ReclaimInstance()); // first reclaim executes
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 20));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 20));
 
     EXPECT_FALSE(stub->ReclaimInstance()); // already reclaimed: filtered, no-op returns false
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 20));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 20));
 }
 
 /**
@@ -1047,13 +1050,13 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedTwiceIdempotent_018,
  */
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortDescending_019, TestSize.Level1)
 {
-    AddInstance(FIRST_TEST_INSTANCE_ID + 30, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
-    AddInstance(FIRST_TEST_INSTANCE_ID + 31, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300); // dma = 300
-    AddInstance(FIRST_TEST_INSTANCE_ID + 32, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200); // dma = 200
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 30, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 31, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300); // dma = 300
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 32, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200); // dma = 200
 
-    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(SCOPE_TRIGGER_PID, false);
     ASSERT_FALSE(candidates.empty());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 31, candidates.front().instanceId);
+    EXPECT_EQ(SCOPE_FIRST_INSTANCE_ID + 31, candidates.front().instanceId);
 }
 
 /**
@@ -1064,20 +1067,20 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortDescending_019, 
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortTopN_019, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(3)}); // hwCap = 3
-    AddInstance(FIRST_TEST_INSTANCE_ID + 33, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
-    AddInstance(FIRST_TEST_INSTANCE_ID + 34, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300);
-    AddInstance(FIRST_TEST_INSTANCE_ID + 35, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
-    AddInstance(FIRST_TEST_INSTANCE_ID + 36, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 50);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 33, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 34, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 35, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 36, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 50);
     ASSERT_EQ(4u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 34)); // dma=300
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 35)); // dma=200
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 33));  // dma=100
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 36));  // dma=50
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 34)); // dma=300
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 35)); // dma=200
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 33));  // dma=100
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 36));  // dma=50
 }
-// Note: TC-019 "larger adj first" depends on the L11 adj/AMS interface (IsLowerPriority currently always true),
-// which is not landed yet, so it is untestable for now.
+// Note: TC-019 "larger adj first" depends on the L11 process-priority interface (IsLowerPriority
+// currently always true), which is not landed yet, so it is untestable for now.
 
 /**
  * @tc.name      : ReclaimManager_DynamicMemorySort_020
@@ -1086,38 +1089,38 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortTopN_019, TestSi
  */
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_DynamicMemorySort_020, TestSize.Level1)
 {
-    AddInstance(FIRST_TEST_INSTANCE_ID + 40, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
-    AddInstance(FIRST_TEST_INSTANCE_ID + 41, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300); // dma = 300
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 40, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 41, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300); // dma = 300
 
-    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    auto candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(SCOPE_TRIGGER_PID, false);
     ASSERT_FALSE(candidates.empty());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 41, candidates.front().instanceId);
+    EXPECT_EQ(SCOPE_FIRST_INSTANCE_ID + 41, candidates.front().instanceId);
 
     // dynamically raise instance 40 dma 100->500, becomes first in sort
-    AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(FIRST_TEST_INSTANCE_ID + 40, 500);
-    candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(TRIGGER_PID, false);
+    AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(SCOPE_FIRST_INSTANCE_ID + 40, 500);
+    candidates = AVCodecServerManager::GetInstance().SortReclaimCandidates(SCOPE_TRIGGER_PID, false);
     ASSERT_FALSE(candidates.empty());
-    EXPECT_EQ(FIRST_TEST_INSTANCE_ID + 40, candidates.front().instanceId);
+    EXPECT_EQ(SCOPE_FIRST_INSTANCE_ID + 40, candidates.front().instanceId);
 }
 
 /**
  * @tc.name      : ReclaimManager_EmptyCandidateFallback_021
- * @tc.desc      : Empty candidate set returns false and falls back to AMS
+ * @tc.desc      : Empty candidate set returns false and falls back to the memory manager
  * @tc.type      : FUNC
  */
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateFallback_021, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
     // dma = 100: trigger-process instance (not a candidate)
-    AddInstance(FIRST_TEST_INSTANCE_ID + 50, TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 50, SCOPE_TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     // dma = 100: trigger-process instance (not a candidate)
-    AddInstance(FIRST_TEST_INSTANCE_ID + 51, TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 51, SCOPE_TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     ASSERT_EQ(2u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_FALSE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_FALSE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 50));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 51));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 50));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 51));
 }
 
 /**
@@ -1128,7 +1131,7 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateFallback_021, T
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateEmptyMap_021, TestSize.Level1)
 {
     ASSERT_EQ(0u, AVCodecServerManager::GetInstance().CountTotalHwDec());
-    EXPECT_FALSE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_FALSE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 }
 
 /**
@@ -1138,18 +1141,18 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateEmptyMap_021, T
  */
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CountSecureDec_025, TestSize.Level1)
 {
-    AddInstance(FIRST_TEST_INSTANCE_ID + 60, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 60, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
                 "OMX.test.video.decoder.avc.secure");
-    AddInstance(FIRST_TEST_INSTANCE_ID + 61, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 61, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
                 "OMX.test.video.decoder.hevc.secure");
-    AddInstance(FIRST_TEST_INSTANCE_ID + 62, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 62, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
                 "OMX.test.video.decoder.avc");
-    AddInstance(FIRST_TEST_INSTANCE_ID + 63, TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 63, SCOPE_TRIGGER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
                 "OMX.test.video.decoder.avc");
 
     std::vector<pid_t> pids = AVCodecServerManager::GetInstance().GetActiveSecureDecoderPids();
     EXPECT_TRUE(ContainsPid(pids, OTHER_PID));
-    EXPECT_FALSE(ContainsPid(pids, TRIGGER_PID));
+    EXPECT_FALSE(ContainsPid(pids, SCOPE_TRIGGER_PID));
     EXPECT_EQ(1, CountPid(pids, OTHER_PID));
     EXPECT_EQ(1u, pids.size());
 }
@@ -1164,11 +1167,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryNoTrigge
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(10)}); // hwCap = 10
     for (int32_t i = 0; i < 9; ++i) {  // fill 9 instances: count exactly equals high watermark
         // dma = 100: subscribed hardware decoder, dma arbitrary (count-based trigger, dma irrelevant)
-        AddInstance(FIRST_TEST_INSTANCE_ID + 70 + i, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+        AddInstance(SCOPE_FIRST_INSTANCE_ID + 70 + i, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     }
     ASSERT_EQ(9u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_FALSE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_FALSE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
     EXPECT_EQ(9u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 }
 
@@ -1182,11 +1185,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryOverTrig
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(10)}); // hwCap = 10
     for (int32_t i = 0; i < 10; ++i) {  // fill 10 instances: count+1 exceeds high watermark
         // dma = 100: subscribed hardware decoder, dma arbitrary (count-based trigger, dma irrelevant)
-        AddInstance(FIRST_TEST_INSTANCE_ID + 70 + i, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
+        AddInstance(SCOPE_FIRST_INSTANCE_ID + 70 + i, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
     }
     ASSERT_EQ(10u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
     EXPECT_EQ(8u, AVCodecServerManager::GetInstance().CountTotalHwDec());
 }
 
@@ -1199,22 +1202,19 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EraseOnReclaim_027, TestSize.
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
     auto &mgr = AVCodecServerManager::GetInstance();
-    AddInstance(FIRST_TEST_INSTANCE_ID + 80, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
-    AddInstance(FIRST_TEST_INSTANCE_ID + 81, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200); // dma = 200
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 80, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
+    AddInstance(SCOPE_FIRST_INSTANCE_ID + 81, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 200); // dma = 200
     ASSERT_EQ(2u, mgr.CountTotalHwDec());
 
-    EXPECT_TRUE(EvaluateCreateOverLimit(TRIGGER_PID));
+    EXPECT_TRUE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 
-    EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 81));
-    EXPECT_TRUE(HasInstance(FIRST_TEST_INSTANCE_ID + 80));
+    EXPECT_FALSE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 81));
+    EXPECT_TRUE(HasInstance(SCOPE_FIRST_INSTANCE_ID + 80));
     EXPECT_EQ(1u, mgr.CountTotalHwDec());
 }
 
 class ReclaimStubSurvivalTest : public testing::Test {
 public:
-    static constexpr pid_t TEST_PID = 7601;
-    static constexpr int32_t TEST_INSTANCE_ID = 96000;
-
     static void SetUpTestCase(void) {}
     static void TearDownTestCase(void) {}
     void SetUp(void) override

@@ -47,10 +47,12 @@ int32_t MemMgrClient::SetCritical(pid_t pid, bool flag, int32_t saId)
 
 int32_t MemMgrClient::GetProcessPriority(const std::vector<pid_t> &pids, ProcessPriorityList &result)
 {
+    constexpr int32_t otherProcessPrio = 500;
     for (size_t i = 0; i < pids.size(); ++i) {
         ProcessPriority processInfo;
         processInfo.pid = pids[i];
-        processInfo.prio = i == 0 ? 0 : 500;
+        int32_t prio = (i == 0 ? 0 : otherProcessPrio);
+        processInfo.prio = prio;
         result.AddProcessInfo(processInfo);
     }
     return 0;
