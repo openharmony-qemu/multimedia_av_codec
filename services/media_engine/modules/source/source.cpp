@@ -411,7 +411,7 @@ void Source::SetInterruptState(bool isInterruptNeeded)
         std::lock_guard<std::mutex> pluginLock(pluginMutex_);
         plugin = plugin_;
     }
-    if (plugin) {
+    if (plugin != nullptr) {
         plugin->SetInterruptState(isInterruptNeeded_);
     }
 }
