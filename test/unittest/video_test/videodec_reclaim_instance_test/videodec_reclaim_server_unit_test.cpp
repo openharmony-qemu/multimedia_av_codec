@@ -528,22 +528,21 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaPartialFreedStillRetry_013, TestSi
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaZeroLackNoReclaimButRetry_013
- * @tc.desc      : lackSize 0: stop condition met immediately, no reclaim, Start still retries
+ * @tc.name      : ReclaimStart_DmaZeroLackNoReclaimNoRetry_013
+ * @tc.desc      : lackSize 0: short-circuit before reclaim orchestration, original error returned, no retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroLackNoReclaimButRetry_013, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroLackNoReclaimNoRetry_013, TestSize.Level1)
 {
     ExpectCreateAndInit();
-    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
-        .WillOnce(DoAll(SetArgPointee<0>(0), Return(AVCS_ERR_NO_MEMORY)))
-        .WillOnce(Return(AVCS_ERR_OK));
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1)
+        .WillOnce(DoAll(SetArgPointee<0>(0), Return(AVCS_ERR_NO_MEMORY)));
 
-    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 300); // lack 0 satisfies the stop condition immediately
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 300); // lack 0 short-circuits: victim must stay untouched
     sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
     ASSERT_TRUE(stub != nullptr);
 
-    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_NE(AVCS_ERR_OK, stub->Start()); // original failure returned as-is (converted upstream), no retry
     EXPECT_TRUE(HasVictim(FIRST_VICTIM_INSTANCE_ID));
 }
 
@@ -1034,10 +1033,10 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedTwiceIdempotent_018,
     auto *stub = static_cast<CodecServiceStub *>(inst->first.GetRefPtr());
     ASSERT_TRUE(stub != nullptr);
 
-    EXPECT_EQ(AVCS_ERR_OK, stub->ReclaimInstance());
+    EXPECT_TRUE(stub->ReclaimInstance()); // first reclaim executes
     EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 20));
 
-    EXPECT_EQ(AVCS_ERR_OK, stub->ReclaimInstance());
+    EXPECT_FALSE(stub->ReclaimInstance()); // already reclaimed: filtered, no-op returns false
     EXPECT_FALSE(HasInstance(FIRST_TEST_INSTANCE_ID + 20));
 }
 
@@ -1267,7 +1266,7 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_StubSurviveAfterErase_023, Test
     }
     ASSERT_TRUE(mgr.GetInstanceInfoByInstanceId(TEST_INSTANCE_ID).has_value());
 
-    ASSERT_EQ(AVCS_ERR_OK, stub->ReclaimInstance());
+    ASSERT_TRUE(stub->ReclaimInstance());
     EXPECT_FALSE(mgr.GetInstanceInfoByInstanceId(TEST_INSTANCE_ID).has_value());
 
     Media::Format format;
@@ -1307,7 +1306,7 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_LateDestroyStub_024, TestSize.L
         mgr.codecStubMap_.emplace(TEST_PID, std::make_pair(object, info));
     }
 
-    ASSERT_EQ(AVCS_ERR_OK, stub->ReclaimInstance());
+    ASSERT_TRUE(stub->ReclaimInstance());
     ASSERT_FALSE(mgr.GetInstanceInfoByInstanceId(TEST_INSTANCE_ID + 1).has_value());
 
     EXPECT_EQ(AVCS_ERR_OK, stub->DestroyStub());
