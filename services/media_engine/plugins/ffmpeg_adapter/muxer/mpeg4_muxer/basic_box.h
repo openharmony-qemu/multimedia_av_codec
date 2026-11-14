@@ -30,6 +30,15 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
+
+inline uint32_t FourCC2U32(const char* s)
+{
+    return static_cast<uint32_t>(s[0]) |
+          (static_cast<uint32_t>(s[1]) << 8) |
+          (static_cast<uint32_t>(s[2]) << 16) |
+          (static_cast<uint32_t>(s[3]) << 24);
+}
+
 class BasicBox {
 public:
     BasicBox(uint32_t size, std::string type);
@@ -199,8 +208,18 @@ public:
 
     uint32_t predefined_ = 0;
     uint32_t handlerType_ = 0;
+    uint32_t manufacturer_ = 0;
     uint32_t reserved_[3] = {0}; // reserved
     std::string name_ = ""; // \x00 需要写入
+};
+
+class IOSHdlrAtom : public HdlrBox {
+public:
+    IOSHdlrAtom(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0);
+    int64_t Write(std::shared_ptr<AVIOStream> io) override;
+
+    uint32_t manufacturer_ = 0;
+    uint8_t nameSize_ = 1;
 };
 
 class VmhdBox : public FullBox {

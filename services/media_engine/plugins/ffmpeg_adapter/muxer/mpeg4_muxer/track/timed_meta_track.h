@@ -23,6 +23,8 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
+constexpr const char* IOS_TIMED_META_TRACK_HDLR_NAME = "Core Media Metadata";
+
 class TimedMetaTrack : public BasicTrack {
 public:
     TimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
@@ -33,6 +35,8 @@ public:
     Status WriteTailer() override;
     Any GetPointer() override {return Any(this);}
     std::shared_ptr<Meta> &GetTrackDesc() {return trackDesc_;}
+    uint32_t GetComponentType() const { return predefined_; }
+    uint32_t GetManufacturer() const { return manufacturer_; }
 
 private:
     void DisposeDuration();
@@ -42,6 +46,8 @@ private:
     std::shared_ptr<Meta> trackDesc_;
     std::vector<std::shared_ptr<BasicTrack>> &tracks_;
     bool &useTimedMeta_;
+    uint32_t predefined_ = 0;
+    uint32_t manufacturer_ = 0;
 };
 } // Mpeg4
 } // Plugins

@@ -54,6 +54,7 @@ private:
     bool CheckGltfParam(std::shared_ptr<Meta> &param);
     void WriteMdatSize();
     void WriteFileLevelMetafBox();
+    bool IsMetaKeyAllowed(const std::string& key);
 
 private:
     uint64_t avcodecUniqueId_ = MediaAVCodec::AllocateUniqueId();

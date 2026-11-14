@@ -260,6 +260,7 @@ Status Mpeg4MuxerPlugin::SetParameter(const std::shared_ptr<Meta> &param)
     FALSE_RETURN_V_MSG_E(param != nullptr, Status::ERROR_INVALID_PARAMETER, "param is null");
     int32_t dataInt = 0;
     std::string dataStr;
+    uint32_t dataUint = 0;
     if (param->GetData(Tag::MEDIA_EDITLIST, dataInt) && dataInt == 0) {
         boxParser_->SetEdtsBoxFlag(false);
         MEDIA_LOG_I("close edit list (delete edts box)");
@@ -272,6 +273,9 @@ Status Mpeg4MuxerPlugin::SetParameter(const std::shared_ptr<Meta> &param)
     if (param->GetData("use_timed_meta_track", dataInt) && dataInt == 1) {
         useTimedMeta_ = true;
         MEDIA_LOG_I("use timed metadata track");
+    }
+    if (param->GetData(Tag::MEDIA_MVHD_TIMESCALE, dataUint) && dataUint > 0) {
+        boxParser_->SetMvhdTimeScale(dataUint);
     }
     Status ret = Status::NO_ERROR;
     ret = SetRotation(param);
@@ -354,8 +358,9 @@ Status Mpeg4MuxerPlugin::SetUserMeta(const std::shared_ptr<Meta> &userMeta)
     userMeta->GetKeys(keys);
     FALSE_RETURN_V_MSG_E(keys.size() > 0, Status::ERROR_INVALID_DATA, "user meta is empty!");
     for (auto& k: keys) {
-        if (k.compare(0, 16, "com.openharmony.") != 0) { // 16 "com.openharmony." length
-            MEDIA_LOG_W("the meta key %{public}s must com.openharmony.xxx!", k.c_str());
+        bool isValidKey = IsMetaKeyAllowed(k);
+        if (!IsMetaKeyAllowed(k)) {
+            MEDIA_LOG_W("The meta key(%{public}s) is invalid!", key.c_str());
             continue;
         }
         std::string value = "";
@@ -614,6 +619,24 @@ void Mpeg4MuxerPlugin::WriteFileLevelMetafBox()
     auto metaBox = boxParser_->FileLevelMetaBoxGenerate(param_);
     metaBox->GetSize();
     metaBox->Write(io_);
+}
+
+bool Mpeg4MuxerPlugin::IsMetaKeyAllowed(const std::string& key)
+{
+    if (key.compare(0, 16, "com.openharmony.") == 0) {  // 16 "com.openharmony." length
+        MEDIA_LOG_D("The HM meta key is %{public}s", k.c_str());
+        return true;;
+    }
+
+    static const std::unordered_set<std::string> otherAllowedKeys = {
+        "com.apple.quicktime.still-image-time",
+        "com.apple.quicktime.content.identifier",
+    };
+    if (otherAllowedKeys.find(key) != otherAllowedKeys.end()) {
+        MEDIA_LOG_D("The other meta key is %{public}s", key.c_str());
+        return true;;
+    }
+    return false;
 }
 } // Mpeg4
 } // namespace Plugins

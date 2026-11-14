@@ -56,6 +56,7 @@ public:
     int64_t GetDurationUs() const;
     int64_t GetStartTimeUs() const;
     bool IsAuxiliary() const;
+    uint32_t GetComponentType() const;  // predefined_
     uint32_t GetHdlrType() const;
     const std::string &GetHdlrName() const;
     uint32_t GetTrefTag() const;

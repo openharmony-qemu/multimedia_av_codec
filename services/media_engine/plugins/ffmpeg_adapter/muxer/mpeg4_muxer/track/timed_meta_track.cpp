@@ -68,6 +68,13 @@ Status TimedMetaTrack::Init(const std::shared_ptr<Meta> &trackDesc)
     if (mimeTypeOfSrcTrack.compare(0, AUDIO_PREFIX.length(), AUDIO_PREFIX) == 0) {
         hdlrName_ = "timed_audio_metadata";
     }
+    std::string timedMetaTrackHdlrName = "";
+    if (trackDesc->GetData(Tag::AV_TRANSCODER_TIMED_META_TRACK_HDLR_NAME, timedMetaTrackHdlrName) &&
+        strcmp(IOS_TIMED_META_TRACK_HDLR_NAME, timedMetaTrackHdlrName.c_str()) == 0) {
+        hdlrName_ = timedMetaTrackHdlrName;
+        predefined_ = FourCC2U32("mhlr");
+        manufacturer_ = FourCC2U32("appl");
+    }
 
     double tmpframeRate = 0;
     if (trackDesc->GetData(Tag::VIDEO_FRAME_RATE, tmpframeRate)) {  // video frame rate

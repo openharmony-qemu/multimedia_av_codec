@@ -95,6 +95,7 @@ std::shared_ptr<BasicBox> BoxParser::MvhdBoxGenerate()
     std::shared_ptr<MvhdBox> mvhdBox = std::make_shared<MvhdBox>(108, "mvhd");  // boxSize: 108
     mvhdBox->creationTime_ = 0;
     mvhdBox->modificationTime_ = 0;
+    mvhdBox->timeScale_ = mvhdTimeScale_;
     mvhdBox->duration_ = 0;
     mvhdBox->nextTrackId_ = 1;
     return mvhdBox;
@@ -501,6 +502,12 @@ std::shared_ptr<BasicBox> BoxParser::HdlrBoxGenerate(std::shared_ptr<BasicTrack>
 {
     std::shared_ptr<HdlrBox> hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");
     hdlrBox->predefined_ = 0;
+    if (track->GetMediaType() == MediaType::TIMEDMETA &&
+        strcmp(IOS_TIMED_META_TRACK_HDLR_NAME, hdlrBox->hdlrName_.c_str()) == 0) {
+        auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
+        hdlrBox->predefined_ = track->GetComponentType();
+        hdlrBox->manufacturer_ = track->GetManufacturer();
+    }
     hdlrBox->handlerType_ = track->GetHdlrType();
     hdlrBox->name_ = track->GetHdlrName();
     return hdlrBox;
@@ -865,6 +872,11 @@ std::shared_ptr<BasicBox> BoxParser::FileLevelMetaBoxGenerate(const std::shared_
     metaBox->AddChild(idatBox);
     MEDIA_LOG_I("infe box, binary data size:%{public}zu", dataBinary.size());
     return metaBox;
+}
+
+void BoxParser::SetMvhdTimeScale(uint32_t timeScale)
+{
+    mvhdTimeScale_ = timeScale;
 }
 
 std::shared_ptr<BasicBox> BoxParser::GltfIlocBoxGenerate(uint32_t binaryDataLen)
