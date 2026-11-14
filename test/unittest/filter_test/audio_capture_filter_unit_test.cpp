@@ -18,6 +18,8 @@
 #include "audio_capture_filter_unit_test.h"
 #include "avbuffer_queue.h"
 #include "audio_capture_module.h"
+#include "osal/task/task.h"
+#include "osal/task/taskInner.h"
 
 using namespace OHOS;
 using namespace OHOS::Media;
@@ -2014,6 +2016,26 @@ HWTEST_F(AudioCaptureFilterUnitTest, AudioCaptureFilter_DoStop_StopFail_0100, Te
     EXPECT_EQ(audioCaptureFilter_->firstVideoFramePts_.load(), -1);
 }
 
+/**
+ * @tc.name: AudioCaptureFilter_ReadLoopJob_WeakExpired_0100
+ * @tc.desc: PrepareAudioCapture registers a task job capturing weak_from_this(). After the filter is
+ *           destroyed the weak pointer expires, so weakSelf.lock() returns nullptr and the job returns 0
+ *           without dereferencing the destroyed filter (covers the new null-check branch).
+ * @tc.type: FUNC
+ */
+HWTEST_F(AudioCaptureFilterUnitTest, AudioCaptureFilter_ReadLoopJob_WeakExpired_0100, TestSize.Level1)
+{
+    audioCaptureFilter_->audioCaptureModule_ = nullptr;
+    audioCaptureFilter_->taskPtr_ = nullptr;
+    Status result = audioCaptureFilter_->PrepareAudioCapture();
+    EXPECT_EQ(result, Status::ERROR_NULL_POINTER);
+    ASSERT_NE(audioCaptureFilter_->taskPtr_, nullptr);
+    std::shared_ptr<Task> task = audioCaptureFilter_->taskPtr_;
+    // Destroy the filter; the task outlives it via the local shared_ptr, so weak_from_this() expires.
+    audioCaptureFilter_ = nullptr;
+    ASSERT_NE(task->taskInner_, nullptr);
+    EXPECT_EQ(task->taskInner_->job_(), 0);
+}
 }  // namespace Pipeline
 }  // namespace Media
 }  // namespace OHOS
