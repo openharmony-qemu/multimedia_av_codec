@@ -16,9 +16,7 @@
 #include <avcodec_sysevent.h>
 #include <unistd.h>
 #include <unordered_map>
-#include <chrono>
 #include <mutex>
-#include <atomic>
 #include <cstring>
 #include "avcodec_log.h"
 #include "avcodec_errors.h"
@@ -158,17 +156,11 @@ void FaultRecordAudioEventWrite(AudioSourceFaultInfo& audioSourceFaultInfo)
 
 void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
 {
-    static auto* lastUpdateTime =
-        new (std::nothrow) std::chrono::system_clock::time_point(std::chrono::system_clock::now());
-    static auto* reportMap = new (std::nothrow) std::map<std::string, SourceStatisticsInfo>();
-    static auto* sourceMutex = new (std::nothrow) std::mutex();
-    if (lastUpdateTime == nullptr || reportMap == nullptr || sourceMutex == nullptr) {
-        static std::atomic<bool> allocFailedLogged {false};
-        if (!allocFailedLogged.exchange(true)) {
-            AVCODEC_LOGW("SourceStatistics storage alloc failed, statistics disabled in this process");
-        }
-        return;
-    }
+    static auto* lastUpdateTime = new std::chrono::system_clock::time_point(std::chrono::system_clock::now());
+    static auto* reportMap = new std::map<std::string, SourceStatisticsInfo>();
+    static auto* sourceMutex = new std::mutex();
+ 
+    std::lock_guard<std::mutex> lock(*sourceMutex);
 
     std::lock_guard<std::mutex> lock(sourceMutex);
     Json json;
