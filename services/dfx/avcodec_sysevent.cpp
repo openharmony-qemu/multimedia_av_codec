@@ -159,7 +159,7 @@ void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
     static std::list<std::string> reportInfoList;
     static std::chrono::system_clock::time_point lastUpdateTime = std::chrono::system_clock::now();
     static std::mutex sourceMutex;
- 
+
     std::lock_guard<std::mutex> lock(sourceMutex);
     Json json;
     uint8_t hash[EVP_MAX_MD_SIZE];
