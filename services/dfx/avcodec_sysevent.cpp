@@ -156,8 +156,8 @@ void FaultRecordAudioEventWrite(AudioSourceFaultInfo& audioSourceFaultInfo)
 
 void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
 {
+    static std::list<std::string> reportInfoList;
     static auto* lastUpdateTime = new std::chrono::system_clock::time_point(std::chrono::system_clock::now());
-    static auto* reportMap = new std::map<std::string, SourceStatisticsInfo>();
     static auto* sourceMutex = new std::mutex();
  
     std::lock_guard<std::mutex> lock(*sourceMutex);
