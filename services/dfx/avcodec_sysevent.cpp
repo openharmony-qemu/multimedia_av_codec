@@ -161,8 +161,6 @@ void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
     static auto* sourceMutex = new std::mutex();
  
     std::lock_guard<std::mutex> lock(*sourceMutex);
-
-    std::lock_guard<std::mutex> lock(sourceMutex);
     Json json;
     uint8_t hash[EVP_MAX_MD_SIZE];
     uint32_t hashLen;
