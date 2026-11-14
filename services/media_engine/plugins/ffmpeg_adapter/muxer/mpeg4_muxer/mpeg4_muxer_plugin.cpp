@@ -358,7 +358,6 @@ Status Mpeg4MuxerPlugin::SetUserMeta(const std::shared_ptr<Meta> &userMeta)
     userMeta->GetKeys(keys);
     FALSE_RETURN_V_MSG_E(keys.size() > 0, Status::ERROR_INVALID_DATA, "user meta is empty!");
     for (auto& k: keys) {
-        bool isValidKey = IsMetaKeyAllowed(k);
         if (!IsMetaKeyAllowed(k)) {
             MEDIA_LOG_W("The meta key(%{public}s) is invalid!", key.c_str());
             continue;

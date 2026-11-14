@@ -35,19 +35,24 @@ public:
     Status WriteTailer() override;
     Any GetPointer() override {return Any(this);}
     std::shared_ptr<Meta> &GetTrackDesc() {return trackDesc_;}
+    bool IsIOSSitTrack() const { return isIOSSitTrack_; }
     uint32_t GetComponentType() const { return predefined_; }
     uint32_t GetManufacturer() const { return manufacturer_; }
 
 private:
     void DisposeDuration();
+    void DisposeEdtsBox(int64_t delay, int64_t duration)
+    void DisposeIOSSitTrackEdtsBox();
     void SetIsAuxiliary();
     bool GetSrcTrackDurationUs(int64_t &durationUs, int64_t &startTimeUs);
     int32_t frameSize_ = 0;
     std::shared_ptr<Meta> trackDesc_;
     std::vector<std::shared_ptr<BasicTrack>> &tracks_;
     bool &useTimedMeta_;
+    bool isIOSSitTrack_ = false;
     uint32_t predefined_ = 0;
     uint32_t manufacturer_ = 0;
+    int64_t iosLivePhotoCoverTime_ = 0;
 };
 } // Mpeg4
 } // Plugins

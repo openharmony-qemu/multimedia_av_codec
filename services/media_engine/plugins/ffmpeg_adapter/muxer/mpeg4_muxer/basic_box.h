@@ -208,14 +208,14 @@ public:
 
     uint32_t predefined_ = 0;
     uint32_t handlerType_ = 0;
-    uint32_t manufacturer_ = 0;
     uint32_t reserved_[3] = {0}; // reserved
     std::string name_ = ""; // \x00 需要写入
 };
 
-class IOSHdlrAtom : public HdlrBox {
+class IOSHdlrBox : public HdlrBox {
 public:
-    IOSHdlrAtom(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0);
+    IOSHdlrBox(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0);
+    uint32_t GetSize() override;
     int64_t Write(std::shared_ptr<AVIOStream> io) override;
 
     uint32_t manufacturer_ = 0;

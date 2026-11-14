@@ -372,20 +372,43 @@ int64_t HdlrBox::Write(std::shared_ptr<AVIOStream> io)
     io->Write(flags_, BOX_FLAGS_LEN);
     io->Write(predefined_);
     io->Write(handlerType_);
-    if (strcmp(IOS_TIMED_META_TRACK_HDLR_NAME, name_.c_str()) == 0) {
-        io->Write(manufacturer_);
-        io->Write(reserved_[0]);
-        io->Write(reserved_[1]);
-        io->Write(reserved_[2]);
-        io->Write(static_cast<uint8_t>(name_.size()));
-        io->Write(name_.c_str(), name_.size());  // 不写字符串的结束符\x00
-        WriteChild(io);
-        return io->GetPos();
-    }
     io->Write(reserved_[0]);
     io->Write(reserved_[1]);
     io->Write(reserved_[2]);  // 2
     io->Write(name_); // 要写字符串的结束符\x00
+    WriteChild(io);
+    return io->GetPos();
+}
+
+IOSHdlrBox::IOSHdlrBox(uint32_t size, std::string type, uint8_t version, uint32_t flags)
+    : HdlrBox(size, std::move(type), version, flags)
+{
+}
+
+uint32_t IOSHdlrBox::GetSize()
+{
+    // size(4) + type(4) + version_flags(4) = BOX_BASE_LEN
+    // predefined(4) + handler_type(4) + manufacturer(4) + reserved(12) +  name_size(1) = 25
+    size_ = BOX_BASE_LEN + 25;
+    size_ += name_.length();
+    AppendChildSize();
+    return size_;
+}
+
+int64_t IOSHdlrBox::Write(std::shared_ptr<AVIOStream> io)
+{
+    io->Write(size_);
+    io->Write(type_.data(), BOX_TYPE_LEN);
+    io->Write(version_);
+    io->Write(flags_, BOX_FLAGS_LEN);
+    io->Write(predefined_);
+    io->Write(handlerType_);
+    io->Write(manufacturer_);
+    io->Write(reserved_[0]);
+    io->Write(reserved_[1]);
+    io->Write(reserved_[2]);
+    io->Write(static_cast<uint8_t>(name_.size()));
+    io->Write(name_.c_str(), name_.size());  // 不写字符串的结束符\x00
     WriteChild(io);
     return io->GetPos();
 }

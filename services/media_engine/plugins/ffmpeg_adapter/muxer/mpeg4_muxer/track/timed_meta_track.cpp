@@ -68,12 +68,14 @@ Status TimedMetaTrack::Init(const std::shared_ptr<Meta> &trackDesc)
     if (mimeTypeOfSrcTrack.compare(0, AUDIO_PREFIX.length(), AUDIO_PREFIX) == 0) {
         hdlrName_ = "timed_audio_metadata";
     }
-    std::string timedMetaTrackHdlrName = "";
-    if (trackDesc->GetData(Tag::AV_TRANSCODER_TIMED_META_TRACK_HDLR_NAME, timedMetaTrackHdlrName) &&
-        strcmp(IOS_TIMED_META_TRACK_HDLR_NAME, timedMetaTrackHdlrName.c_str()) == 0) {
-        hdlrName_ = timedMetaTrackHdlrName;
+
+    bool isIOSTimedMetaTrack = false;
+    if (trackDesc->Get<Tag::MEDIA_IS_IOS_TIMED_META_TRACK>(isIosTimedMetaTrack) && isIOSTimedMetaTrack) {
+        isIOSSitTrack_ = true;
+        hdlrName_ = IOS_TIMED_META_TRACK_HDLR_NAME;
         predefined_ = FourCC2U32("mhlr");
         manufacturer_ = FourCC2U32("appl");
+        trackDesc->Get<Tag::MEDIA_IOS_LIVE_PHOTO_COVER_TIME>(iosLivePhotoCoverTime_);
     }
 
     double tmpframeRate = 0;
@@ -187,6 +189,11 @@ void TimedMetaTrack::DisposeDuration()
     // set elst box
     int64_t delay = ConvertTimeToMpeg4(startTimestampUs_, mvhdBox->timeScale_, RoundingType::DOWN);
     int64_t duration = ConvertTimeToMpeg4(durationUs_, mvhdBox->timeScale_, RoundingType::UP);
+    isIOSSitTrack_ ? DisposeEdtsBox(delay, duration) : DisposeIOSSitTrackEdtsBox();
+}
+
+void TimedMetaTrack::DisposeEdtsBox(int64_t delay, int64_t duration)
+{
     auto elstBox = BasicBox::GetBoxPtr<ElstBox>(moov_, trackPath_ + ".edts.elst");
     FALSE_RETURN_MSG(elstBox != nullptr, "elst box is empty");
     elstBox->SetVersion(duration < INT32_MAX && delay < INT32_MAX ? 0 : 1);
@@ -205,6 +212,21 @@ void TimedMetaTrack::DisposeDuration()
         int64_t mediaTime = ConvertTimeToMpeg4(startTimestampUs_, timeScale_, RoundingType::DOWN);
         data.mediaTime_ = -std::min(static_cast<int64_t>(0), mediaTime);
     }
+    elstBox->data_.emplace_back(data);
+}
+
+void TimedMetaTrack::DisposeIOSSitTrackEdtsBox()
+{
+    auto elstBox = BasicBox::GetBoxPtr<ElstBox>(moov_, trackPath_ + ".edts.elst");
+    FALSE_RETURN_MSG(elstBox != nullptr, "elst box is empty");
+    elstBox->entryCount_ = 2;
+    ElstBox::Data data;
+    data.segmentDuration_ = ConvertTimeToMpeg4(iosLivePhotoCoverTime_, timeScale_, RoundingType::DOWN);
+    data.mediaTime_ = -1;
+    elstBox->data_.emplace_back(data);
+
+    data.segmentDuration_ = 1;
+    data.mediaTime_ = 0;
     elstBox->data_.emplace_back(data);
 }
 } // Mpeg4
