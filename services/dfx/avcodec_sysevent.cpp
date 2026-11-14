@@ -157,10 +157,10 @@ void FaultRecordAudioEventWrite(AudioSourceFaultInfo& audioSourceFaultInfo)
 void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
 {
     static std::list<std::string> reportInfoList;
-    static auto* lastUpdateTime = new std::chrono::system_clock::time_point(std::chrono::system_clock::now());
-    static auto* sourceMutex = new std::mutex();
+    static std::chrono::system_clock::time_point lastUpdateTime = std::chrono::system_clock::now();
+    static std::mutex sourceMutex;
  
-    std::lock_guard<std::mutex> lock(*sourceMutex);
+    std::lock_guard<std::mutex> lock(sourceMutex);
     Json json;
     uint8_t hash[EVP_MAX_MD_SIZE];
     uint32_t hashLen;
