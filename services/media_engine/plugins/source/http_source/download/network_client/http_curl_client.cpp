@@ -271,9 +271,7 @@ Status HttpCurlClient::Open(const std::string& url, const std::map<std::string, 
 
 Status HttpCurlClient::Close(bool isAsync)
 {
-    if (isAsync) {
-        closeRequested_.store(true);
-    }
+    closeRequested_.store(true);
     MEDIA_LOG_I("Close client in");
     {
         AutoLock lock(mutex_);

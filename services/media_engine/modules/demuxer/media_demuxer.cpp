@@ -1007,6 +1007,8 @@ void MediaDemuxer::AddHandleFlvSelectBitrateTask()
 
 Status MediaDemuxer::InnerPrepare()
 {
+    startupFirstFramePending_ = isPlayerMode_ || isTranscoderMode_;
+    MEDIA_LOG_I("Startup begin, prepare demuxer");
     Plugins::MediaInfo mediaInfo;
     demuxerPluginManager_->SetPlayerMode(isPlayerMode_);
     if (isPlayerMode_ || isTranscoderMode_ || isMetadataMode_) {
@@ -1969,6 +1971,8 @@ Status MediaDemuxer::HandleRebootPlugin(int32_t trackId, bool& isRebooted)
         Plugins::MediaInfo mediaInfo = demuxerPluginManager_->GetMediaInfo();
         InitMediaMetaData(mediaInfo); // update mediaMetaData_
         ret = InnerSelectTrack(trackId);
+        MEDIA_LOG_I("Hls RebootPlugin finished, trackId: " PUBLIC_LOG_D32 ", streamId: " PUBLIC_LOG_D32,
+            trackId, streamID);
     }
     return ret;
 }
@@ -2081,6 +2085,7 @@ Status MediaDemuxer::SeekTo(int64_t seekTime, Plugins::SeekMode mode, int64_t& r
     FALSE_RETURN_V_MSG_E(seekTime <= (INT64_MAX / US_TO_MS),
                          Status::ERROR_INVALID_DATA, "Millisecond is too large");
     MediaAVCodec::AVCODEC_SYNC_TRACE;
+    MarkSeekBegin(seekTime, mode);
     ProcessHistoryOnSeek();
     Status ret;
     isSeekError_.store(false);
@@ -2144,6 +2149,7 @@ void MediaDemuxer::ResetAfterSeek(Status ret)
 Status MediaDemuxer::SeekToStart(int64_t seekTime, Plugins::SeekMode mode, int64_t& realSeekTime)
 {
     MediaAVCodec::AVCODEC_SYNC_TRACE;
+    MarkSeekBegin(seekTime, mode);
     Status ret;
     isSeekError_.store(false);
     lastAudioPts_ = seekTime * US_TO_MS;
@@ -2197,6 +2203,7 @@ Status MediaDemuxer::SeekToKeyFrame(int64_t seekTime, Plugins::SeekMode mode,
     int64_t& realSeekTime, DemuxerCallerType callerType)
 {
     MediaAVCodec::AVCODEC_SYNC_TRACE;
+    MarkSeekBegin(seekTime, mode);
     Status ret;
     isSeekError_.store(false);
     lastAudioPts_ = seekTime * US_TO_MS;
@@ -3102,6 +3109,12 @@ Status MediaDemuxer::Stop()
     MediaAVCodec::AVCodecTrace trace("MediaDemuxer::Stop");
     ClearMediaChangeHistory();
     FALSE_RETURN_V_MSG_E(!isThreadExit_, Status::OK, "Thread exit");
+    isInClosestSeekWindow_.store(false);
+    closestSeekTargetPts_.store(Plugins::HST_TIME_NONE);
+    closestSeekStartTimeMs_.store(0);
+    if (sampleQueueController_ != nullptr) {
+        sampleQueueController_->SetFastConsumeMode(false);
+    }
     if (useBufferQueue_) {
         FALSE_RETURN_V_MSG_E(!isStopped_, Status::OK, "Process has been stopped already, ignore");
         {
@@ -4222,6 +4235,7 @@ Status MediaDemuxer::InnerReadSample(int32_t trackId, std::shared_ptr<AVBuffer> 
             trackId, (int32_t)(ret));
     } else {
         CorrectVideoPtsIfMissing(trackId, sample);
+        ReportFirstVideoFrameIfPending(trackId, sample != nullptr ? sample->pts_ : HST_TIME_NONE);
     }
     RestoreSamplePtsDtsIfInvalid(trackId, sample);
     MEDIA_LOG_D("InnerReadSample Out, track " PUBLIC_LOG_D32, trackId);

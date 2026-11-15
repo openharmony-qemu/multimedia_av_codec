@@ -2654,4 +2654,197 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_InterstitialScheduler_003, TestSize.
     demuxer->SetInterstitialScheduler(nullptr);
     EXPECT_EQ(demuxer->GetInterstitialScheduler(), nullptr);
 }
+
+/**
+ * @tc.name  : MediaDemuxer_MarkSeekBegin_0100
+ * @tc.desc  : closest-seek opens the fast consume window, other seek modes do not
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_MarkSeekBegin_0100, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    ASSERT_NE(demuxer->sampleQueueController_, nullptr);
+    int64_t seekTimeMs = 1000; // target 1s -> 1_000_000 us
+    demuxer->MarkSeekBegin(seekTimeMs, SeekMode::SEEK_CLOSEST_INNER);
+    EXPECT_TRUE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_EQ(demuxer->closestSeekTargetPts_.load(), seekTimeMs * 1000);
+    EXPECT_GT(demuxer->closestSeekStartTimeMs_.load(), 0);
+    EXPECT_TRUE(demuxer->sampleQueueController_->IsFastConsumeMode());
+    EXPECT_TRUE(demuxer->seekFirstFramePending_);
+
+    // Non-closest mode must close the window and exit fast consume mode.
+    demuxer->MarkSeekBegin(seekTimeMs, SeekMode::SEEK_PREVIOUS_SYNC);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_EQ(demuxer->closestSeekTargetPts_.load(), Plugins::HST_TIME_NONE);
+    EXPECT_EQ(demuxer->closestSeekStartTimeMs_.load(), 0);
+    EXPECT_FALSE(demuxer->sampleQueueController_->IsFastConsumeMode());
 }
+
+/**
+ * @tc.name  : MediaDemuxer_MarkSeekBegin_0200
+ * @tc.desc  : sampleQueueController_ is replaced by nullptr while window is open, MarkSeekBegin still safe
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_MarkSeekBegin_0200, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    int64_t realSeekTime = 0;
+    // Window opened by a closest seek, then controller swapped out.
+    demuxer->MarkSeekBegin(500, SeekMode::SEEK_CLOSEST_INNER);
+    EXPECT_TRUE(demuxer->isInClosestSeekWindow_.load());
+    demuxer->sampleQueueController_ = nullptr;
+    // A later non-closest seek closes window without dereferencing nullptr.
+    demuxer->MarkSeekBegin(500, SeekMode::SEEK_PREVIOUS_SYNC);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    // SeekTo path re-runs MarkSeekBegin with nullptr controller kept.
+    EXPECT_EQ(demuxer->SeekTo(0, SeekMode::SEEK_PREVIOUS_SYNC, realSeekTime), Status::OK);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_ReportFirstVideoFrameIfPending_0100
+ * @tc.desc  : targetReached closes fast consume window when a video frame rolls past target
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_ReportFirstVideoFrameIfPending_0100, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    ASSERT_NE(demuxer->sampleQueueController_, nullptr);
+    constexpr int64_t seekTimeMs = 1000;
+    demuxer->MarkSeekBegin(seekTimeMs, SeekMode::SEEK_CLOSEST_INNER);
+    demuxer->videoTrackId_ = 0;
+    // Track mismatch: nothing changes.
+    demuxer->ReportFirstVideoFrameIfPending(1, seekTimeMs * 1000);
+    EXPECT_TRUE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_TRUE(demuxer->sampleQueueController_->IsFastConsumeMode());
+    // Frame before the target: window stays open.
+    demuxer->ReportFirstVideoFrameIfPending(0, seekTimeMs * 1000 - 1);
+    EXPECT_TRUE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_TRUE(demuxer->sampleQueueController_->IsFastConsumeMode());
+    EXPECT_FALSE(demuxer->seekFirstFramePending_);
+    // Frame reaching the target: window closes and fast mode exits.
+    demuxer->ReportFirstVideoFrameIfPending(0, seekTimeMs * 1000);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_EQ(demuxer->closestSeekTargetPts_.load(), Plugins::HST_TIME_NONE);
+    EXPECT_EQ(demuxer->closestSeekStartTimeMs_.load(), 0);
+    EXPECT_FALSE(demuxer->sampleQueueController_->IsFastConsumeMode());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_ReportFirstVideoFrameIfPending_0200
+ * @tc.desc  : windowExpired hard-caps the fast consume window even if the target is never reached
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_ReportFirstVideoFrameIfPending_0200, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    ASSERT_NE(demuxer->sampleQueueController_, nullptr);
+    constexpr int64_t seekTimeMs = 2'000'000; // 2000s, unreachable by test frames
+    demuxer->MarkSeekBegin(seekTimeMs, SeekMode::SEEK_CLOSEST_INNER);
+    demuxer->videoTrackId_ = 0;
+    // Force the window start far in the past so that elapsed time exceeds CLOSEST_SEEK_WINDOW_MAX_MS.
+    demuxer->closestSeekStartTimeMs_.store(1);
+    // Frame below target, but window already expired: fast mode must be torn down.
+    demuxer->ReportFirstVideoFrameIfPending(0, 1);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_FALSE(demuxer->sampleQueueController_->IsFastConsumeMode());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_ReportFirstVideoFrameIfPending_0300
+ * @tc.desc  : video frames arriving while window closed never re-open the fast consume window
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_ReportFirstVideoFrameIfPending_0300, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    ASSERT_NE(demuxer->sampleQueueController_, nullptr);
+    demuxer->videoTrackId_ = 0;
+    // Window never opened (default closed): late frame triggers nothing.
+    demuxer->ReportFirstVideoFrameIfPending(0, 100);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_FALSE(demuxer->sampleQueueController_->IsFastConsumeMode());
+    // Window already closed by targetReached: further frames do not resurrect it.
+    demuxer->MarkSeekBegin(100, SeekMode::SEEK_CLOSEST_INNER);
+    demuxer->ReportFirstVideoFrameIfPending(0, 100 * 1000);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    demuxer->ReportFirstVideoFrameIfPending(0, 100 * 1000 + 1);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+    EXPECT_FALSE(demuxer->sampleQueueController_->IsFastConsumeMode());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_ReportFirstVideoFrameIfPending_0400
+ * @tc.desc  : nullptr sampleQueueController_ guarded when the window closes
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_ReportFirstVideoFrameIfPending_0400, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    demuxer->MarkSeekBegin(100, SeekMode::SEEK_CLOSEST_INNER);
+    demuxer->videoTrackId_ = 0;
+    demuxer->sampleQueueController_ = nullptr;
+    // Window close path with nullptr controller: must not crash and window still closes.
+    demuxer->ReportFirstVideoFrameIfPending(0, 100 * 1000);
+    EXPECT_FALSE(demuxer->isInClosestSeekWindow_.load());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_SeekWindowFastConsumeChain_0100
+ * @tc.desc  : closest seek makes ShouldStartConsume pass regardless of cache water line
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SeekWindowFastConsumeChain_0100, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    ASSERT_NE(demuxer->sampleQueueController_, nullptr);
+    auto &controller = demuxer->sampleQueueController_;
+    constexpr int32_t trackId = 0;
+    auto task = std::make_unique<Task>("sqConsumer", "0", TaskType::DECODER);
+    std::unique_ptr<Task> &taskPtr = task;
+    auto sampleQueue = std::make_shared<SampleQueue>();
+    SampleQueue::Config queueConfig{};
+    (void)sampleQueue->Init(queueConfig);
+
+    // Empty queue and no preroll: not in fast mode yet, cannot start.
+    EXPECT_FALSE(controller->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
+    // Closest seek opens fast mode: start ignoring water line.
+    demuxer->MarkSeekBegin(100, SeekMode::SEEK_CLOSEST_INNER);
+    EXPECT_TRUE(controller->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
+    // NeedStopConsume is bypassed while fast mode on.
+    EXPECT_FALSE(controller->NeedStopConsume(trackId, sampleQueue));
+    // Fast mode is global: other track's NeedStopConsume is bypassed too.
+    EXPECT_FALSE(controller->NeedStopConsume(trackId + 1, sampleQueue));
+    // Window close (target reached) restores normal stop decision.
+    demuxer->videoTrackId_ = trackId;
+    demuxer->ReportFirstVideoFrameIfPending(trackId, 100 * 1000);
+    EXPECT_FALSE(controller->IsFastConsumeMode());
+    task->Stop();
+}
+
+/**
+ * @tc.name  : MediaDemuxer_SeekWindowFastConsumeChain_0200
+ * @tc.desc  : fast consume exits when a non-closest seek re-anchors during the window
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SeekWindowFastConsumeChain_0200, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    ASSERT_NE(demuxer->sampleQueueController_, nullptr);
+    auto &controller = demuxer->sampleQueueController_;
+    constexpr int32_t trackId = 0;
+    auto task = std::make_unique<Task>("sqConsumer", "0", TaskType::DECODER);
+    std::unique_ptr<Task> &taskPtr = task;
+    auto sampleQueue = std::make_shared<SampleQueue>();
+    SampleQueue::Config queueConfig{};
+    (void)sampleQueue->Init(queueConfig);
+
+    demuxer->MarkSeekBegin(100, SeekMode::SEEK_CLOSEST_INNER);
+    EXPECT_TRUE(controller->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
+    // User issues a PREVIOUS_SYNC seek inside the window: fast mode must be revoked.
+    demuxer->MarkSeekBegin(200, SeekMode::SEEK_PREVIOUS_SYNC);
+    EXPECT_FALSE(controller->IsFastConsumeMode());
+    EXPECT_FALSE(controller->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
+    task->Stop();
+}
+}

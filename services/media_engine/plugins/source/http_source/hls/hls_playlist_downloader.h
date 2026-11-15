@@ -25,6 +25,7 @@
 #include "hls_key_downloader.h"
 #include <shared_mutex>
 #include <atomic>
+#include <condition_variable>
 
 namespace OHOS {
 namespace Media {
@@ -57,6 +58,9 @@ public:
     void SetMimeType(const std::string& mimeType) override;
     void PreParseManifest(const std::string& location) override;
     bool IsParseAndNotifyFinished() override;
+    // 用条件变量等待 IsParseAndNotifyFinished() 成立或超时/中断，替代 PrepareToSeek 的 sleep 轮询。
+    // 返回 true 表示条件成立，false 表示超时或被中断。
+    bool WaitForParseAndNotifyFinished(int64_t timeoutMs) override;
     bool IsParseFinished() override;
     bool IsFragmentInCurrentPlayList(const std::string& url, const std::string& rangeUrl,
         int64_t offset, int64_t length) override;
@@ -133,6 +137,12 @@ private:
     std::string mimeType_;
     std::atomic<bool> isParseFinished_ {false};
     std::atomic<bool> isNotifyPlayListFinished_ {false};
+    // 用于 GetSeekable 等待 isParseFinished_/isInterruptNeeded_，替代 sleep 轮询
+    mutable std::mutex seekableMutex_;
+    std::condition_variable seekableCv_;
+    // 用于 PrepareToSeek 等待 IsParseAndNotifyFinished() 成立，替代 50ms sleep 轮询
+    mutable std::mutex parseNotifyMutex_;
+    std::condition_variable parseNotifyCv_;
     std::atomic<bool> isLiveUpdateTaskStarted_ {false};
     std::atomic<bool> needAudioManager_ {false};
     std::atomic<bool> needSubtitlesManager_ {false};

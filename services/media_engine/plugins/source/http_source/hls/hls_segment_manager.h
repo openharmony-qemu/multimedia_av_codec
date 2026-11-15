@@ -111,6 +111,8 @@ public:
     void PutRequestIntoDownloader(const PlayInfo& playInfo);
     int64_t RequestNewTs(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
         const PlayInfo& item, bool isLast);
+    bool AdjustSeekStartPos(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
+        bool isLast, PlayInfo& playInfo);
     void UpdateDownloadFinished(const std::string &url, const std::string& location);
     void NotifyBitrateChange(uint32_t bitRate);
     bool IsCurrentTsFinished();

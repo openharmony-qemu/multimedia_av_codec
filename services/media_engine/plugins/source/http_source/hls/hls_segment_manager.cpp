@@ -18,6 +18,7 @@
 #include <netdb.h>
 #include <regex>
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include <cstdint>
 #include <unordered_map>
@@ -955,20 +956,12 @@ Status HlsSegmentManager::Read(unsigned char* buff, ReadDataInfo& readDataInfo)
 void HlsSegmentManager::PrepareToSeek()
 {
     isTsEnd_.store(false);
-    int32_t retry {0};
-    int64_t loopStartTime = loopInterruptClock_.ElapsedSeconds();
-    do {
-        if (CheckLoopTimeout(loopStartTime)) {
-            break;
-        }
-        retry++;
-        FALSE_RETURN_MSG(!isInterruptNeeded_, "HLS Seek return, isInterruptNeeded_.");
-        if (retry >= SEEK_STATUS_RETRY_TIMES) { // 100 means retry times
-            MEDIA_LOG_I("HLS Seek may be failed, type: %{public}d", type_);
-            break;
-        }
-        OSAL::SleepFor(SEEK_STATUS_SLEEP_TIME); // 50 means sleep time pre retry
-    } while (!playlistDownloader_->IsParseAndNotifyFinished());
+    FALSE_RETURN_MSG(!isInterruptNeeded_, "HLS Seek return, isInterruptNeeded_.");
+    int64_t timeoutMs = static_cast<int64_t>(SEEK_STATUS_RETRY_TIMES) * SEEK_STATUS_SLEEP_TIME;
+    bool ok = playlistDownloader_->WaitForParseAndNotifyFinished(timeoutMs);
+    if (!ok && !playlistDownloader_->IsParseAndNotifyFinished()) {
+        MEDIA_LOG_I("HLS Seek may be failed, type: %{public}d", type_);
+    }
 
     playList_->Clear();
     downloader_->Cancel();
@@ -1000,6 +993,7 @@ void HlsSegmentManager::PrepareToSeek()
 
 bool HlsSegmentManager::SeekToTime(int64_t seekTime, SeekMode mode)
 {
+    MediaAVCodec::AVCodecTrace trace("HlsSegmentManager::SeekToTime");
     MEDIA_LOG_I("HLS Seek: buffer size " PUBLIC_LOG_U64 ", seekTime " PUBLIC_LOG_D64 " mode: " PUBLIC_LOG_D32
         ", type: %{public}d", GetBufferSize(), seekTime, mode, type_);
     int64_t start = loopInterruptClock_.ElapsedSeconds();
@@ -1668,47 +1662,46 @@ void HlsSegmentManager::SeekToTs(uint64_t seekTime, SeekMode mode)
     }
 }
 
-int64_t HlsSegmentManager::RequestNewTs(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
-    const PlayInfo& item, bool isLast)
+bool HlsSegmentManager::AdjustSeekStartPos(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
+    bool isLast, PlayInfo& playInfo)
 {
-    uint64_t segDuration = item.duration_;
-    PlayInfo playInfo;
-    playInfo.url_ = item.url_;
-    playInfo.rangeUrl_ = item.rangeUrl_;
-    playInfo.streamId_ = item.streamId_;
-    playInfo.duration_ = item.duration_;
-    playInfo.offset_ = item.offset_;
-    playInfo.length_ = item.length_;
-    playInfo.keyIndex_ = item.keyIndex_;
-    playInfo.sequence_ = item.sequence_;
+    uint64_t segDuration = playInfo.duration_;
+    uint64_t lastTotalDuration = 0;
+    if (!SafeSub(totalDuration, segDuration, lastTotalDuration)) {
+        lastTotalDuration = 0;
+    }
     if (mode == SeekMode::SEEK_PREVIOUS_SYNC) {
-        uint64_t lastTotalDuration = 0;
-        if (!SafeSub(totalDuration, segDuration, lastTotalDuration)) {
-            lastTotalDuration = 0;
-        }
         if (lastTotalDuration <= seekTime) {
             seekStartTimePos_ = static_cast<int64_t>(lastTotalDuration);
         }
         playInfo.startTimePos_ = 0;
-    } else {
-        int64_t startTimePos = 0;
-        uint64_t lastTotalDuration = 0;
-        if (!SafeSub(totalDuration, segDuration, lastTotalDuration)) {
-            lastTotalDuration = 0;
+        return true;
+    }
+    int64_t startTimePos = 0;
+    if (lastTotalDuration <= seekTime) {
+        startTimePos = static_cast<int64_t>(seekTime) - static_cast<int64_t>(lastTotalDuration);
+        seekStartTimePos_ = static_cast<int64_t>(lastTotalDuration);
+        if (startTimePos > static_cast<int64_t>(segDuration / HALF_DIVIDE) && !isLast) {
+            writeTsIndex_++;
+            seekStartTimePos_ = static_cast<int64_t>(totalDuration);
+            MEDIA_LOG_I("RequestNewTs update writeTsIndex " PUBLIC_LOG_U32 ", type: %{public}d",
+                writeTsIndex_, type_);
+            return false;
         }
-        if (lastTotalDuration <= seekTime) {
-            startTimePos = static_cast<int64_t>(seekTime) - static_cast<int64_t>(lastTotalDuration);
-            seekStartTimePos_ = static_cast<int64_t>(lastTotalDuration);
-            if (startTimePos > static_cast<int64_t>(segDuration / HALF_DIVIDE) && !isLast) {
-                writeTsIndex_++;
-                seekStartTimePos_ = static_cast<int64_t>(totalDuration);
-                MEDIA_LOG_I("writeTsIndex, RequestNewTs update writeTsIndex " PUBLIC_LOG_U32 ", type: %{public}d",
-                    writeTsIndex_, type_);
-                return -1;
-            }
-            startTimePos = 0;
-        }
-        playInfo.startTimePos_ = startTimePos;
+        startTimePos = 0;
+    }
+    playInfo.startTimePos_ = startTimePos;
+    return true;
+}
+
+int64_t HlsSegmentManager::RequestNewTs(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
+    const PlayInfo& item, bool isLast)
+{
+    MediaAVCodec::AVCodecTrace trace("HlsSegmentManager::RequestNewTs");
+    // Default copy keeps all fields in sync; seek-session fields are overwritten below.
+    PlayInfo playInfo = item;
+    if (!AdjustSeekStartPos(seekTime, mode, totalDuration, isLast, playInfo)) {
+        return -1;
     }
     bool inCurrentPlaylist = playlistDownloader_ != nullptr ?
         playlistDownloader_->IsFragmentInCurrentPlayList(playInfo.url_, playInfo.rangeUrl_,
@@ -1720,6 +1713,7 @@ int64_t HlsSegmentManager::RequestNewTs(uint64_t seekTime, SeekMode mode, uint64
     PushPlayInfo(playInfo);
     return 0;
 }
+
 void HlsSegmentManager::PushPlayInfo(PlayInfo playInfo)
 {
     {
@@ -1786,16 +1780,8 @@ void HlsSegmentManager::SeekToTsForRead(uint32_t currentTsIndex)
 
 int64_t HlsSegmentManager::RequestNewTsForRead(const PlayInfo& item)
 {
-    PlayInfo playInfo;
-    playInfo.url_ = item.url_;
-    playInfo.rangeUrl_ = item.rangeUrl_;
-    playInfo.streamId_ = item.streamId_;
-    playInfo.duration_ = item.duration_;
-    playInfo.offset_ = item.offset_;
-    playInfo.length_ = item.length_;
-    playInfo.keyIndex_ = item.keyIndex_;
+    PlayInfo playInfo = item;
     playInfo.startTimePos_ = 0;
-    playInfo.sequence_ = item.sequence_;
     PushPlayInfo(playInfo);
     return 0;
 }

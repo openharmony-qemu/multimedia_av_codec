@@ -72,6 +72,8 @@ public:
     std::string pluginName = "";
     std::shared_ptr<Plugins::DemuxerPlugin> plugin = nullptr;
     std::shared_ptr<DataSourceImpl> dataSource = nullptr;
+    // shared_ptr keeps MediaStreamInfo copy-assignable (unittests assign map entries); copies share the lock.
+    std::shared_ptr<std::shared_mutex> streamMediaInfoMutex = std::make_shared<std::shared_mutex>();
     Plugins::MediaInfo mediaInfo;   // dash中每个streamid只有一个track
 };
 

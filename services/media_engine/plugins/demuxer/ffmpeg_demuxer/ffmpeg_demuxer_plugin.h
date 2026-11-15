@@ -400,6 +400,7 @@ private:
 
     Status ParseVideoFirstFrames();
     Status ParseVideoFirstFramesFull();
+    Status ProcessFullPacketFirstFrame(AVPacketWrapperPtr& pktWrapper, int32_t ffmpegRet, bool extraType);
     Status ParseVideoFirstFramesLimited();
     Status ConvertVideoExtraDataForParsers();
     Status ReadAndValidateLimitedPacket(AVPacketWrapperPtr& pktWrapper);

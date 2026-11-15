@@ -492,7 +492,13 @@ private:
     Status HandleSeekChangeStream(int32_t currentStreamId, int32_t newStreamId, int32_t trackId);
     bool IsSubtitleMime(const std::string& mime);
     void HandleAutoMaintainPts(int32_t trackeId, std::shared_ptr<AVBuffer> sample);
+    void HandleFmp4PassthroughPts(int32_t trackId, std::shared_ptr<AVBuffer> sample,
+        std::shared_ptr<MaintainBaseInfo> baseInfo, int64_t curPacketPts);
+    void HandleSegmentPtsReanchor(int32_t trackId, std::shared_ptr<AVBuffer> sample,
+        std::shared_ptr<MaintainBaseInfo> baseInfo, int64_t curPacketPts);
     void InitPtsInfo();
+    void MarkSeekBegin(int64_t seekTime, Plugins::SeekMode mode);
+    void ReportFirstVideoFrameIfPending(int32_t trackId, int64_t samplePts);
     void InitMediaStartPts();
     void TranscoderInitMediaStartPts();
     void UpdateBufferQueueListener(int32_t trackId);
@@ -659,6 +665,9 @@ private:
     std::shared_ptr<Pipeline::EventReceiver> eventReceiver_;
     int64_t lastSeekTime_{Plugins::HST_TIME_NONE};
     bool isSeeked_{false};
+    std::atomic<bool> isInClosestSeekWindow_{false};
+    std::atomic<int64_t> closestSeekTargetPts_ {HST_TIME_NONE}; // us, video pts that ends the closest-seek fast window
+    std::atomic<int64_t> closestSeekStartTimeMs_ {0}; // monotonic ms when the closest-seek fast window opened
     int32_t videoTrackId_ {TRACK_ID_INVALID};
     int32_t audioTrackId_ {TRACK_ID_INVALID};
     int32_t subtitleTrackId_ {TRACK_ID_INVALID};
@@ -735,8 +744,12 @@ private:
     bool perfRecEnabled_ { false };
     PerfRecorder perfRecorder_ {};
     int32_t apiVersion_ {0};
-    bool isHlsFmp4_ {false};
+    std::atomic<bool> isHlsFmp4_ {false};
     bool isHls_ {false};
+
+    // First-video-frame observation: one-shot flags only, log pairs carry timestamps themselves.
+    std::atomic<bool> startupFirstFramePending_ {false};
+    std::atomic<bool> seekFirstFramePending_ {false};
 
     bool isCreatedByFilter_ {false};
 

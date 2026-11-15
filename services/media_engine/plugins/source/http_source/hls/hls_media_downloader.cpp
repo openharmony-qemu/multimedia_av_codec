@@ -208,6 +208,7 @@ bool HlsMediaDownloader::SeekToTime(int64_t seekTime, SeekMode mode)
     if (subtitlesSegManager_ != nullptr) {
         ret = subtitlesSegManager_->SeekToTime(seekTime, mode);
     }
+    MEDIA_LOG_I("HLS SeekToTime finished, mode: " PUBLIC_LOG_D32, static_cast<int32_t>(mode));
     return ret;
 }
 

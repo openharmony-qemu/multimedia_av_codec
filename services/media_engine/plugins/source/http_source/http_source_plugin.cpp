@@ -339,6 +339,7 @@ Status HttpSourcePlugin::SetSource(std::shared_ptr<MediaSource> source)
 
 Status HttpSourcePlugin::InitSourcePlugin(const std::shared_ptr<MediaSource>& source)
 {
+    MediaAVCodec::AVCodecTrace trace("HttpSourcePlugin::InitSourcePlugin");
     SetDownloaderBySource(source);
     auto downloader = GetDownloader();
     LogRoute("formal_open_check", downloader != nullptr ? "downloader_ready" : "no_downloader", "formal");
@@ -351,6 +352,7 @@ Status HttpSourcePlugin::InitSourcePlugin(const std::shared_ptr<MediaSource>& so
     bool opened = downloader->Open(uri_, httpHeader_);
     LogRoute("formal_open_end", opened ? "accepted" : "rejected", "formal");
     FALSE_RETURN_V(opened, Status::ERROR_UNKNOWN);
+    MEDIA_LOG_I("InitSourcePlugin open finished, uri: " PUBLIC_LOG_S, uri_.c_str());
     auto uuid = source->GetAppUid();
     std::string bundleName = OHOS::Media::HttpMediaUtils::GetClientBundleName(uuid);
     if (reportInfo_ != nullptr) {
