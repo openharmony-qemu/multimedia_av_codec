@@ -60,7 +60,7 @@ void MediaDemuxer::HandleFmp4PassthroughPts(int32_t trackId, std::shared_ptr<AVB
 {
     int64_t fmp4Diff = curPacketPts - baseInfo->lastPts;
     baseInfo->lastPts = curPacketPts;
-    if (fmp4Diff < 0 && 0 - fmp4Diff > MAX_PTS_DIFFER_THRESHOLD_US) {
+    if (fmp4Diff < 0 && fmp4Diff < -MAX_PTS_DIFFER_THRESHOLD_US) {
         MEDIA_LOG_I("fmp4 pts backward jump, track:" PUBLIC_LOG_D32 ", orgPts:" PUBLIC_LOG_D64
             ", lastPts:" PUBLIC_LOG_D64, trackId, curPacketPts, fmp4Diff + curPacketPts);
     }
@@ -143,8 +143,8 @@ void MediaDemuxer::MarkSeekBegin(int64_t seekTime, Plugins::SeekMode mode)
     seekFirstFramePending_ = true;
     bool isClosestSeek = mode == Plugins::SeekMode::SEEK_CLOSEST_INNER;
     isInClosestSeekWindow_.store(isClosestSeek);
-    constexpr int64_t US_TO_MS = 1000; // us -> ms
-    closestSeekTargetPts_.store(isClosestSeek ? seekTime * US_TO_MS : Plugins::HST_TIME_NONE);
+    constexpr int64_t MS_TO_US = 1000; // ms -> us
+    closestSeekTargetPts_.store(isClosestSeek ? seekTime * MS_TO_US : Plugins::HST_TIME_NONE);
     closestSeekStartTimeMs_.store(isClosestSeek ? GetCurrentTimeMs() : 0);
     if (sampleQueueController_ != nullptr) {
         sampleQueueController_->SetFastConsumeMode(isClosestSeek);
