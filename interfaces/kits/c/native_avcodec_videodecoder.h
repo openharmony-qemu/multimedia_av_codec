@@ -572,47 +572,44 @@ OH_AVErrCode OH_VideoDecoder_SetDecryptionConfig(OH_AVCodec *codec, MediaKeySess
     bool secureVideoPath);
 
 /**
- * @brief Called when the OH_AVCodec instance is reclaimed by the system due to
- * resource pressure, and this function pointer will be invoked.
- *
- * Once this callback is invoked, any subsequent call on this codec will
- * return {@link AV_ERR_RECLAIM}, except {@link OH_VideoDecoder_Destroy},
- * which can still be called normally.
- * The user should promptly release business objects after receiving
- * the callback; if decoding is still needed, create a new decoder instance.
- *
- * @param codec OH_AVCodec instance
- * @param userData The data that the user rely on to execute the callback.
+ * @brief The OH_AVCodec instance is reclaimed by the system due to resource pressure, for example,
+ * high hardware decoding resources or memory usage. The system experience is affected.
+ * This function pointer will be invoked.
+ * After this callback is invoked, {@link OH_VideoDecoder_Destroy} can be invoked normally,
+ * Any other interface calls to the codec return {@link AV_ERR_RECLAIM}.
+ * After receiving the callback, the user needs to release the service object in time.
+ * If decoding is still required, re-create a decoder instance.
+ * @param codec [in] OH_AV codec instance.
+ *     The value cannot be NULL. Ensure that the codec is valid during function execution.
+ * @param userData [in] Data used by users to execute callbacks,
+ *     The value can be NULL.
  * @since 26.1.0
  */
 typedef void (*OH_AVCodecOnReclaim)(OH_AVCodec *codec, void *userData);
 
 /**
- * @brief Register a reclaim callback for the video decoder so that the application
- * can be notified when the decoder instance is reclaimed by the system.
- *
- * This interface must be called before {@link OH_VideoDecoder_Prepare}. After a
- * successful registration, duplicate registration is not allowed, but
- * re-registration is allowed after a successful {@link OH_VideoDecoder_Reset}.
- * Only instances that have registered a reclaim callback will be selected as
- * reclaim candidates and notified via the callback.
- *
- * @param codec Pointer to an OH_AVCodec instance
- * @param callback Reclaim callback, see {@link OH_AVCodecOnReclaim}
- * @param userData The data that the user rely on to execute the callback
- * @return Returns AV_ERR_OK if the execution is successful,
- * otherwise returns a specific error code, refer to {@link OH_AVErrCode}.
- * {@link AV_ERR_RECLAIM}, the instance has been reclaimed by the system.
- * {@link AV_ERR_INVALID_STATE}, this interface was called in invalid state.
- * {@link AV_ERR_INVALID_VAL}
- * 1. the input codec pointer is non decoder instance or NULL;
- * 2. callback is NULL.
- * {@link AV_ERR_OPERATE_NOT_PERMIT}, duplicate registration or internal
- * execution error.
+ * @brief The video decoder registers the recycling callback function so that the application can receive a notification
+ * when the decoding instance is reclaimed by the system.
+ * This interface must be called before {@link OH_VideoDecoder_Prepare}. After a successful registration, duplicate
+ * registration is not allowed, but re-registration is allowed after a successful {@link OH_VideoDecoder_Reset}.
+ * Only instances that have registered recycling callbacks enter the recycling candidate and call back notifications
+ * after the instance is reclaimed.
+ * @param codec [in] Pointer to the OH_AVCodec instance. NULL is not allowed. The codec must be valid during execution.
+ * @param onReclaim [in] Callback function [in]. For details, see {@link OH_AVCodecReclaimCallback}.
+ *         The value cannot be NULL.
+ * @param userData [in] Data used by the user to execute the callback[in],
+ *         The value can be NULL.
+ * @return If the interface is successfully executed, {@link AV_ERR_OK} is returned,
+ *     Otherwise, an error code is returned. For details, see {@link OH_AVErrCode}.
+ *     The different return values and their possible causes are as follows:
+ *     <ul><li>{@link AV_ERR_RECLAIM}: The instance has been reclaimed by the system.
+ *     {@link AV_ERR_INVALID_STATE}: This interface is called in invalid state.
+ *     {@link AV_ERR_INVALID_VAL}. Error cause: 1. The input codec pointer is not a decoder instance or is empty.
+ *     2. The callback value is NULL.
+ *     {@link AV_ERR_OPERATE_NOT_PERMIT}: indicates repeated registration. </li></ul>
  * @since 26.1.0
  */
-OH_AVErrCode OH_VideoDecoder_RegisterReclaimCallback(OH_AVCodec *codec,
-    OH_AVCodecOnReclaim callback, void *userData);
+OH_AVErrCode OH_VideoDecoder_RegisterReclaimCallback(OH_AVCodec *codec, OH_AVCodecOnReclaim onReclaim, void *userData);
 
 #ifdef __cplusplus
 }
