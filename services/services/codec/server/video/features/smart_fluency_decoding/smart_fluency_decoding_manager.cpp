@@ -197,6 +197,9 @@ bool SmartFluencyDecodingManager::MakePostDecodeDecision(uint32_t index,
         surfaceBufMap_[uniqueId] = buffer->memory_->GetSurfaceBuffer();
         buffer->memory_ = nullptr;
     }
+    if (sfd_ && sfd_->IsIframeOnly()) {
+        return true;
+    }
     if (sfd_ && (buffer->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0) {
         sptr<SurfaceBuffer> surfaceBuffer = nullptr;
         {

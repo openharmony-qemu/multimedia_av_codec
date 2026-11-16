@@ -556,8 +556,6 @@ void SmartFluencyDecoding::UpdateRetentionFeedback(bool shouldRetain)
 bool SmartFluencyDecoding::MakePostDecodeDecision(uint32_t index, int64_t pts,
     const sptr<SurfaceBuffer> surfaceBuffer, bool mvCacheInvalidated)
 {
-    CHECK_AND_RETURN_RET_LOG_WITH_TAG(IsIframeOnly(), true,
-        "I-frame-only: no post-decode filtering, everything decoded is delivered.");
     PostDecCost cost;
 #ifdef SFD_DEBUG
     cost.startUs = GetCurrentSysTimeUs();
