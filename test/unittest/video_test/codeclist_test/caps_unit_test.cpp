@@ -2055,11 +2055,11 @@ HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_OnlyIFrame_Supported_001, TestS
             cout << desc << " not available." << endl;
             return;
         }
-        bool isSupportDecOnlyI = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
+        bool onlyIFrameSupported = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
         cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << ": "
-             << (isSupportDecOnlyI ? "supported." : "not supported.") << endl;
+             << (onlyIFrameSupported ? "supported." : "not supported.") << endl;
 
-        if (isSupportDecOnlyI) {
+        if (onlyIFrameSupported) {
             const char *codecName = OH_AVCapability_GetName(capability);
             ASSERT_NE(codecName, nullptr) << desc << " codec name is null";
 
@@ -2105,12 +2105,12 @@ HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_OnlyIFrame_Unsupported_001, Tes
             cout << desc << " not available." << endl;
             return;
         }
-        bool isSupportDecOnlyI = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
+        bool onlyIFrameSupported = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
         cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << ": "
-             << (isSupportDecOnlyI ? "supported." : "not supported.") << endl;
-        EXPECT_EQ(false, isSupportDecOnlyI) << desc << " should not support VIDEO_DECODER_ONLY_I_FRAME.";
+             << (onlyIFrameSupported ? "supported." : "not supported.") << endl;
+        EXPECT_EQ(false, onlyIFrameSupported) << desc << " should not support VIDEO_DECODER_ONLY_I_FRAME.";
 
-        if (!isSupportDecOnlyI) {
+        if (!onlyIFrameSupported) {
             const char *codecName = OH_AVCapability_GetName(capability);
             ASSERT_NE(codecName, nullptr) << desc << " codec name is null";
 
