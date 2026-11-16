@@ -71,6 +71,11 @@ public:
     ~FSurfaceMemory();
     int32_t AllocSurfaceBuffer(int32_t width, int32_t height);
     void ReleaseSurfaceBuffer();
+    // Only inspect the current decoded entity; never request a replacement buffer.
+    sptr<SurfaceBuffer> PeekSurfaceBuffer() const
+    {
+        return surfaceBuffer_;
+    }
     sptr<SurfaceBuffer> GetSurfaceBuffer();
     void SetSurfaceBuffer(sptr<SurfaceBuffer> surfaceBuffer, Owner toChangeOwner, sptr<SyncFence> fence = nullptr);
     int32_t GetSurfaceBufferStride();

@@ -1056,6 +1056,18 @@ void VideoDecoder::FramePostProcess(const std::shared_ptr<CodecBuffer> &frameBuf
         if (sInfo_.surface) {
             outAVBuffer4Surface_[index]->pts_ = frameBuffer->avBuffer->pts_;
             outAVBuffer4Surface_[index]->flag_ = frameBuffer->avBuffer->flag_;
+            outAVBuffer4Surface_[index]->memory_.reset();
+            // Derived decoders emit a separate EOS using a slot whose old size may be nonzero.
+            if ((frameBuffer->avBuffer->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0 &&
+                frameBuffer->avBuffer->memory_ != nullptr && frameBuffer->avBuffer->memory_->GetSize() > 0 &&
+                frameBuffer->sMemory != nullptr) {
+                auto surface = frameBuffer->sMemory->PeekSurfaceBuffer();
+                // AVMemory's factory is private; AVBuffer is its public construction path.
+                auto wrapper = surface != nullptr ? AVBuffer::CreateAVBuffer(surface) : nullptr;
+                if (wrapper != nullptr) {
+                    outAVBuffer4Surface_[index]->memory_ = wrapper->memory_;
+                }
+            }
         }
         callback_->OnOutputBufferAvailable(index, sInfo_.surface ?
             outAVBuffer4Surface_[index] : frameBuffer->avBuffer);

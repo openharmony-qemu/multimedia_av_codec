@@ -17,7 +17,9 @@
 #define MEDIA_AVCODEC_VIDEO_DECODER_H
 
 #include "avcodec_common.h"
+#include "avcodec_errors.h"
 #include "avcodec_info.h"
+#include "buffer/avbuffer.h"
 #include "buffer/avsharedmemory.h"
 #include "meta/format.h"
 #include "surface.h"
@@ -354,6 +356,22 @@ public:
      * @version 6.0
      */
     virtual int32_t GetCodecInfo(Format &format) = 0;
+
+    /**
+     * Gets an outstanding decoded SurfaceBuffer. Restricted to media_service.
+     * Does not render, return the index, or transfer Surface queue ownership.
+     * DRM, protected memory, post-processing and buffer output mode are unsupported.
+     * An outstanding output without an exportable image returns UNSUPPORT and nullptr.
+     * The caller must serialize output returns and lifecycle transitions, and retain
+     * all required frames before decoder Release, without intermediate Flush/Stop/Reset.
+     * On failure buffer is reset. index must belong to the current output lifecycle.
+     */
+    virtual int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+    {
+        (void)index;
+        buffer.reset();
+        return AVCODEC_ERROR_EXTEND_START;
+    }
 };
 
 class __attribute__((visibility("default"))) VideoDecoderFactory {

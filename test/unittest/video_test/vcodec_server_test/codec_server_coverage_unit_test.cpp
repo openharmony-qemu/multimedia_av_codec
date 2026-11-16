@@ -20,6 +20,8 @@
 #include <vector>
 #include "avcodec_errors.h"
 #include "codeclist_core.h"
+#include "codec_service_stub.h"
+#include "ipc_skeleton.h"
 #include "media_description.h"
 #include "meta/meta_key.h"
 #include "buffer/avbuffer_common.h"
@@ -2177,5 +2179,293 @@ HWTEST_F(CodecServerUnitTest, CodecServer_SetParameter_LowPower_010, TestSize.Le
     server_->SetParameter(format2);
     EXPECT_EQ(server_->oldcodecLowpower_, 0);
 }
+
+namespace {
+sptr<SurfaceBuffer> CreateRetainedFrameSurface()
+{
+    auto surface = SurfaceBuffer::Create();
+    if (surface == nullptr) return nullptr;
+    BufferRequestConfig config = { .width = 64, .height = 64, .strideAlignment = 8,
+        .format = GRAPHIC_PIXEL_FMT_YCBCR_420_SP,
+        .usage = BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA, .timeout = 0 };
+    return surface->Alloc(config) == GSERROR_OK ? surface : nullptr;
+}
+
+void PrepareRetainedFrameServer(const std::shared_ptr<CodecServer> &server)
+{
+    server->status_ = CodecServer::RUNNING;
+    server->codecType_ = AVCODEC_TYPE_VIDEO_DECODER;
+    server->vcodecType_ = VideoCodecType::DECODER_HARDWARE;
+    server->isSurfaceMode_ = true;
+    server->isLpp_ = false;
+    server->decodedOutputPublishing_ = true;
+}
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_InvalidStateAndModes, TestSize.Level1)
+{
+    auto out = AVBuffer::CreateAVBuffer();
+    EXPECT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_INVALID_STATE);
+    EXPECT_EQ(out, nullptr);
+    PrepareRetainedFrameServer(server_);
+    server_->isSurfaceMode_ = false;
+    EXPECT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_INVALID_OPERATION);
+    server_->isSurfaceMode_ = true;
+    server_->isLocalReleaseMode_ = true;
+    EXPECT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_INVALID_OPERATION);
+    server_->isLocalReleaseMode_ = false;
+    server_->codecType_ = AVCODEC_TYPE_VIDEO_ENCODER;
+    EXPECT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_INVALID_OPERATION);
+    EXPECT_EQ(out, nullptr);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_HardwareBindingSurvivesMemoryClearAndFlush, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    ASSERT_NE(source, nullptr);
+    auto generation = server_->decodedOutputGeneration_;
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    source->memory_.reset(); // exactly what Server/SFD does to the shared callback object
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    server_->SetFreeStatus(true); // Flush closes publication, not the reusable object's binding
+    EXPECT_TRUE(server_->decodedOutputFrames_.empty());
+    EXPECT_EQ(server_->decodedSurfaceBindings_.size(), 1);
+    server_->SetFreeStatus(false);
+    server_->decodedOutputPublishing_ = true; // Start reopens publication before codec output starts
+    generation = server_->decodedOutputGeneration_;
+    source->pts_ = 200;
+    auto resolved = server_->ResolveDecodedSurface(source, generation);
+    ASSERT_EQ(resolved, surface);
+    server_->CacheDecodedOutput(7, source, resolved, generation);
+    std::shared_ptr<AVBuffer> out;
+    ASSERT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_OK);
+    EXPECT_EQ(out->pts_, 200);
+    EXPECT_EQ(out->memory_->GetSurfaceBuffer(), surface);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_UnavailableEntityAndInvalidIndex, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto source = AVBuffer::CreateAVBuffer(); // metadata-only output, including OMX allocation path
+    ASSERT_NE(source, nullptr);
+    auto generation = server_->decodedOutputGeneration_;
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), nullptr);
+    server_->CacheDecodedOutput(7, source, nullptr, generation);
+    auto out = AVBuffer::CreateAVBuffer();
+    EXPECT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_UNSUPPORT);
+    EXPECT_EQ(out, nullptr);
+    EXPECT_EQ(server_->GetDecodedBuffer(8, out), AVCS_ERR_INVALID_VAL);
+    EXPECT_EQ(out, nullptr);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_SoftwareMissingMemoryMustNotUseOldBinding, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    server_->vcodecType_ = VideoCodecType::DECODER_SOFTWARE;
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    auto generation = server_->decodedOutputGeneration_;
+    ASSERT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    source->memory_.reset();
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), nullptr);
+    auto wrapper = AVBuffer::CreateAVBuffer(surface);
+    source->memory_ = wrapper->memory_; // next software image explicitly replenishes memory
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    EXPECT_NE(wrapper->memory_, nullptr); // clearing callback pointer doesn't clear working pointer
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_EosAndCodecConfigDoNotRecoverOldImage, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    auto generation = server_->decodedOutputGeneration_;
+    ASSERT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    source->memory_.reset();
+    source->flag_ = AVCODEC_BUFFER_FLAG_EOS;
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), nullptr);
+    auto wrapper = AVBuffer::CreateAVBuffer(surface);
+    source->memory_ = wrapper->memory_; // EOS with explicitly present nonempty image is supported
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    source->flag_ = AVCODEC_BUFFER_FLAG_CODEC_DATA;
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), nullptr);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_ExpiredSourceAndIdentityMismatch, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    auto generation = server_->decodedOutputGeneration_;
+    ASSERT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    source.reset();
+    auto next = AVBuffer::CreateAVBuffer();
+    EXPECT_EQ(server_->ResolveDecodedSurface(next, generation), nullptr);
+    EXPECT_TRUE(server_->decodedSurfaceBindings_.empty());
+    // Even a misassociated uniqueId must not bind to a different live source object.
+    auto other = AVBuffer::CreateAVBuffer();
+    server_->decodedSurfaceBindings_[next->GetUniqueId()] = {other, surface};
+    EXPECT_EQ(server_->ResolveDecodedSurface(next, generation), nullptr);
+    EXPECT_TRUE(server_->decodedSurfaceBindings_.empty());
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_SnapshotIsolationAndIndexReuse, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    source->pts_ = 100;
+    source->dts_ = 90;
+    source->duration_ = 33;
+    source->meta_->SetData(Tag::VIDEO_WIDTH, int32_t(64));
+    auto generation = server_->decodedOutputGeneration_;
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    std::shared_ptr<AVBuffer> first, second;
+    ASSERT_EQ(server_->GetDecodedBuffer(7, first), AVCS_ERR_OK);
+    first->meta_->SetData(Tag::VIDEO_WIDTH, int32_t(128));
+    ASSERT_EQ(server_->GetDecodedBuffer(7, second), AVCS_ERR_OK);
+    EXPECT_NE(first, second);
+    int32_t width = 0;
+    ASSERT_TRUE(second->meta_->GetData(Tag::VIDEO_WIDTH, width));
+    EXPECT_EQ(width, 64);
+    EXPECT_EQ(second->dts_, 90);
+    EXPECT_EQ(second->duration_, 33);
+    source->pts_ = 200;
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    std::shared_ptr<AVBuffer> next;
+    ASSERT_EQ(server_->GetDecodedBuffer(7, next), AVCS_ERR_OK);
+    EXPECT_EQ(first->pts_, 100);
+    EXPECT_EQ(next->pts_, 200);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_StaleGenerationAndShutdown, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    auto generation = server_->decodedOutputGeneration_;
+    server_->InvalidateDecodedOutputs(false, false);
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), nullptr);
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    EXPECT_TRUE(server_->decodedOutputFrames_.empty());
+    generation = server_->decodedOutputGeneration_;
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    ASSERT_EQ(server_->decodedOutputFrames_.size(), 1);
+    server_->InvalidateDecodedOutputs(true, true);
+    server_->CacheDecodedOutput(7, source, surface, server_->decodedOutputGeneration_);
+    EXPECT_TRUE(server_->decodedOutputFrames_.empty());
+    EXPECT_TRUE(server_->decodedSurfaceBindings_.empty());
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_ReturnInvalidatesOnlyFrameNotBinding, TestSize.Level1)
+{
+    CreateHCodecByMime();
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    auto generation = server_->decodedOutputGeneration_;
+    ASSERT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    EXPECT_CALL(*codecBaseMock_, ReleaseOutputBuffer(7)).WillOnce(Return(AVCS_ERR_OK));
+    EXPECT_EQ(server_->ReleaseOutputBuffer(7, false), AVCS_ERR_OK);
+    std::shared_ptr<AVBuffer> out;
+    EXPECT_EQ(server_->GetDecodedBuffer(7, out), AVCS_ERR_INVALID_VAL);
+    EXPECT_EQ(server_->decodedSurfaceBindings_.size(), 1);
+    source->memory_.reset();
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_DrmAndSecureRejected, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto source = AVBuffer::CreateAVBuffer();
+    server_->drmDecryptor_ = std::make_shared<CodecDrmDecrypt>(); // includes non-secure DRM
+    EXPECT_EQ(server_->GetDecodedBuffer(7, source), AVCS_ERR_UNSUPPORT);
+    EXPECT_EQ(source, nullptr);
+    server_->drmDecryptor_.reset();
+    server_->codecName_ = "test.decoder.secure";
+    source = AVBuffer::CreateAVBuffer();
+    EXPECT_EQ(server_->GetDecodedBuffer(7, source), AVCS_ERR_UNSUPPORT);
+    EXPECT_EQ(source, nullptr);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_BeforeLightweightCallbackWithAndWithoutSfd, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto callback = std::make_shared<MediaCodecCallbackMock>();
+    server_->videoCb_ = callback;
+    for (int64_t pts : {100, 200}) {
+        if (pts == 200) {
+            server_->sfdManager_ = std::make_unique<SFD::SmartFluencyDecodingManager>(
+                "video/avc", AVCODEC_TYPE_VIDEO_DECODER);
+        }
+        auto source = AVBuffer::CreateAVBuffer(surface);
+        source->pts_ = pts;
+        EXPECT_CALL(*callback, OnOutputBufferAvailable(7, _))
+            .WillOnce([this, surface, pts](uint32_t, std::shared_ptr<AVBuffer> value) {
+                EXPECT_EQ(value->memory_, nullptr);
+                ASSERT_EQ(server_->decodedOutputFrames_.count(7), 1);
+                EXPECT_EQ(server_->decodedOutputFrames_.at(7)->pts_, pts);
+                EXPECT_EQ(server_->decodedOutputFrames_.at(7)->memory_->GetSurfaceBuffer(), surface);
+            });
+        server_->HandleOutputBufferAvailability(7, source);
+        Mock::VerifyAndClearExpectations(callback.get());
+    }
+}
+
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_FormatChangeKeepsBindingButUnbindClearsIt, TestSize.Level1)
+{
+    PrepareRetainedFrameServer(server_);
+    auto surface = CreateRetainedFrameSurface();
+    ASSERT_NE(surface, nullptr);
+    auto source = AVBuffer::CreateAVBuffer(surface);
+    ASSERT_NE(source, nullptr);
+    auto generation = server_->decodedOutputGeneration_;
+    ASSERT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    server_->CacheDecodedOutput(7, source, surface, generation);
+    source->memory_.reset();
+    Format format;
+    server_->OnOutputFormatChanged(format);
+    EXPECT_TRUE(server_->decodedOutputFrames_.empty());
+    generation = server_->decodedOutputGeneration_;
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, generation), surface);
+    server_->OnOutputBufferUnbinded();
+    EXPECT_TRUE(server_->decodedSurfaceBindings_.empty());
+    EXPECT_EQ(server_->ResolveDecodedSurface(source, server_->decodedOutputGeneration_), nullptr);
+}
+
+HWTEST_F(CodecServerUnitTest, RetainedFrame_UnauthorizedIpcDoesNotReadIndex, TestSize.Level1)
+{
+    constexpr int32_t MEDIA_SERVICE_UID = 1013;
+    if (IPCSkeleton::GetCallingUid() == MEDIA_SERVICE_UID) {
+        GTEST_SKIP() << "Unauthorized IPC test requires a non-media_service caller";
+    }
+    sptr<CodecServiceStub> stub = new CodecServiceStub();
+    MessageParcel data;
+    MessageParcel reply;
+    ASSERT_TRUE(data.WriteUint32(7));
+    auto position = data.GetReadPosition();
+    EXPECT_EQ(stub->GetDecodedBuffer(data, reply), AVCS_ERR_OK);
+    EXPECT_EQ(reply.ReadInt32(), AVCS_ERR_INVALID_OPERATION);
+    EXPECT_EQ(data.GetReadPosition(), position);
+    auto out = AVBuffer::CreateAVBuffer();
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(stub->GetDecodedBuffer(7, out), AVCS_ERR_INVALID_OPERATION);
+    EXPECT_EQ(out, nullptr);
+}
+
 } // MediaAVCodec
 } // namespace
