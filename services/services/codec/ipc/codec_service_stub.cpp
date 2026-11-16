@@ -686,6 +686,8 @@ int32_t CodecServiceStub::SetOutputSurface(MessageParcel &data, MessageParcel &r
         surface = OHOS::Surface::CreateSurfaceAsProducer(producer);
     }
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(surface != nullptr, AVCS_ERR_NO_MEMORY, "Surface create failed");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(surface->GetProducer() != nullptr && surface->GetProducer()->AsObject() == object,
+                                      AVCS_ERR_INVALID_OPERATION, "Surface owner mismatch");
 
     std::string format = data.ReadString();
     AVCODEC_LOGD_WITH_TAG("Surface format is %{public}s!", format.c_str());
