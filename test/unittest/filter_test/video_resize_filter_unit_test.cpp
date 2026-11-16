@@ -17,6 +17,8 @@
 #include "video_resize_filter.h"
 #include "filter/filter_factory.h"
 #include "common/media_core.h"
+#include "osal/task/task.h"
+#include "osal/task/taskInner.h"
 
 #ifdef USE_VIDEO_PROCESSING_ENGINE
 #include "detail_enhancer_video.h"
@@ -248,6 +250,30 @@ HWTEST_F(VideoResizeFilterUnitTest, VideoResizeFilter_ReleaseBuffer_001, TestSiz
     videoResize_->isThreadExit_ = true;
     videoResize_->ReleaseBuffer();
     EXPECT_EQ(videoResize_->instanceId_, 0);
+}
+
+/**
+ * @tc.name: VideoResizeFilter_ReleaseBufferJob_WeakExpired_001
+ * @tc.desc: Init registers a task job capturing weak_from_this(). After the filter is destroyed the weak
+ *           pointer expires, so weakSelf.lock() returns nullptr and the job returns 0 without
+ *           dereferencing the destroyed filter (covers the new null-check branch).
+ * @tc.type: FUNC
+ */
+HWTEST_F(VideoResizeFilterUnitTest, VideoResizeFilter_ReleaseBufferJob_WeakExpired_001, TestSize.Level1)
+{
+    std::shared_ptr<TestEventReceiver> eventReceive = std::make_shared<TestEventReceiver>();
+    std::shared_ptr<TestFilterCallback> filterCallback = std::make_shared<TestFilterCallback>();
+    videoResize_->releaseBufferTask_ = nullptr;
+    videoResize_->Init(eventReceive, filterCallback);
+    if (videoResize_->releaseBufferTask_ == nullptr) {
+        // VPE unavailable in this environment: Init returns before registering the job.
+        return;
+    }
+    std::shared_ptr<Task> task = videoResize_->releaseBufferTask_;
+    // Destroy the filter; the task outlives it via the local shared_ptr, so weak_from_this() expires.
+    videoResize_ = nullptr;
+    ASSERT_NE(task->taskInner_, nullptr);
+    EXPECT_EQ(task->taskInner_->job_(), 0);
 }
 #endif
 }  // namespace Pipeline

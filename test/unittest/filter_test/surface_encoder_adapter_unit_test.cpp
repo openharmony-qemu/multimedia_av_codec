@@ -26,6 +26,8 @@
 #include "avcodec_trace.h"
 #include "avcodec_sysevent.h"
 #include "common/log.h"
+#include "osal/task/task.h"
+#include "osal/task/taskInner.h"
 
 using namespace OHOS;
 using namespace OHOS::Media;
@@ -2508,6 +2510,27 @@ HWTEST_F(SurfaceEncoderAdapterUnitTest,
         temporalScale));
 }
 
+/**
+ * @tc.name: SurfaceEncoderAdapter_ReleaseBufferJob_WeakExpired_0100
+ * @tc.desc: Init registers a task job that captures weak_from_this(). After the adapter is destroyed the
+ *           weak pointer expires, so the job's weakSelf.lock() returns nullptr and the job returns 0
+ *           without dereferencing the destroyed adapter (covers the new null-check branch).
+ * @tc.type: FUNC
+ */
+HWTEST_F(SurfaceEncoderAdapterUnitTest, SurfaceEncoderAdapter_ReleaseBufferJob_WeakExpired_0100, TestSize.Level1)
+{
+    surfaceEncoderAdapter_->codecServer_ = std::make_shared<MyAVCodecVideoEncoder>();
+    surfaceEncoderAdapter_->releaseBufferTask_ = nullptr;
+    Status ret = surfaceEncoderAdapter_->Init("SurfaceEncoderAdaptertest", true);
+    ASSERT_EQ(ret, Status::OK);
+    ASSERT_NE(surfaceEncoderAdapter_->releaseBufferTask_, nullptr);
+    std::shared_ptr<Task> task = surfaceEncoderAdapter_->releaseBufferTask_;
+    // Destroy the adapter; the task outlives it via the local shared_ptr, so weak_from_this() expires.
+    surfaceEncoderAdapter_ = nullptr;
+    ASSERT_NE(task->taskInner_, nullptr);
+    int64_t jobRet = task->taskInner_->job_();
+    EXPECT_EQ(jobRet, 0);
+}
 }  // namespace Pipeline
 }  // namespace Media
 }  // namespace OHOS

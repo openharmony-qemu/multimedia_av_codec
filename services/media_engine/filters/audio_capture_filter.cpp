@@ -138,8 +138,13 @@ Status AudioCaptureFilter::PrepareAudioCapture()
     MediaAVCodec::AVCodecTrace trace("AudioCaptureFilter::PrepareAudioCapture");
     if (!taskPtr_) {
         taskPtr_ = std::make_shared<Task>("DataReader", groupId_, TaskType::AUDIO);
-        taskPtr_->RegisterJob([this] {
-            ReadLoop();
+        taskPtr_->RegisterJob([weakSelf = weak_from_this()] {
+            auto self = weakSelf.lock();
+            if (self == nullptr) {
+                MEDIA_LOG_E("AudioCaptureFilter destroyed before task execution.");
+                return 0;
+            }
+            self->ReadLoop();
             return 0;
         });
     }

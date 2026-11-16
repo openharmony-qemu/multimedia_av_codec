@@ -14,6 +14,7 @@
  */
 #include "muxer_filter.h"
 #include <algorithm>
+#include <cstdint>
 #include <sys/timeb.h>
 #include <thread>
 #include <unordered_map>
@@ -415,6 +416,15 @@ Status MuxerFilter::OnUnLinked(StreamType inType, const std::shared_ptr<FilterLi
     return Status::OK;
 }
 
+int64_t MuxerFilter::SaturatingAbsDiff(int64_t lhs, int64_t rhs)
+{
+    int64_t diff = 0;
+    if (__builtin_sub_overflow(lhs, rhs, &diff)) {
+        return INT64_MAX;
+    }
+    return diff == INT64_MIN ? INT64_MAX : std::abs(diff);
+}
+
 void MuxerFilter::OnBufferFilled(std::shared_ptr<AVBuffer> &inputBuffer, int32_t trackIndex,
     StreamType streamType, sptr<AVBufferQueueProducer> inputBufferQueue)
 {
@@ -447,7 +457,8 @@ void MuxerFilter::OnBufferFilled(std::shared_ptr<AVBuffer> &inputBuffer, int32_t
             }
             bufferPtsMap_[trackIndex] = currentBufferPts;
         }
-        if (preFilterCount_.load() != 1 && std::abs(currentBufferPts - anotherBufferPts) >= WAIT_TIME_OUT_NS) {
+        if (preFilterCount_.load() != 1 &&
+            SaturatingAbsDiff(currentBufferPts, anotherBufferPts) >= WAIT_TIME_OUT_NS) {
             MEDIA_LOG_I("OnBufferFilled pts time interval is greater than 3 seconds");
         }
         MEDIA_LOG_D("OnBufferFilled buffer->pts" PUBLIC_LOG_D64, inputBuffer->pts_);

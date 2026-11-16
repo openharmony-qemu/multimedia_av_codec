@@ -157,8 +157,13 @@ void VideoResizeFilter::Init(const std::shared_ptr<EventReceiver> &receiver,
 #endif
     if (!releaseBufferTask_) {
         releaseBufferTask_ = std::make_shared<Task>("VideoResize");
-        releaseBufferTask_->RegisterJob([this] {
-            ReleaseBuffer();
+        releaseBufferTask_->RegisterJob([weakSelf = weak_from_this()] {
+            auto self = weakSelf.lock();
+            if (self == nullptr) {
+                MEDIA_LOG_E("VideoResizeFilter destroyed before task execution.");
+                return 0;
+            }
+            self->ReleaseBuffer();
             return 0;
         });
     }
