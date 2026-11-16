@@ -37,7 +37,7 @@ public:
     SmartFluencyDecodingBuilder& SetVideoHeight(int32_t height);
     SmartFluencyDecodingBuilder& SetCodecMime(const std::string& mime);
     SmartFluencyDecodingBuilder& UpdatePlaybackSpeed(double speed);
-    SmartFluencyDecodingBuilder& SetFromFormat(const Media::Format& format);
+    SmartFluencyDecodingBuilder& SetFromFormat(const Media::Format& format, bool updateSubFeature = false);
     std::unique_ptr<SmartFluencyDecoding> Build();
 
 private:

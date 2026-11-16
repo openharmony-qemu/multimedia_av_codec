@@ -71,7 +71,7 @@ SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::UpdatePlaybackSpeed(do
     return *this;
 }
 
-SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Format& format)
+SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Format& format, bool updateSubFeature)
 {
     int32_t width = 0;
     if (format.GetIntValue(Tag::VIDEO_WIDTH, width) && width > 0) {
@@ -86,9 +86,11 @@ SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Fo
     SmartFluencyDecoding::ParseRetentionConfig(format, parsedMode, parsedRatio);
     config_.initMode = parsedMode;
     config_.retentionRatio = parsedRatio;
-    int32_t onlyIFrame = 0;
-    config_.subFeature = (format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) &&
-        onlyIFrame != 0) ? SfdSubFeature::IFRAME_ONLY : SfdSubFeature::RATIO;
+    if (updateSubFeature) {
+        int32_t onlyIFrame = 0;
+        config_.subFeature = (format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) &&
+            onlyIFrame != 0) ? SfdSubFeature::IFRAME_ONLY : SfdSubFeature::RATIO;
+    }
     double speed = DEFAULT_PLAYBACK_SPEED;
     if (format.GetDoubleValue(Tag::VIDEO_DECODER_SPEED, speed)) {
         UpdatePlaybackSpeed(speed);
