@@ -156,7 +156,6 @@ Status VideoTrack::Init(const std::shared_ptr<Meta> &trackDesc)
     FALSE_RETURN_V_MSG_E(CreateParser() == 0, Status::ERROR_INVALID_DATA,
         "create video parser failed! mimetype:%{public}s", mimeType_.c_str());
     constexpr int32_t maxLength = 65535;
-    constexpr int32_t videoTimeScale = 90000;
     mediaType_ = MediaType::VIDEO;
     bool ret = trackDesc->Get<Tag::VIDEO_WIDTH>(width_); // width
     FALSE_RETURN_V_MSG_E((ret && width_ > 0 && width_ <= maxLength), Status::ERROR_INVALID_PARAMETER,
@@ -183,6 +182,10 @@ Status VideoTrack::Init(const std::shared_ptr<Meta> &trackDesc)
     if (trackDesc->Find(Tag::MEDIA_CODEC_CONFIG) != trackDesc->end()) { // codec config
         trackDesc->Get<Tag::MEDIA_CODEC_CONFIG>(codecConfig_); // codec config
         MEDIA_LOG_I("video track codec config len:%{public}zu", codecConfig_.size());
+    }
+    int32_t videoTimeScale = 0;
+    if (!trackDesc->Get<Tag::MEDIA_VIDEO_TRACK_TIMESCALE>(videoTimeScale) || videoTimeScale <= 0) {
+        videoTimeScale = 90000;
     }
     timeScale_ = videoTimeScale;
     if (frameRate_ >= 1) {

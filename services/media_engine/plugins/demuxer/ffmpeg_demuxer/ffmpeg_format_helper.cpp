@@ -1088,6 +1088,8 @@ void FFmpegFormatHelper::ParseTimedMetaTrackInfo(const AVStream& avStream, Meta 
     } else {
         format.Set<Tag::TIMED_METADATA_SRC_TRACK>(std::stoi(valPtr->value));
     }
+
+    ParseSitTrackInfo(avStream, format);
 }
 
 void FFmpegFormatHelper::ParseAuxiliaryTrackInfo(const AVStream& avStream, Meta &format)
@@ -1380,6 +1382,19 @@ void FFmpegFormatHelper::ParseRawvideoInfo(const AVStream& avStream, Meta &forma
     } else {
         format.Set<Tag::VIDEO_RAWVIDEO_INPUT_PIXEL_FORMAT>(static_cast<int32_t>(RawVideoPixelFormat::UNKNOWN));
         MEDIA_LOG_W("rawvideo pix_fmt unsupported.");
+    }
+}
+
+void FFmpegFormatHelper::ParseSitTrackInfo(const AVStream& avStream, Meta& format)
+{
+    const AVDictionaryEntry* isSitTrack = av_dict_get(avStream.metadata, "is_sit_track", NULL, 0);
+    FALSE_RETURN_MSG(isSitTrack != nullptr, "is_sit_track does not exist");
+    if (!strcmp(isSitTrack->value, "1")) {
+        AVDictionaryEntry* sitCoverTime = av_dict_get(avStream.metadata, "sit_cover_time", NULL, 0);
+        FALSE_RETURN_MSG(sitCoverTime != nullptr, "sitCoverTime does not exist");
+        std::string sitCoverTimeStr = sitCoverTime->value;
+        MEDIA_LOG_I("sitCoverTIme is " PUBLIC_LOG_S, sitCoverTimeStr.c_str());
+        format.Set<Tag::MEDIA_IOS_LIVE_PHOTO_COVER_TIME>(stol(sitCoverTimeStr));
     }
 }
 } // namespace Ffmpeg

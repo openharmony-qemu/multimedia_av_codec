@@ -69,8 +69,8 @@ Status TimedMetaTrack::Init(const std::shared_ptr<Meta> &trackDesc)
         hdlrName_ = "timed_audio_metadata";
     }
 
-    bool isIOSTimedMetaTrack = false;
-    if (trackDesc->Get<Tag::MEDIA_IS_IOS_TIMED_META_TRACK>(isIosTimedMetaTrack) && isIOSTimedMetaTrack) {
+    bool isIOSSitTrack = false;
+    if (trackDesc->Get<Tag::MEDIA_IS_IOS_SIT_TRACK>(isIOSSitTrack) && isIOSSitTrack) {
         isIOSSitTrack_ = true;
         hdlrName_ = IOS_TIMED_META_TRACK_HDLR_NAME;
         predefined_ = FourCC2U32("mhlr");

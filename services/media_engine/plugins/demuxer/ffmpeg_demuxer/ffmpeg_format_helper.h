@@ -96,6 +96,7 @@ private:
     static void ConvertAv3aSampleFormat(const AVStream& avStream, Meta &format);
     static void ParseGltfInfo(const AVFormatContext& avFormatContext, Meta &format);
     static void ParseRawvideoInfo(const AVStream& avStream, Meta &format);
+    static void ParseSitTrackInfo(const AVStream& avStream, Meta& format);
 };
 } // namespace Ffmpeg
 } // namespace Plugins
