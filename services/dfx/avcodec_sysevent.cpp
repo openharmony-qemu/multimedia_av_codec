@@ -16,6 +16,8 @@
 #include <avcodec_sysevent.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <map>
+#include <vector>
 #include <chrono>
 #include <mutex>
 #include <atomic>
@@ -37,6 +39,7 @@ const std::unordered_map<OHOS::MediaAVCodec::FaultType, std::string> FAULT_TYPE_
     {OHOS::MediaAVCodec::FaultType::FAULT_TYPE_INNER_ERROR,     "Inner error"},
 };
 constexpr static int32_t SOURCE_STATISTICS_REPORT_HOURS = 4;
+constexpr static int32_t SOURCE_STATISTICS_SIZE_MAX = 100;
 } // namespace
 
 namespace OHOS {
@@ -155,6 +158,51 @@ void FaultRecordAudioEventWrite(AudioSourceFaultInfo& audioSourceFaultInfo)
                     "AUDIO_SOURCE_TYPE", audioSourceFaultInfo.audioSourceType,
                     "ERROR_MESG",        audioSourceFaultInfo.errMsg);
 }
+
+namespace {
+struct SourceStatisticsInfo {
+    std::vector<std::string> eventJsonList_;
+};
+
+std::string BuildSourceReportJson(const SourceStatisticsReportInfo& sourceReportInfo)
+{
+    Json json;
+    uint8_t hash[EVP_MAX_MD_SIZE];
+    uint32_t hashLen = 0;
+    EVP_Digest(sourceReportInfo.ca_.c_str(), sourceReportInfo.ca_.size(), hash, &hashLen, EVP_sha256(), NULL);
+    json["APP_NAME"] = sourceReportInfo.appName_;
+    json["MEDIA_EVENTS"]["SOURCE_TYPE"] = sourceReportInfo.sourceType_;
+    json["MEDIA_EVENTS"]["SOURCE_URI"] = sourceReportInfo.sourceUri_;
+    json["MEDIA_EVENTS"]["PLAY_STRATEGY_DURATION"] = sourceReportInfo.playStrategyDuration_;
+    json["MEDIA_EVENTS"]["PLAY_STRATEGY_BUFFER_DURATION_FOR_PLAYING"] =
+        sourceReportInfo.playStrateBufferDurationForPlaying_;
+    json["MEDIA_EVENTS"]["BITRATE"] = sourceReportInfo.bitRate_;
+    json["MEDIA_EVENTS"]["VIDEO_STREAM_CNT"] = sourceReportInfo.videoStreamCnt_;
+    json["MEDIA_EVENTS"]["AUDIO_STREAM_CNT"] = sourceReportInfo.audioStreamCnt_;
+    json["MEDIA_EVENTS"]["SUBTITLE_STREAM_CNT"] = sourceReportInfo.subtitleCnt_;
+    json["MEDIA_EVENTS"]["CERT_ISSUER_NAMES"] = sourceReportInfo.ca_;
+    json["MEDIA_EVENTS"]["CERT_HASH"] = hash;
+    return json.dump();
+}
+
+void PushReportInfoToMap(std::map<std::string, SourceStatisticsInfo>& reportMap,
+    const SourceStatisticsReportInfo& sourceReportInfo)
+{
+    reportMap[sourceReportInfo.appName_].eventJsonList_.push_back(BuildSourceReportJson(sourceReportInfo));
+}
+
+std::string SourceStatisticsReportInfoMapToString(
+    const std::map<std::string, SourceStatisticsInfo>& reportMap)
+{
+    Json json;
+    for (const auto& item : reportMap) {
+        for (const auto& eventJson : item.second.eventJsonList_) {
+            json["EVENTS"].push_back(Json::parse(eventJson));
+        }
+    }
+    return json.dump();
+}
+} // namespace
 
 void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
 {
