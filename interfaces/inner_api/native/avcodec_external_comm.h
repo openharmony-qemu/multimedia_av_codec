@@ -24,7 +24,7 @@
 namespace OHOS {
 namespace MediaAVCodec {
 /**
- * @brief Hardware video decoder instance summary reported by the external (lake-side) codec
+ * @brief Hardware video decoder instance summary reported by the external codec
  * processes. The report is a full snapshot that overwrites the previous one.
  *
  * pids, bundleNames, appIndexes and instanceCounts must have the same length and correspond
@@ -44,7 +44,7 @@ struct ExternalHDecInstances {
 };
 
 /**
- * @brief Reports the hardware video decoder instance summary held by the external (lake-side)
+ * @brief Reports the hardware video decoder instance summary held by the external
  * codec processes.
  *
  * Called by the external side after an instance is created, destroyed, or fails to be created
@@ -63,7 +63,7 @@ struct ExternalHDecInstances {
  *                  have the same length.
  * @return 0 on success; AVCS_ERR_INVALID_VAL for invalid parameters;
  *         AVCS_ERR_INVALID_OPERATION if the caller uid has no permission;
- *         other codes in avcodec_errors.h (e.g. IPC failure).
+ *         other codes in avcodec_errors.h.
  * @since 26.1.0
  */
 int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances);

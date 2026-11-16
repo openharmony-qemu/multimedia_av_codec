@@ -108,7 +108,7 @@ public:
     virtual void UnRegisterCallback() = 0;
 
     /**
-     * @brief Report hardware video decoder instances held by external (lake-side) codec processes.
+     * @brief Report hardware video decoder instances held by external codec processes.
      *
      * @param instances Report information; pids, bundleNames and instanceCounts must have the
      *                  same length.
