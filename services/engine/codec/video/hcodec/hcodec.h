@@ -57,6 +57,7 @@ public:
     int32_t SetLowPowerPlayerMode(bool isLpp) override;
 
     int32_t Start() override;
+    int32_t GetInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>>& inputBuffers) override;
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;
@@ -76,6 +77,7 @@ protected:
         X(SET_INPUT_SURFACE) \
         X(SET_OUTPUT_SURFACE) \
         X(START) \
+        X(GET_INPUT_BUFFERS) \
         X(GET_INPUT_FORMAT) \
         X(GET_OUTPUT_FORMAT) \
         X(SET_PARAMETERS) \
@@ -308,6 +310,7 @@ protected:
         const sptr<SurfaceBuffer>& surfaceBuffer, int64_t pts, uint32_t flag);
 
     // input buffer circulation
+    virtual void OnGetInputBuffers(const MsgInfo &msg) {}
     virtual void NotifyUserToFillThisInBuffer(BufferInfo &info);
     virtual void OnQueueInputBuffer(const MsgInfo &msg, BufferOperationMode mode);
     int32_t OnQueueInputBuffer(BufferOperationMode mode, BufferInfo* info);

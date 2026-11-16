@@ -234,6 +234,19 @@ int32_t HCodec::Start()
     return DoSyncCall(MsgWhat::START, nullptr,
         (isSecure_ ? FIVE_SECONDS_IN_MS * 2 : FIVE_SECONDS_IN_MS)); // 2: Secure mode
 }
+ 
+int32_t HCodec::GetInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>>& inputBuffers)
+{
+    ParamSP reply;
+    int32_t ret = DoSyncCallAndGetReply(MsgWhat::GET_INPUT_BUFFERS, nullptr, reply);
+    if (ret != AVCS_ERR_OK) {
+        HLOGE("failed to get input buffers");
+        return ret;
+    }
+    IF_TRUE_RETURN_VAL_WITH_MSG(!reply->GetValue("inputBuffers", inputBuffers),
+        AVCS_ERR_UNKNOWN, "inputBuffers not replied");
+    return AVCS_ERR_OK;
+}
 
 int32_t HCodec::Stop()
 {

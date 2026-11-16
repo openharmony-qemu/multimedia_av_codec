@@ -809,6 +809,18 @@ int32_t HDecoder::AllocateBuffersOnPort(OMX_DIRTYPE portIndex)
     return ret;
 }
 
+void HDecoder::OnGetInputBuffers(const MsgInfo &msg)
+{
+    std::map<uint32_t, std::shared_ptr<AVBuffer>> inputBuffers;
+    for (const BufferInfo& info : inputBufferPool_) {
+        inputBuffers[info.bufferId] = info.avBuffer;
+    }
+    ParamSP reply = make_shared<ParamBundle>();
+    reply->SetValue<int32_t>("err", AVCS_ERR_OK);
+    reply->SetValue("inputBuffers", inputBuffers);
+    PostReply(msg.id, reply);
+}
+
 void HDecoder::ProcSurfaceBufferToUser(const sptr<SurfaceBuffer>& buffer)
 {
     if (buffer == nullptr) {

@@ -542,6 +542,9 @@ void HCodec::RunningState::OnStateEntered()
 void HCodec::RunningState::OnMsgReceived(const MsgInfo &info)
 {
     switch (info.type) {
+        case MsgWhat::GET_INPUT_BUFFERS:
+            codec_->OnGetInputBuffers(info);
+            break;
         case MsgWhat::START:
             ReplyErrorCode(info.id, codec_->SubmitAllBuffersOwnedByUs());
             break;
