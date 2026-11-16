@@ -111,6 +111,7 @@ private:
     int32_t SetScaleMode();
 
     // start
+    void OnGetInputBuffers(const MsgInfo &msg) override;
     void OnEnterRunningState() override;
     void OnExitRunningState() override;
     bool UseHandleOnOutputPort(bool isDynamic);
