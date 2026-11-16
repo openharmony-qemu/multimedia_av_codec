@@ -52,7 +52,7 @@ public:
     ~FCodec() override;
     int32_t Init(Media::Meta &callerInfo) override;
     int32_t Configure(const Format &format) override;
-    int32_t Start() override;
+    int32_t Start(uint32_t *lackSize = nullptr) override;
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;

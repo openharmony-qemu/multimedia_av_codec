@@ -76,7 +76,7 @@ private:
     std::unique_ptr<CodecBufferCache> inputBufferCache_;
     std::unique_ptr<CodecBufferCache> outputBufferCache_;
     std::weak_ptr<MediaCodecCallback> callback_;
-    bool needListen_ = false;
+    std::atomic<bool> needListen_ {false};
     std::shared_ptr<std::recursive_mutex> syncMutex_;
 };
 } // namespace MediaAVCodec

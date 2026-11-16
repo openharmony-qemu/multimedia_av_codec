@@ -57,6 +57,7 @@ ohos_unittest("video_sa_avcodec_unit_test") {
     "$av_codec_root_dir/services/services/sa_avcodec",
     "$av_codec_root_dir/services/services/sa_avcodec/ipc",
     "$av_codec_root_dir/services/services/common",
+    "$av_codec_root_dir/services/services/common/reclaim_manager",
     "$av_codec_root_dir/services/services/common/event_manager",
     "$av_codec_root_dir/services/services/common/event_manager/event_handler/background_event_handler",
     "$av_codec_root_dir/services/services/common/event_manager/event_handler/instance_memory_update_event_handler",
@@ -100,6 +101,7 @@ ohos_unittest("video_sa_avcodec_unit_test") {
     "./mock/codec_service_stub_mock.cpp",
     "./mock/codeclist_service_stub_mock.cpp",
     "./mock/mem_mgr_client_mock.cpp",
+    "./mock/reclaim_manager_mock.cpp",
     "./mock/system_ability_mock.cpp",
     "./sa_avcodec_unit_test.cpp",
   ]

@@ -17,8 +17,10 @@
 #define CODEC_SERVER_H
 
 #include <atomic>
+#include <functional>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 #include "avcodec_sysevent.h"
 #include "codecbase.h"
 #include "i_codec_service.h"
@@ -64,6 +66,7 @@ public:
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;
+    int32_t SetReclaimCallback(const std::function<void()> &onReclaim) override;
     int32_t Release() override;
     int32_t GetChannelId(int32_t &channelId) override;
     int32_t NotifyEos() override;
@@ -85,6 +88,7 @@ public:
     int32_t GetInputFormat(Format &format) override;
     int32_t GetCodecInfo(Format &format) override;
     void SetDumpInfo(bool isDump, uint64_t instanceId) override;
+    bool HasUserHeldBuffers() const;
 #ifdef SUPPORT_DRM
     int32_t SetDecryptConfig(const sptr<DrmStandard::IMediaKeySessionService> &keySession,
         const bool svpFlag) override;
@@ -96,6 +100,7 @@ public:
 
     void OnError(int32_t errorType, int32_t errorCode);
     void OnOutputFormatChanged(const Format &format);
+    void OnMemoryChanged(uint32_t dmaSize);
     void OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     int32_t CalculateLayerIdByTemporalInfo(int32_t poc);
@@ -133,6 +138,7 @@ private:
     void ConfigureSfdManager(Format &config);
     void ReportResolutionInfo(const Format &config);
     int32_t CodecScenarioInit(Format &config);
+    int32_t StartCodecBaseWithReclaim(uint32_t &lackSize);
     void StartInputParamTask();
     const std::string &GetStatusDescription(OHOS::MediaAVCodec::CodecServer::CodecStatus status);
     void StatusChanged(CodecStatus newStatus, bool printLog = true);
@@ -152,6 +158,9 @@ private:
     void UpdateInstanceInfo(int32_t codecWidth, int32_t codecHeight, int32_t codecBitrate, int32_t codecLowpower);
 
     CodecStatus status_ = UNINITIALIZED;
+    bool reclaimRegistered_ = false;
+    std::atomic<uint32_t> inflightInputBuffers_ = 0;
+    std::atomic<uint32_t> inflightOutputBuffers_ = 0;
 
     std::shared_ptr<CodecBase> codecBase_;
     std::shared_ptr<MediaCodecCallback> videoCb_;
@@ -236,7 +245,7 @@ private:
     // smart flency decoding, video decoder only
     void InitSfdManager();
     std::unique_ptr<SFD::SmartFluencyDecodingManager> sfdManager_ = nullptr;
-    
+
     bool isSVC_ = false;
     int32_t temporalGopSize_ = 0;
     int32_t temporalGopReferenceMode_ = 0;
@@ -249,6 +258,7 @@ public:
 
     void OnError(AVCodecErrorType errorType, int32_t errorCode) override;
     void OnOutputFormatChanged(const Format &format) override;
+    void OnMemoryChanged(uint32_t dmaSize) override;
     void OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;

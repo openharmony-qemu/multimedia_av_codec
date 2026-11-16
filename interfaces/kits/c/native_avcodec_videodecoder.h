@@ -571,6 +571,49 @@ OH_AVErrCode OH_VideoDecoder_IsValid(OH_AVCodec *codec, bool *isValid);
 OH_AVErrCode OH_VideoDecoder_SetDecryptionConfig(OH_AVCodec *codec, MediaKeySession *mediaKeySession,
     bool secureVideoPath);
 
+/**
+ * @brief Called when the OH_AVCodec instance is reclaimed by the system due to
+ * resource pressure, and this function pointer will be invoked.
+ *
+ * Once this callback is invoked, any subsequent call on this codec will
+ * return {@link AV_ERR_RECLAIM}, except {@link OH_VideoDecoder_Destroy},
+ * which can still be called normally.
+ * The user should promptly release business objects after receiving
+ * the callback; if decoding is still needed, create a new decoder instance.
+ *
+ * @param codec OH_AVCodec instance
+ * @param userData The data that the user rely on to execute the callback.
+ * @since 26.1.0
+ */
+typedef void (*OH_AVCodecOnReclaim)(OH_AVCodec *codec, void *userData);
+
+/**
+ * @brief Register a reclaim callback for the video decoder so that the application
+ * can be notified when the decoder instance is reclaimed by the system.
+ *
+ * This interface must be called before {@link OH_VideoDecoder_Prepare}. After a
+ * successful registration, duplicate registration is not allowed, but
+ * re-registration is allowed after a successful {@link OH_VideoDecoder_Reset}.
+ * Only instances that have registered a reclaim callback will be selected as
+ * reclaim candidates and notified via the callback.
+ *
+ * @param codec Pointer to an OH_AVCodec instance
+ * @param callback Reclaim callback, see {@link OH_AVCodecOnReclaim}
+ * @param userData The data that the user rely on to execute the callback
+ * @return Returns AV_ERR_OK if the execution is successful,
+ * otherwise returns a specific error code, refer to {@link OH_AVErrCode}.
+ * {@link AV_ERR_RECLAIM}, the instance has been reclaimed by the system.
+ * {@link AV_ERR_INVALID_STATE}, this interface was called in invalid state.
+ * {@link AV_ERR_INVALID_VAL}
+ * 1. the input codec pointer is non decoder instance or NULL;
+ * 2. callback is NULL.
+ * {@link AV_ERR_OPERATE_NOT_PERMIT}, duplicate registration or internal
+ * execution error.
+ * @since 26.1.0
+ */
+OH_AVErrCode OH_VideoDecoder_RegisterReclaimCallback(OH_AVCodec *codec,
+    OH_AVCodecOnReclaim callback, void *userData);
+
 #ifdef __cplusplus
 }
 #endif

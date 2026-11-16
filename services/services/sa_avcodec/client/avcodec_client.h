@@ -45,6 +45,7 @@ public:
     int32_t VideoCallNotifyPiPState(const std::string &bundleName, const bool isFloatingWindow) override;
     int32_t RegisterCallback(const std::shared_ptr<MediaCodecLowPowerConsumptionCallback> &callback) override;
     void UnRegisterCallback() override;
+    int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances) override;
 
 #ifdef SUPPORT_CODEC
     int32_t CreateCodecService(std::shared_ptr<ICodecService> &codecClient) override;

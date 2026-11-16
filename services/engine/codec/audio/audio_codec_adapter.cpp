@@ -109,8 +109,9 @@ int32_t AudioCodecAdapter::Configure(const Format &format)
     return ret;
 }
 
-int32_t AudioCodecAdapter::Start()
+int32_t AudioCodecAdapter::Start(uint32_t *lackSize)
 {
+    (void)lackSize;
     AVCODEC_LOGD("in");
     std::lock_guard<std::mutex> lock(mtx_);
     CHECK_AND_RETURN_RET_LOG(callback_ != nullptr, AVCodecServiceErrCode::AVCS_ERR_UNKNOWN,

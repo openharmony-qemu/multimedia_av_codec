@@ -28,6 +28,7 @@ ohos_source_set("sa_manager") {
     "./server/include/",
     "../common/",
     "../common/event_manager/",
+    "../common/reclaim_manager/",
     "../../../interfaces/inner_api/native/",
     "../codec/ipc/",
     "../codeclist/ipc/",
@@ -61,6 +62,10 @@ ohos_source_set("sa_manager") {
     "safwk:system_ability_fwk",
     "samgr:samgr_proxy",
   ]
+
+  if (av_codec_support_process_priority) {
+    external_deps += [ "memmgr:memmgrclient" ]
+  }
 
   subsystem_name = "multimedia"
   part_name = "av_codec"

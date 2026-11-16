@@ -198,5 +198,31 @@ int32_t AVCodecServiceProxy::SetCodecPerformanceWithPid(pid_t pid, CodecPerforma
                              "SetCodecPerformanceWithPid failed, error: %{public}d", error);
     return reply.ReadInt32();
 }
+
+int32_t AVCodecServiceProxy::NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
+{
+    MessageParcel data;
+    MessageParcel reply;
+    MessageOption option;
+
+    bool ret = data.WriteInterfaceToken(AVCodecServiceProxy::GetDescriptor());
+    CHECK_AND_RETURN_RET_LOG(ret, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to write descriptor");
+
+    ret = data.WriteInt32(instances.triggerPid);
+    CHECK_AND_RETURN_RET_LOG(ret, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to write triggerPid");
+    ret = data.WriteInt32Vector(instances.pids);
+    CHECK_AND_RETURN_RET_LOG(ret, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to write pids");
+    ret = data.WriteStringVector(instances.bundleNames);
+    CHECK_AND_RETURN_RET_LOG(ret, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to write bundleNames");
+    ret = data.WriteInt32Vector(instances.appIndexes);
+    CHECK_AND_RETURN_RET_LOG(ret, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to write appIndexes");
+    ret = data.WriteUInt32Vector(instances.instanceCounts);
+    CHECK_AND_RETURN_RET_LOG(ret, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to write instanceCounts");
+    int error = Remote()->SendRequest(static_cast<uint32_t>(
+        AVCodecServiceInterfaceCode::NOTIFY_EXTERNAL_HW_DECODER_INSTANCES), data, reply, option);
+    CHECK_AND_RETURN_RET_LOG(error == 0, AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED,
+        "NotifyExternalHDecInstances failed, error: %{public}d", error);
+    return reply.ReadInt32();
+}
 } // namespace MediaAVCodec
 } // namespace OHOS

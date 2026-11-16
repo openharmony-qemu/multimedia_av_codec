@@ -14,6 +14,9 @@
  */
 
 #include "codec_service_stub.h"
+#include <algorithm>
+#include <chrono>
+#include <thread>
 #include <unistd.h>
 #include "accesstoken_kit.h"
 #include "avcodec_errors.h"
@@ -31,11 +34,13 @@
 #include "event_manager.h"
 #include "ipc_skeleton.h"
 #include "qos.h"
+#include "reclaim_manager.h"
 #include "surface_utils.h"
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "CodecServiceStub"};
-constexpr int32_t UID_MEDIA_SERVICE = 1013;
+constexpr int32_t UID_MEDIA_SERVICE = 1013; // 1013 media uid
+constexpr int32_t RECLAIM_NOTIFY_WAIT_MS = 500; // 500ms
 using namespace OHOS::MediaAVCodec;
 bool IsCallerNativeOrShell()
 {
@@ -103,6 +108,7 @@ const std::map<CodecServiceInterfaceCode, std::string> CODEC_FUNC_NAME = {
     {CodecServiceInterfaceCode::NOTIFY_SUSPEND, "NotifySuspend"},
     {CodecServiceInterfaceCode::NOTIFY_RESUME, "NotifyResume"},
     {CodecServiceInterfaceCode::NOTIFY_SET_CODEC_PERFORMANCE, "NotifySetCodecPerformance"},
+    {CodecServiceInterfaceCode::SET_RECLAIM, "SetReclaimCallback"},
 };
 
 class QosTool {
@@ -124,6 +130,7 @@ private:
 
 namespace OHOS {
 namespace MediaAVCodec {
+
 sptr<CodecServiceStub> CodecServiceStub::Create(int32_t instanceId)
 {
     sptr<CodecServiceStub> codecStub = new (std::nothrow) CodecServiceStub();
@@ -186,13 +193,14 @@ int32_t CodecServiceStub::InitStub(int32_t instanceId)
     recFuncs_[CodecServiceInterfaceCode::NOTIFY_RESUME] = &CodecServiceStub::NotifyResume;
     recFuncs_[CodecServiceInterfaceCode::NOTIFY_SET_CODEC_PERFORMANCE] =
         &CodecServiceStub::NotifySetCodecPerformance;
+    recFuncs_[CodecServiceInterfaceCode::SET_RECLAIM] = &CodecServiceStub::SetReclaimCallback;
     return AVCS_ERR_OK;
 }
 
 int32_t CodecServiceStub::DestroyStub()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
-    if (codecServer_ == nullptr) {
+    if (isReclaimed_.load() || codecServer_ == nullptr) {
         return AVCS_ERR_OK;
     }
 
@@ -205,6 +213,45 @@ int32_t CodecServiceStub::DestroyStub()
     AVCodecServerManager::GetInstance().DestroyStubObject(AVCodecServerManager::CODEC, AsObject());
     EventManager::GetInstance().OnInstanceEvent(EventType::INSTANCE_RELEASE, *callerInfo);
     return AVCS_ERR_OK;
+}
+
+bool CodecServiceStub::ReclaimInstance()
+{
+    std::shared_ptr<CodecServer> cs;
+    sptr<IStandardCodecListener> listener;
+    std::shared_ptr<Media::Meta> callerInfo;
+    {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        if (isReclaimed_.exchange(true)) {
+            return false;
+        }
+        cs = std::static_pointer_cast<CodecServer>(codecServer_);
+        if (cs == nullptr) {
+            AVCODEC_LOGI_WITH_TAG("Reclaim skip notify: owner destroyed first");
+            return false;
+        }
+        listener = listener_;
+        callerInfo = cs->GetCallerInfo();
+    }
+    if (listener != nullptr) {
+        listener->OnReclaim();
+        if (cs->HasUserHeldBuffers()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(RECLAIM_NOTIFY_WAIT_MS));
+        } else {
+            AVCODEC_LOGI_WITH_TAG("Reclaim fast path: no buffer held by user, instanceId:%{public}d", instanceId_);
+        }
+    }
+    {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        codecServer_ = nullptr;
+    }
+    (void)cs->Release();
+    AVCodecServerManager::GetInstance().DestroyStubObject(AVCodecServerManager::CODEC, AsObject());
+    if (callerInfo != nullptr) {
+        EventManager::GetInstance().OnInstanceEvent(EventType::INSTANCE_RELEASE, *callerInfo);
+    }
+    AVCODEC_LOGI_WITH_TAG("Reclaim instance done, instanceId:%{public}d", instanceId_);
+    return true;
 }
 
 void CodecServiceStub::GetHiDumperInfo(std::string &statusStr, std::string &lastErrorStr,
@@ -245,6 +292,7 @@ int CodecServiceStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Messag
 int32_t CodecServiceStub::SetListenerObject(const sptr<IRemoteObject> &object)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG(object != nullptr, AVCS_ERR_NO_MEMORY, "Object is nullptr");
 
     listener_ = iface_cast<IStandardCodecListener>(object);
@@ -260,6 +308,7 @@ int32_t CodecServiceStub::SetListenerObject(const sptr<IRemoteObject> &object)
 int32_t CodecServiceStub::Init(AVCodecType type, bool isMimeType, const std::string &name, Meta &callerInfo)
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     int32_t ret = codecServer_->Init(type, isMimeType, name, callerInfo);
     if (ret != AVCS_ERR_OK) {
@@ -280,6 +329,7 @@ int32_t CodecServiceStub::Init(AVCodecType type, bool isMimeType, const std::str
 int32_t CodecServiceStub::Configure(const Format &format)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->Configure(format);
 }
@@ -287,6 +337,7 @@ int32_t CodecServiceStub::Configure(const Format &format)
 int32_t CodecServiceStub::Prepare()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->Prepare();
 }
@@ -294,23 +345,27 @@ int32_t CodecServiceStub::Prepare()
 int32_t CodecServiceStub::SetCustomBuffer(std::shared_ptr<AVBuffer> buffer)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->SetCustomBuffer(buffer);
 }
 
 int32_t CodecServiceStub::NotifyMemoryExchange(const bool exchangeFlag)
 {
-    return (exchangeFlag ? NotifyFreeze() : NotifyActive()), AVCS_ERR_OK;
+    int32_t ret = exchangeFlag ? NotifyFreeze() : NotifyActive();
+    return ret == AVCS_ERR_OK ? AV_ERR_OK : ret;
 }
 
 int32_t CodecServiceStub::NotifyFreeze()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     BackGroundEventHandler::GetInstance().NotifyFreeze(instanceId_);
     return AV_ERR_OK;
 }
 
 int32_t CodecServiceStub::NotifyActive()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     BackGroundEventHandler::GetInstance().NotifyActive(instanceId_);
     return AV_ERR_OK;
 }
@@ -318,6 +373,7 @@ int32_t CodecServiceStub::NotifyActive()
 int32_t CodecServiceStub::NotifySetCodecPerformance(CodecPerformanceLevel level)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->SetCodecPerformance(level);
 }
@@ -325,12 +381,16 @@ int32_t CodecServiceStub::NotifySetCodecPerformance(CodecPerformanceLevel level)
 int32_t CodecServiceStub::Start()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec listener is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(!(codecServer_->CheckRunning()), AVCS_ERR_INVALID_STATE,
                                       "In invalid state, running");
     (void)listener_->UpdateGeneration();
     int32_t ret = codecServer_->Start();
+    if (isReclaimed_.load()) {
+        return AVCS_ERR_RECLAIM;
+    }
     if (ret != AVCS_ERR_OK) {
         (void)listener_->RestoreGeneration();
     }
@@ -340,6 +400,7 @@ int32_t CodecServiceStub::Start()
 int32_t CodecServiceStub::Stop()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec listener is nullptr");
     OnActive();
@@ -354,6 +415,7 @@ int32_t CodecServiceStub::Stop()
 int32_t CodecServiceStub::Flush()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec listener is nullptr");
     OnActive();
@@ -367,6 +429,7 @@ int32_t CodecServiceStub::Flush()
 int32_t CodecServiceStub::Reset()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec listener is nullptr");
     OnActive();
@@ -381,6 +444,9 @@ int32_t CodecServiceStub::Reset()
 int32_t CodecServiceStub::Release()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    if (isReclaimed_.load()) {
+        return AVCS_ERR_OK;
+    }
     OnActive();
     return InnerRelease();
 }
@@ -388,6 +454,7 @@ int32_t CodecServiceStub::Release()
 int32_t CodecServiceStub::GetChannelId(int32_t &channelId)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->GetChannelId(channelId);
 }
@@ -395,6 +462,7 @@ int32_t CodecServiceStub::GetChannelId(int32_t &channelId)
 int32_t CodecServiceStub::NotifyEos()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->NotifyEos();
 }
@@ -402,13 +470,15 @@ int32_t CodecServiceStub::NotifyEos()
 sptr<OHOS::Surface> CodecServiceStub::CreateInputSurface()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!isReclaimed_.load(), nullptr, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, nullptr, "Codec server is nullptr");
     return codecServer_->CreateInputSurface();
 }
 
-int32_t CodecServiceStub::SetOutputSurface(sptr<OHOS::Surface> surface)
+int32_t CodecServiceStub::SetOutputSurface(sptr<Surface> surface)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->SetOutputSurface(surface);
 }
@@ -416,12 +486,15 @@ int32_t CodecServiceStub::SetOutputSurface(sptr<OHOS::Surface> surface)
 int32_t CodecServiceStub::SetLowPowerPlayerMode(bool isLpp)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->SetLowPowerPlayerMode(isLpp);
 }
 
 int32_t CodecServiceStub::QueueInputBuffer(uint32_t index, AVCodecBufferInfo info, AVCodecBufferFlag flag)
 {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->QueueInputBuffer(index, info, flag);
 }
@@ -429,18 +502,21 @@ int32_t CodecServiceStub::QueueInputBuffer(uint32_t index, AVCodecBufferInfo inf
 int32_t CodecServiceStub::QueueInputBuffer(uint32_t index)
 {
     (void)index;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     return AVCS_ERR_UNSUPPORT;
 }
 
 int32_t CodecServiceStub::QueueInputParameter(uint32_t index)
 {
     (void)index;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     return AVCS_ERR_UNSUPPORT;
 }
 
 int32_t CodecServiceStub::GetOutputFormat(Format &format)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->GetOutputFormat(format);
 }
@@ -448,12 +524,15 @@ int32_t CodecServiceStub::GetOutputFormat(Format &format)
 int32_t CodecServiceStub::ReleaseOutputBuffer(uint32_t index, bool render)
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->ReleaseOutputBuffer(index, render);
 }
 
 int32_t CodecServiceStub::RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs)
 {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->RenderOutputBufferAtTime(index, renderTimestampNs);
 }
@@ -461,6 +540,7 @@ int32_t CodecServiceStub::RenderOutputBufferAtTime(uint32_t index, int64_t rende
 int32_t CodecServiceStub::SetParameter(const Format &format)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->SetParameter(format);
 }
@@ -468,6 +548,7 @@ int32_t CodecServiceStub::SetParameter(const Format &format)
 int32_t CodecServiceStub::GetInputFormat(Format &format)
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->GetInputFormat(format);
 }
@@ -477,6 +558,7 @@ int32_t CodecServiceStub::GetCodecInfo(Format &format)
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(IsCallerNativeOrShell(), AVCS_ERR_INVALID_OPERATION,
                                       "requires native|shell token");
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->GetCodecInfo(format);
 }
@@ -486,6 +568,7 @@ int32_t CodecServiceStub::SetDecryptConfig(const sptr<DrmStandard::IMediaKeySess
                                            const bool svpFlag)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->SetDecryptConfig(keySession, svpFlag);
 }
@@ -859,6 +942,30 @@ int32_t CodecServiceStub::SetCustomBuffer(MessageParcel &data, MessageParcel &re
     return AVCS_ERR_OK;
 }
 
+int32_t CodecServiceStub::SetReclaimCallback()
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
+    int32_t ret = codecServer_->SetReclaimCallback(nullptr);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Reclaim register rejected");
+    ret = AVCodecServerManager::GetInstance().SetReclaimSubscribed(instanceId_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Reclaim register state update failed");
+    ReclaimManager::GetInstance().ReportReclaimEvent(
+        ReclaimManager::Trigger::NONE, ReclaimManager::Operation::RECLAIM_REGISTER, true,
+        IPCSkeleton::GetCallingPid());
+    return ret;
+}
+
+int32_t CodecServiceStub::SetReclaimCallback(MessageParcel &data, MessageParcel &reply)
+{
+    AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
+    (void)data;
+    bool ret = reply.WriteInt32(SetReclaimCallback());
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret, AVCS_ERR_INVALID_OPERATION, "Reply write failed");
+    return AVCS_ERR_OK;
+}
+
 int32_t CodecServiceStub::NotifyMemoryExchange(MessageParcel &data, MessageParcel &reply)
 {
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
@@ -888,6 +995,7 @@ int32_t CodecServiceStub::NotifyMemoryRecycle([[maybe_unused]]MessageParcel &dat
                                       "requires native|shell token");
     std::lock_guard<std::shared_mutex> lock(mutex_);
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     auto ret = std::static_pointer_cast<CodecServer>(codecServer_)->NotifyMemoryRecycle();
     isMemoryRecycleFlag_ = ret == AVCS_ERR_OK ? true : false;
@@ -901,6 +1009,7 @@ int32_t CodecServiceStub::NotifyMemoryWriteBack([[maybe_unused]]MessageParcel &d
                                       "requires native|shell token");
     std::lock_guard<std::shared_mutex> lock(mutex_);
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     auto ret = std::static_pointer_cast<CodecServer>(codecServer_)->NotifyMemoryWriteBack();
     isMemoryRecycleFlag_ = ret == AVCS_ERR_OK ? false : true;
@@ -914,6 +1023,7 @@ int32_t CodecServiceStub::NotifySuspend([[maybe_unused]]MessageParcel &data, Mes
                                       "requires native|shell token");
     std::lock_guard<std::shared_mutex> lock(mutex_);
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     auto ret = std::static_pointer_cast<CodecServer>(codecServer_)->NotifySuspend();
     suspended_ = ret == AVCS_ERR_OK ? true : false;
@@ -927,6 +1037,7 @@ int32_t CodecServiceStub::NotifyResume([[maybe_unused]]MessageParcel &data, Mess
                                       "requires native|shell token");
     std::lock_guard<std::shared_mutex> lock(mutex_);
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     auto ret = std::static_pointer_cast<CodecServer>(codecServer_)->NotifyResume();
     suspended_ = ret == AVCS_ERR_OK ? false : true;

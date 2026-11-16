@@ -223,11 +223,37 @@ public:
     virtual void OnOutputBufferUnbinded()
     {
     }
-     
+
     virtual void OnXperfEvent(int eventType, const std::string& msg)
     {
         (void) eventType;
         (void) msg;
+    }
+
+    /**
+     * Called when the codec instance has been reclaimed by the system due to resource pressure.
+     *
+     * Default implementation is empty; only video decoder instances that registered a reclaim
+     * callback can receive this notification. Once notified, any subsequent call on this codec
+     * will return {@link AVCS_ERR_RECLAIM} except Release/Destroy. During the callback execution,
+     * no other interface of this instance may be called; Destroy is allowed within the callback.
+     * @since 26.1.0
+     */
+    virtual void OnReclaim()
+    {
+    }
+
+    /**
+     * Called when the dma memory usage of this codec instance has changed.
+     *
+     * Default implementation is empty; currently only hardware decoders report this event.
+     * The notification reaches the codec server side only and is NOT forwarded to the client.
+     * @param dmaSize Current dma memory usage in bytes.
+     * @since 26.1.0
+     */
+    virtual void OnMemoryChanged(uint32_t dmaSize)
+    {
+        (void)dmaSize;
     }
 };
 

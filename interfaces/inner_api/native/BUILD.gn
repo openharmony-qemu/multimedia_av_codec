@@ -217,6 +217,7 @@ ohos_shared_library("av_codec_client") {
   ]
 
   sources = [
+    "$av_codec_root_dir/frameworks/native/avcodec/avcodec_external_comm.cpp",
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_monitor.cpp",
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_suspend.cpp",
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_videocall.cpp",

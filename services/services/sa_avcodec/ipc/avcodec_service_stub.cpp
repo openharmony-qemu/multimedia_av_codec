@@ -134,6 +134,9 @@ int AVCodecServiceStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Mess
         case static_cast<uint32_t>(AVCodecServiceInterfaceCode::INIT):
             ret = OnInit(data, reply);
             break;
+        case static_cast<uint32_t>(AVCodecServiceInterfaceCode::NOTIFY_EXTERNAL_HW_DECODER_INSTANCES):
+            ret = OnNotifyExternalHDecInstances(data, reply);
+            break;
         default:
             AVCODEC_LOGW("AVCodecServiceStub: no member func supporting, applying default process");
             return IPCObjectStub::OnRemoteRequest(code, data, reply, option);
@@ -365,6 +368,23 @@ int32_t AVCodecServiceStub::OnInit(MessageParcel &data, MessageParcel &reply)
     int32_t ret = Init(listener);
     (void)reply.WriteInt32(ret);
     return ret;
+}
+
+int32_t AVCodecServiceStub::OnNotifyExternalHDecInstances(MessageParcel &data, MessageParcel &reply)
+{
+    ExternalHDecInstances instances;
+    instances.triggerPid = static_cast<pid_t>(data.ReadInt32());
+    CHECK_AND_RETURN_RET_LOG(data.ReadInt32Vector(&instances.pids), AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED,
+        "Failed to read pids from MessageParcel");
+    CHECK_AND_RETURN_RET_LOG(data.ReadStringVector(&instances.bundleNames),
+        AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to read bundleNames from MessageParcel");
+    CHECK_AND_RETURN_RET_LOG(data.ReadInt32Vector(&instances.appIndexes),
+        AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to read appIndexes from MessageParcel");
+    CHECK_AND_RETURN_RET_LOG(data.ReadUInt32Vector(&instances.instanceCounts),
+        AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED, "Failed to read instanceCounts from MessageParcel");
+    int32_t ret = NotifyExternalHDecInstances(instances);
+    (void)reply.WriteInt32(ret);
+    return AVCS_ERR_OK;
 }
 } // namespace MediaAVCodec
 } // namespace OHOS

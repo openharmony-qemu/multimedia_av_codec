@@ -53,7 +53,7 @@ public:
     explicit AvcEncoder(const std::string &name);
     ~AvcEncoder() override;
     int32_t Configure(const Format &format) override;
-    int32_t Start() override;
+    int32_t Start(uint32_t *lackSize = nullptr) override;
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;

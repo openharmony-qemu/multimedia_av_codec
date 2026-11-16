@@ -40,6 +40,7 @@ private:
     int32_t OnSuspendFreeze(MessageParcel &data, MessageParcel &reply);
     int32_t OnSuspendActive(MessageParcel &data, MessageParcel &reply);
     int32_t OnSuspendActiveAll(MessageParcel &data, MessageParcel &reply);
+    int32_t OnNotifyExternalHDecInstances(MessageParcel &data, MessageParcel &reply);
     int32_t OnVideoCall(MessageParcel &data, MessageParcel &reply);
     int32_t OnNotifyRegisterCallback(MessageParcel &data, MessageParcel &reply);
     int32_t OnInit(MessageParcel &data, MessageParcel &reply);
