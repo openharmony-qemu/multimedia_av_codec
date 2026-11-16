@@ -729,6 +729,7 @@ private:
     std::atomic<bool> isInterruptNeeded_ {false};
     std::atomic<bool> isAutoMaintainPts_ {false};
     std::map<int32_t, std::shared_ptr<MaintainBaseInfo>> maintainBaseInfos_;
+    std::mutex maintainBaseMutex_;
     std::map<int32_t, int64_t> currentSegmentOffsetMap_;
     std::mutex segmentOffsetMutex_;
     int64_t mediaStartPts_ {HST_TIME_NONE};
