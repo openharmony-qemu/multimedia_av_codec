@@ -22,8 +22,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <pthread.h>
-
 namespace OHOS {
 namespace MediaAVCodec {
 namespace ThreadUtils {
@@ -35,33 +33,33 @@ void *DetachedTaskEntry(void *arg)
     (*task)();
     return nullptr;
 }
-} // namespace Detail
 
 template <typename Task>
-inline int StartDetachedTask(Task &&task)
+void DetachedTaskDeleter(void *arg)
+{
+    delete static_cast<Task *>(arg);
+}
+
+// Implemented in services/utils/thread_utils.cpp. Takes over the task ownership: deletes it
+// via deleter on failure and passes it to the detached thread on success.
+int StartDetachedTaskImpl(void *(*entry)(void *), void (*deleter)(void *), void *task);
+} // namespace Detail
+
+/**
+ * @brief Runs task once on a detached thread.
+ * @param task Callable object executed on the detached thread.
+ * @return 0 on success; ENOMEM if the task fails to be allocated; pthread error code otherwise.
+ */
+template <typename Task>
+int StartDetachedTask(Task &&task)
 {
     using TaskType = typename std::decay<Task>::type;
     auto *rawTask = new (std::nothrow) TaskType(std::forward<Task>(task));
     if (rawTask == nullptr) {
         return ENOMEM;
     }
-
-    pthread_attr_t attr;
-    int ret = pthread_attr_init(&attr);
-    if (ret != 0) {
-        delete rawTask;
-        return ret;
-    }
-    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-
-    pthread_t tid = 0;
-    ret = pthread_create(&tid, &attr, Detail::DetachedTaskEntry<TaskType>, rawTask);
-    (void)pthread_attr_destroy(&attr);
-    if (ret != 0) {
-        delete rawTask;
-        return ret;
-    }
-    return 0;
+    return Detail::StartDetachedTaskImpl(Detail::DetachedTaskEntry<TaskType>,
+        Detail::DetachedTaskDeleter<TaskType>, rawTask);
 }
 } // namespace ThreadUtils
 } // namespace MediaAVCodec
