@@ -23,10 +23,12 @@ ReclaimManager &ReclaimManager::GetInstance()
     return instance;
 }
 
-void ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx)
+bool TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId)
 {
     (void)trigger;
     (void)ctx;
+    (void)triggerInstanceId;
+    return false;
 }
 } // namespace MediaAVCodec
 } // namespace OHOS

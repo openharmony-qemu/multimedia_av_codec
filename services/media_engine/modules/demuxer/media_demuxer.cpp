@@ -58,6 +58,7 @@
 #include "avcodec_info.h"
 #include "interstitial_controller.h"
 #include "interstitial_scheduler.h"
+#include "osal/task/thread.h"
 
 namespace {
 const std::string DUMP_PARAM = "a";
@@ -68,7 +69,6 @@ const char DEMUXER_PLUGIN_NAME_DELIMITER = ',';
 static constexpr char PERFORMANCE_STATS[] = "PERFORMANCE";
 static constexpr int32_t INVALID_STREAM_OR_TRACK_ID = -1;
 static constexpr int32_t SKIP_NEXT_OPEN_GOP_CNT = 2;
-constexpr uint32_t THREAD_PRIORITY_41 = 7;
 constexpr uint32_t MAX_VIDEO_LEAD_TIME_ON_MUTE_US = 10000000; // Maximum video frame advance time during video mute
 constexpr int64_t MAX_SUBTITLE_LEAD_TIME = 1000000;
 constexpr uint32_t SAMPLE_QUEUE_ADD_SIZE_ON_MUTE = 20; // When samplequeue is full on mute, samplequeue size add 20
@@ -929,9 +929,9 @@ Status MediaDemuxer::AddDemuxerCopyTask(int32_t trackId, TaskType type)
 
 void MediaDemuxer::UpdateThreadPriority(int32_t trackId)
 {
-    taskMap_[trackId]->UpdateThreadPriority(THREAD_PRIORITY_41, "media_service");
+    taskMap_[trackId]->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
     if (GetEnableSampleQueueFlag()) {
-        sampleConsumerTaskMap_[trackId]->UpdateThreadPriority(THREAD_PRIORITY_41, "media_service");
+        sampleConsumerTaskMap_[trackId]->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
     }
 }
 
