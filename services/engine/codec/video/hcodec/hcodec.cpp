@@ -171,7 +171,9 @@ void HCodec::RemoveCaller()
 
 void HCodec::ReportToRss()
 {
-    return;
+    if (!isEncoder_) {
+        return;
+    }
     std::unordered_map<std::string, std::string> mapPayload;
     for (const auto& [app, vec] : g_callers[isEncoder_]) {
         nlohmann::json js = {
