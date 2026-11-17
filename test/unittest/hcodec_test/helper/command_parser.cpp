@@ -67,6 +67,7 @@ enum ShortOption {
     OPT_QP_MAP_VALUE,
     OPT_TARGET_QP,
     OPT_GOP_B_MODE,
+    OPT_OPEN_GOP_EN,
     OPT_CODEC_SCENARIO,
     OPT_ENABLE_ROI_BY_NB,
     OPT_MAX_INPUT_BUFFER_COUNT,
@@ -124,6 +125,7 @@ static struct option g_longOptions[] = {
     {"isAbsQpMap",       required_argument,  nullptr, OPT_IS_ABS_QP_MAP},
     {"qpMapValue",      required_argument,  nullptr, OPT_QP_MAP_VALUE},
     {"gopBMode",        required_argument,  nullptr, OPT_GOP_B_MODE},
+    {"openGopEn",       required_argument,  nullptr, OPT_OPEN_GOP_EN},
     {"enableROIByNb",   required_argument,  nullptr, OPT_ENABLE_ROI_BY_NB},
     {"scenario",        required_argument,  nullptr, OPT_CODEC_SCENARIO},
     {"maxInputBufferCount", required_argument, nullptr, OPT_MAX_INPUT_BUFFER_COUNT},
@@ -185,6 +187,7 @@ void ShowUsage()
     std::cout << " --layerCnt           target encode layerCnt, H264:2, H265:2 and 3" << std::endl;
     std::cout << " --waterMark          eg. /data/test/a.rgba,1280,720,2:16,16,1280,720" << std::endl;
     std::cout << " --gopBMode           gop mode for b frame. 1(adaptive-b mode), 2(h3b mode)" << std::endl;
+    std::cout << " --openGopEn          for b frame. 0(close gop), 1(open gop)" << std::endl;
     std::cout << " --maxInputBufferCount max input buffer count for encoder" << std::endl;
     std::cout << " --insertXpsBeforeIdr insert XPS before IDR frame. 0(disable), 1(enable)" << std::endl;
     std::cout << " [decoder only]" << std::endl;
@@ -326,6 +329,9 @@ CommandOpt Parse(int argc, char *argv[])
                 break;
             case OPT_GOP_B_MODE:
                 opt.gopBMode = stol(optarg);
+                break;
+            case OPT_OPEN_GOP_EN:
+                opt.openGopEn = stol(optarg);
                 break;
             case OPT_ENABLE_ROI_BY_NB:
                 opt.enableROIByNb = stol(optarg);
@@ -547,7 +553,11 @@ void CommandOpt::Print() const
     TLOGI("enableHighPerfMode : %s", isHighPerfMode ? "yes" : "no");
 
     if (gopBMode.has_value()) {
-        TLOGI("gopBMode : %d", gopBMode.value());
+        if (openGopEn.has_value()) {
+            TLOGI("gopBMode %d, %s gop", gopBMode.value(), openGopEn.value() ? "open" : "close");
+        } else {
+            TLOGI("gopBMode %d, use default close gop", gopBMode.value());
+        }
     }
     if (insertXpsBeforeIdr.has_value()) {
         TLOGI("insertXpsBeforeIdr : %d", insertXpsBeforeIdr.value());
