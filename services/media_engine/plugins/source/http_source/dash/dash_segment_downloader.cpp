@@ -760,7 +760,6 @@ bool DashSegmentDownloader::CleanBufferByTime(int64_t& remainLastNumberSeq, bool
         buffer_->SetTail(clearTail);
     }
 
-
     auto downloader = std::make_shared<Downloader>("dashSegment", sourceLoader_);
     if (downloadCallback_ != nullptr) {
         downloader->SetDownloadCallback(downloadCallback_);
