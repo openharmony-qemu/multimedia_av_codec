@@ -156,7 +156,6 @@ Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo
 
 Status DashMediaDownloader::HandleDownloadError()
 {
-    auto callback = callback_.lock();
     if (!downloadErrorHandled_.exchange(true)) {
         auto callback = callback_.lock();
         if (callback) {
