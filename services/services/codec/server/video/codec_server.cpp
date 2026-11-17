@@ -880,9 +880,7 @@ void CodecServer::InvalidateDecodedOutputs(bool closePublication, bool clearBind
     std::lock_guard<std::mutex> lock(decodedOutputMutex_);
     ++decodedOutputGeneration_;
     decodedOutputFrames_.clear();
-    if (closePublication) {
-        decodedOutputPublishing_ = false;
-    }
+    decodedOutputPublishing_ = decodedOutputPublishing_ && !closePublication;
     if (clearBindings) {
         decodedSurfaceBindings_.clear();
     }
@@ -1402,7 +1400,7 @@ inline const std::string &CodecServer::GetStatusDescription(CodecStatus status)
     return CODEC_STATE_MAP.at(status);
 }
 
-inline void CodecServer::StatusChanged(CodecStatus newStatus, bool printLog)
+void CodecServer::StatusChanged(CodecStatus newStatus, bool printLog)
 {
     if (status_ == newStatus) {
         return;
