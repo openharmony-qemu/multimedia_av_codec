@@ -1221,10 +1221,7 @@ int32_t HDecoder::AllocateOutputBuffersFromOmx()
             return AVCS_ERR_NO_MEMORY;
         }
         BufferHandle* handle = outBuffer->bufferhandle->Move();
-        if (handle == nullptr) {
-            HLOGE("null BufferHandle");
-            return AVCS_ERR_INVALID_VAL;
-        }
+        IF_TRUE_RETURN_VAL_WITH_MSG(handle == nullptr, AVCS_ERR_INVALID_VAL, "null BufferHandle");
         sptr<SurfaceBuffer> surfaceBuffer = SurfaceBuffer::Create();
         surfaceBuffer->SetBufferHandle(handle);
         requestCfg_.width = surfaceBuffer->GetWidth();

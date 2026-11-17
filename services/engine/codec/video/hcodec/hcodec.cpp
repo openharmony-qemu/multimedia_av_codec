@@ -183,6 +183,7 @@ void HCodec::ReportToRss()
         };
         string pidStr = to_string(app.pid);
         string jsStr = js.dump();
+        HLOGI("%s, %s", pidStr.c_str(), jsStr.c_str());
         mapPayload[pidStr] = jsStr;
     }
     ResourceSchedule::ResSchedClient::GetInstance().ReportData(
