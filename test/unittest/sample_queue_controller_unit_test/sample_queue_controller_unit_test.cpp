@@ -25,7 +25,17 @@ using namespace OHOS::Media;
 namespace {
 constexpr uint32_t S_TO_US = 1000 * 1000;
 constexpr uint64_t MAX_DURATION = 20;
-constexpr uint64_t START_CONSUME_WATER_LOOP = 5 * 1000 * 1000;
+constexpr uint64_t START_CONSUME_WATER_LOOP = 300 * 1000;
+constexpr uint64_t STOP_PRODUCE_WATER_LOOP = 5 * 1000 * 1000;
+
+std::shared_ptr<SampleQueue> MakeInitedQueue(int32_t queueId = 0)
+{
+    auto queue = std::make_shared<SampleQueue>();
+    SampleQueue::Config config{};
+    config.queueId_ = queueId;
+    (void)queue->Init(config);
+    return queue;
+}
 }
 
 namespace OHOS::Media {
@@ -55,12 +65,12 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_CheckWaterLineStopProduce_01, TestS
     std::shared_ptr<SampleQueue> sampleQueue = nullptr;
     EXPECT_FALSE(sampleQueueController_->CheckWaterLineStopProduce(trackId, sampleQueue));
 
-    sampleQueue = std::make_shared<SampleQueue>();
+    sampleQueue = MakeInitedQueue();
     sampleQueue->UpdateLastOutSamplePts(100);
-    sampleQueue->UpdateLastEnterSamplePts(10 * S_TO_US + 100);
+    sampleQueue->UpdateLastEnterSamplePts(5 * S_TO_US + 100);
     EXPECT_FALSE(sampleQueueController_->CheckWaterLineStopProduce(trackId, sampleQueue));
 
-    sampleQueue->UpdateLastEnterSamplePts(10 * S_TO_US + 101);
+    sampleQueue->UpdateLastEnterSamplePts(5 * S_TO_US + 101);
     EXPECT_TRUE(sampleQueueController_->CheckWaterLineStopProduce(trackId, sampleQueue));
 }
 
@@ -75,7 +85,7 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_CheckWaterLineStartConsume_01, Test
     std::shared_ptr<SampleQueue> sampleQueue = nullptr;
     EXPECT_TRUE(sampleQueueController_->CheckWaterLineStartConsume(trackId, sampleQueue));
 
-    sampleQueue = std::make_shared<SampleQueue>();
+    sampleQueue = MakeInitedQueue();
     sampleQueue->UpdateLastOutSamplePts(100);
     sampleQueue->UpdateLastEnterSamplePts(START_CONSUME_WATER_LOOP + 100);
     EXPECT_FALSE(sampleQueueController_->CheckWaterLineStartConsume(trackId, sampleQueue));
@@ -93,7 +103,7 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_GetCacheDuration_01, TestSize.Level
 {
     EXPECT_EQ(sampleQueueController_->GetCacheDuration(nullptr), 0u);
 
-    std::shared_ptr<SampleQueue> sampleQueue = std::make_shared<SampleQueue>();
+    std::shared_ptr<SampleQueue> sampleQueue = MakeInitedQueue();
     EXPECT_EQ(sampleQueueController_->GetCacheDuration(sampleQueue), 0u);
 
     sampleQueue->UpdateLastOutSamplePts(100);
@@ -108,7 +118,7 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_GetCacheDuration_01, TestSize.Level
  */
 HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1)
 {
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
     sampleQueueController_->DisableFirstBufferingDuration();
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
@@ -118,7 +128,7 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1
     strategy->bufferDurationForPlaying = 3;
     strategy->duration = 0;
     sampleQueueController_->SetBufferingDuration(strategy);
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
     EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 3 * S_TO_US);
     EXPECT_EQ(sampleQueueController_->firstBufferingDuration_, 3 * S_TO_US);
     EXPECT_TRUE(sampleQueueController_->isSetFirstBufferingDuration_);
@@ -128,15 +138,18 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
     // case duration min
+    strategy->bufferDurationForPlaying = 0;
     strategy->duration = 1;
     sampleQueueController_->SetBufferingDuration(strategy);
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
-    EXPECT_EQ(sampleQueueController_->bufferingDuration_, 0);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), S_TO_US);
+    EXPECT_EQ(sampleQueueController_->bufferingDuration_, S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     sampleQueueController_->DisableFirstBufferingDuration();
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
     // case duration max
+    strategy->bufferDurationForPlaying = 3;
     strategy->duration = 99;
     sampleQueueController_->SetBufferingDuration(strategy);
     EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 3 * S_TO_US);
@@ -144,7 +157,7 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1
     EXPECT_TRUE(sampleQueueController_->isSetFirstBufferingDuration_);
     EXPECT_EQ(sampleQueueController_->bufferingDuration_, static_cast<uint64_t>(MAX_DURATION) * S_TO_US);
     sampleQueueController_->DisableFirstBufferingDuration();
-    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 5 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), static_cast<uint64_t>(MAX_DURATION) * S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
@@ -156,7 +169,7 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1
     EXPECT_TRUE(sampleQueueController_->isSetFirstBufferingDuration_);
     EXPECT_EQ(sampleQueueController_->bufferingDuration_, 10 * S_TO_US);
     sampleQueueController_->DisableFirstBufferingDuration();
-    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 5 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 }
@@ -169,9 +182,15 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1
 HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION_FOR_PLAYING, TestSize.Level1)
 {
     EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
     sampleQueueController_->DisableFirstBufferingDuration();
+    EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
+
+    // case strategy nullptr
+    sampleQueueController_->SetBufferingDuration(nullptr);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
     auto strategy = std::make_shared<Plugins::PlayStrategy>();
@@ -189,23 +208,41 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION_FOR_PLAYING, Tes
     EXPECT_EQ(sampleQueueController_->bufferingDuration_, 10 * S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
-    // case duration for playing max
-    strategy->bufferDurationForPlaying = 99;
+    // case duration <= duration for playing, reject and keep state
+    strategy->bufferDurationForPlaying = 15;
     sampleQueueController_->SetBufferingDuration(strategy);
     EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
-    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 5 * S_TO_US);
-    sampleQueueController_->DisableFirstBufferingDuration();
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
+    EXPECT_EQ(sampleQueueController_->bufferingDuration_, 10 * S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
-    // case duration for playing min
+    // case duration for playing max, clamp to MAX_DURATION 20
+    strategy->duration = 25;
+    strategy->bufferDurationForPlaying = 21;
+    sampleQueueController_->SetBufferingDuration(strategy);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_TRUE(sampleQueueController_->isSetFirstBufferingDuration_);
+    EXPECT_EQ(sampleQueueController_->bufferingDuration_, MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->firstBufferingDuration_, MAX_DURATION * S_TO_US);
+    sampleQueueController_->DisableFirstBufferingDuration();
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
+    EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
+
+    // case duration for playing min, negative rejected and keep state
     strategy->bufferDurationForPlaying = -1;
     sampleQueueController_->SetBufferingDuration(strategy);
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
-    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 5 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
-    sampleQueueController_->DisableFirstBufferingDuration();
+
+    // case duration for playing zero, only set bufferingDuration_
+    strategy->duration = 10;
+    strategy->bufferDurationForPlaying = 0;
+    sampleQueueController_->SetBufferingDuration(strategy);
     EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 }
 
@@ -490,6 +527,91 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_ShouldStopProduce_05, TestSize.Leve
     bool ret = true;
     ret = sampleQueueController_->ShouldStopProduce(trackId, sampleQueue, task);
     EXPECT_EQ(true, ret);
+}
+
+/**
+ * @tc.name  : TEST_SetFastConsumeMode_01
+ * @tc.number: 001
+ * @tc.desc  : SetFastConsumeMode toggles the flag and IsFastConsumeMode reflects it; repeated set is idempotent
+ */
+HWTEST_F(SampleQueueControllerUnitTest, TEST_SetFastConsumeMode_01, TestSize.Level1)
+{
+    EXPECT_FALSE(sampleQueueController_->IsFastConsumeMode());
+    sampleQueueController_->SetFastConsumeMode(true);
+    EXPECT_TRUE(sampleQueueController_->IsFastConsumeMode());
+    // Setting the same value again must not change the state.
+    sampleQueueController_->SetFastConsumeMode(true);
+    EXPECT_TRUE(sampleQueueController_->IsFastConsumeMode());
+    sampleQueueController_->SetFastConsumeMode(false);
+    EXPECT_FALSE(sampleQueueController_->IsFastConsumeMode());
+}
+
+/**
+ * @tc.name  : TEST_ShouldStartConsume_FastConsumeMode_01
+ * @tc.number: 001
+ * @tc.desc  : fast consume mode bypasses first-start water line and starts the consume task
+ */
+HWTEST_F(SampleQueueControllerUnitTest, TEST_ShouldStartConsume_FastConsumeMode_01, TestSize.Level1)
+{
+    constexpr int32_t trackId = 0;
+    // ShouldStartConsume takes const unique_ptr<Task>&: unique ownership kept by local, alias passed in.
+    auto task = std::make_unique<Task>("sqConsumer", "0", TaskType::DECODER);
+    std::unique_ptr<Task> &taskPtr = task;
+    auto sampleQueue = MakeInitedQueue();
+
+    // Empty queue, no preroll, no first frame yet: water line not reached, cannot start.
+    EXPECT_FALSE(sampleQueueController_->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
+    // Fast consume mode on: start decision ignores the empty water line.
+    sampleQueueController_->SetFastConsumeMode(true);
+    EXPECT_TRUE(sampleQueueController_->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
+    EXPECT_TRUE(task->IsTaskRunning());
+    // Preroll alone must also start consuming.
+    sampleQueueController_->SetFastConsumeMode(false);
+    task->Stop();
+    EXPECT_FALSE(task->IsTaskRunning());
+    EXPECT_TRUE(sampleQueueController_->ShouldStartConsume(trackId, sampleQueue, taskPtr, true));
+    task->Stop();
+}
+
+/**
+ * @tc.name  : TEST_ShouldStartConsume_NullArgs_01
+ * @tc.number: 001
+ * @tc.desc  : null sampleQueue/task keeps ShouldStartConsume/ShouldStartProduce/ShouldStopProduce safe
+ */
+HWTEST_F(SampleQueueControllerUnitTest, TEST_ShouldStartConsume_NullArgs_01, TestSize.Level1)
+{
+    constexpr int32_t trackId = 0;
+    std::unique_ptr<Task> task = std::make_unique<Task>("sqConsumer", "0", TaskType::DECODER);
+    auto sampleQueue = MakeInitedQueue();
+    sampleQueueController_->SetFastConsumeMode(true);
+    EXPECT_FALSE(sampleQueueController_->ShouldStartConsume(trackId, nullptr, task, false));
+    EXPECT_FALSE(sampleQueueController_->ShouldStartConsume(trackId, sampleQueue, std::unique_ptr<Task>(), false));
+    EXPECT_FALSE(sampleQueueController_->ShouldStartProduce(trackId, nullptr, task));
+    EXPECT_FALSE(sampleQueueController_->ShouldStopProduce(trackId, nullptr, task));
+    // Fast mode must not bypass the null checks above; reset after case.
+    sampleQueueController_->SetFastConsumeMode(false);
+    task->Stop();
+}
+
+/**
+ * @tc.name  : TEST_NeedStopConsume_FastConsumeMode_01
+ * @tc.number: 001
+ * @tc.desc  : fast consume mode disables NeedStopConsume regardless of queue emptiness
+ */
+HWTEST_F(SampleQueueControllerUnitTest, TEST_NeedStopConsume_FastConsumeMode_01, TestSize.Level1)
+{
+    constexpr int32_t trackId = 0;
+    auto sampleQueue = MakeInitedQueue();
+
+    // Not in fast mode, empty queue: stop decision depends on cloud-fd backoff only.
+    EXPECT_FALSE(sampleQueueController_->NeedStopConsume(trackId, sampleQueue, true));
+    // Fast consume mode on: never request stop, even with an empty queue.
+    sampleQueueController_->SetFastConsumeMode(true);
+    EXPECT_FALSE(sampleQueueController_->NeedStopConsume(trackId, sampleQueue));
+    EXPECT_FALSE(sampleQueueController_->NeedStopConsume(trackId, sampleQueue, true));
+    sampleQueueController_->SetFastConsumeMode(false);
+    // null queue still guarded in normal mode.
+    EXPECT_FALSE(sampleQueueController_->NeedStopConsume(trackId, nullptr));
 }
 }
 }  // namespace OHOS::Media

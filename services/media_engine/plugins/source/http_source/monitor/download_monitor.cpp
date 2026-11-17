@@ -43,6 +43,7 @@ namespace {
     // Framework errors: no retry, no error report to App (internal handling)
     const std::set<int32_t> CLIENT_NOT_RETRY_ERROR_CODES = {
         992,
+        42, // CURLE_ABORTED_BY_CALLBACK: intentional abort (seek/stop), not a network error
     };
     // App errors: no retry, but must report error back to App
     const std::set<int32_t> APP_NOT_RETRY_ERROR_CODES = {

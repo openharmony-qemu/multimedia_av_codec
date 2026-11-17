@@ -725,6 +725,10 @@ bool HttpMediaDownloader::ChangeDownloadPos(bool isSeekHit)
         isNeedClean_.store(true);
         OSAL::SleepFor(TEN_MILLISECONDS);
         downloader->Pause();
+        if (cacheMediaBuffer_ != nullptr) {
+            cacheMediaBuffer_->Clear();
+            MEDIA_LOG_I("HTTP seek miss, clear cache buffer to free space");
+        }
         isNeedClean_.store(false);
     }
 

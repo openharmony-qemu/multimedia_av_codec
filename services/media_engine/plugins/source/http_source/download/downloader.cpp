@@ -918,6 +918,10 @@ void Downloader::HandleResponseCb(int32_t clientCode, int32_t serverCode, const 
             ", request queue size: " PUBLIC_LOG_U64, static_cast<int32_t>(ret),
             static_cast<int32_t>(clientCode), static_cast<int64_t>(requestQue_->Size()));
         HandleRetErrorCode();
+        if (isCancelling_.load()) {
+            MEDIA_LOG_I("Client request aborted by cancel, skip partial-download callback");
+            return;
+        }
         std::shared_ptr<Downloader> unused;
         currentRequest_->statusCallback_(DownloadStatus::PARTTAL_DOWNLOAD, unused, currentRequest_);
     }
