@@ -10929,6 +10929,93 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SparseCheckpointAndDense
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_LongStreamSparseOverSampleLimit_001
+ * @tc.desc: A long stream (single STTS run above the 4M table sample cap) is accepted via the sparse
+ *           cursor without materializing the dense index, aligned with FFmpeg mov_build_index()
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LongStreamSparseOverSampleLimit_001, TestSize.Level1)
+{
+    constexpr uint32_t longSampleCount = 5 * 1024 * 1024 + 1024;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareSparseSampleHelper(helper, longSampleCount);
+    EXPECT_EQ(helper.GetSampleCount(), static_cast<size_t>(longSampleCount));
+    EXPECT_FALSE(helper.IsSampleIndexEmpty());
+    EXPECT_EQ(helper.GetSampleIndexState(), Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::UNBUILT);
+
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
+    ASSERT_EQ(helper.GetSampleIndexView(0, view), Status::OK);
+    EXPECT_EQ(view.pos, 100);
+    EXPECT_TRUE((view.flag & Plugins::MPEG4::Sample::SampleFlag::SYNC_FRAME) != 0);
+    ASSERT_EQ(helper.GetSampleIndexView(2048, view), Status::OK);
+    EXPECT_EQ(view.dts, static_cast<int64_t>(2048) * 10);
+    ASSERT_EQ(helper.GetSampleIndexView(longSampleCount - 1, view), Status::OK);
+    EXPECT_EQ(view.dts, static_cast<int64_t>(longSampleCount - 1) * 10);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_LongStreamDenseIndexGuarded_001
+ * @tc.desc: Materializing the dense index for a long stream fails gracefully (no allocation) and the
+ *           sparse cursor keeps serving samples afterwards
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LongStreamDenseIndexGuarded_001, TestSize.Level1)
+{
+    constexpr uint32_t longSampleCount = 5 * 1024 * 1024 + 1024;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareSparseSampleHelper(helper, longSampleCount);
+    EXPECT_NE(helper.EnsureDenseIndex(), Status::OK);
+    EXPECT_TRUE(helper.sampleIndexEntry_.empty());
+    EXPECT_EQ(helper.GetSampleCount(), static_cast<size_t>(longSampleCount));
+
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
+    ASSERT_EQ(helper.GetSampleIndexView(0, view), Status::OK);
+    EXPECT_EQ(view.pos, 100);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SttsSingleHugeCountRejected_001
+ * @tc.desc: A single STTS count beyond the FFmpeg-aligned total ceiling (UINT32_MAX / sizeof(entry))
+ *           is still rejected as invalid instead of being expanded into a huge index
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SttsSingleHugeCountRejected_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper.mimeType_ = Plugins::MimeType::AUDIO_AAC;
+    helper.sttsEntry_ = {{std::numeric_limits<uint32_t>::max(), 1024}};
+    helper.stscEntry_ = {{0, 1, 1}};
+    helper.sampleSizes_ = {1};
+    helper.sampleSizeCount_ = 1;
+    helper.chunkOffsets_ = {0};
+    EXPECT_NE(helper.FinalizeSampleTables(), Status::OK);
+    EXPECT_TRUE(helper.IsSampleIndexEmpty());
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SampleDescriptionPositionsBounded_001
+ * @tc.desc: Per-sample sample-description positions stay bounded (cleared) for a long stream with
+ *           multiple sample descriptions and unsorted chunk offsets, instead of growing to gigabytes
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleDescriptionPositionsBounded_001, TestSize.Level1)
+{
+    constexpr uint32_t longSampleCount = 5 * 1024 * 1024 + 1024;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.mimeType_ = Plugins::MimeType::VIDEO_AVC;
+    helper.sttsEntry_ = {{longSampleCount, 10}};
+    helper.stscEntry_ = {{0, longSampleCount, 1}, {1, 1, 2}};
+    helper.sampleSizes_ = {1};
+    helper.hasDefaultStszSize_ = true;
+    helper.sampleSizeCount_ = longSampleCount;
+    helper.chunkOffsets_ = {100, 50};
+    EXPECT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    EXPECT_TRUE(helper.sampleDescriptionPositions_.empty());
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_SampleIndexCttsRleConsume_001
  * @tc.desc: Verify CTTS RLE consumption transitions and compact index duration overflow checks
  * @tc.type: FUNC

@@ -1261,6 +1261,12 @@ void MPEG4SampleHelper::BuildSampleDescriptionPositions()
                 sampleDescriptionPositions_.clear();
                 return;
             }
+            // One position entry is stored per sample; keep the vector bounded to the pre-existing
+            // sample-table envelope (4M) so a long stream cannot allocate gigabytes here.
+            if (sampleDescriptionPositions_.size() >= MAX_TIMING_TABLE_SAMPLE_COUNT) {
+                sampleDescriptionPositions_.clear();
+                return;
+            }
             sampleDescriptionPositions_.push_back({samplePosition, entry.id});
             if (__builtin_add_overflow(samplePosition, static_cast<int64_t>(sampleSizes_[sizeIndex]),
                 &samplePosition)) {
@@ -1699,6 +1705,10 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
+    // Long streams use the sparse cursor (no per-sample materialization); materializing a dense index is
+    // bounded here so an oversized sample table cannot allocate the whole sampleIndexEntry_ vector.
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_TIMING_TABLE_SAMPLE_COUNT, Status::ERROR_INVALID_DATA,
+        "Sample count exceeds dense index limit");
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
         FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,

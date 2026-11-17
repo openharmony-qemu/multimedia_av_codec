@@ -35,8 +35,13 @@ constexpr uint32_t TRUN_HEADER_SIZE = 8; // version/flags + sample_count
 constexpr uint64_t MAX_TRUN_PAYLOAD_BYTES = 8 + static_cast<uint64_t>(MAX_TRUN_SAMPLES) * 16; // 16B per sample
 constexpr uint32_t MAX_TIMING_TABLE_ENTRY_COUNT = 4 * 1024 * 1024;
 constexpr uint32_t MAX_TIMING_TABLE_SAMPLE_COUNT = 4 * 1024 * 1024;
+// Per-table row counts stay conservatively bounded (4M), while the total media sample ceiling follows
+// FFmpeg mov_build_index() (UINT_MAX / sizeof(AVIndexEntry)) so long streams, e.g. a 32-hour AAC track
+// with a single 5.4M-sample STTS run, are accepted instead of being rejected as invalid data.
+constexpr uint32_t MAX_TOTAL_SAMPLE_COUNT =
+    static_cast<uint32_t>(std::numeric_limits<uint32_t>::max() / sizeof(MPEG4SampleHelper::SampleIndexEntry));
 constexpr uint32_t MAX_SAMPLE_TABLE_ENTRY_COUNT = MAX_TIMING_TABLE_SAMPLE_COUNT;
-constexpr uint32_t MAX_SAMPLE_TABLE_SAMPLES = MAX_TIMING_TABLE_SAMPLE_COUNT;
+constexpr uint32_t MAX_SAMPLE_TABLE_SAMPLES = MAX_TOTAL_SAMPLE_COUNT;
 constexpr int64_t NEXT_FRAME = 1;
 constexpr int64_t PREVIOUS_FRAME = 0;
 constexpr int64_t MAX_SAMPLES_PER_FRAME = 1024;
@@ -1644,8 +1649,8 @@ Status MPEG4SampleHelper::ValidateAndCountSttsSamples(uint32_t& sampleCount) con
     sampleCount = 0;
     for (const auto& entry : sttsEntry_) {
         uint32_t temp = 0;
-        if (entry.count == 0 || entry.count > MAX_TIMING_TABLE_SAMPLE_COUNT ||
-            __builtin_add_overflow(sampleCount, entry.count, &temp) || temp > MAX_TIMING_TABLE_SAMPLE_COUNT) {
+        if (entry.count == 0 || entry.count > MAX_TOTAL_SAMPLE_COUNT ||
+            __builtin_add_overflow(sampleCount, entry.count, &temp) || temp > MAX_TOTAL_SAMPLE_COUNT) {
             MEDIA_LOG_E("STTS count overflow: current=" PUBLIC_LOG_U32 ", add="
                 PUBLIC_LOG_U32, sampleCount, entry.count);
             return Status::ERROR_INVALID_DATA;
@@ -1661,8 +1666,8 @@ Status MPEG4SampleHelper::ValidateCttsEntries(uint32_t sttsSampleCount) const
     uint32_t cttsSampleCount = 0;
     for (const auto& entry : cttsEntry_) {
         uint32_t temp = 0;
-        if (entry.count == 0 || entry.count > MAX_TIMING_TABLE_SAMPLE_COUNT ||
-            __builtin_add_overflow(cttsSampleCount, entry.count, &temp) || temp > MAX_TIMING_TABLE_SAMPLE_COUNT) {
+        if (entry.count == 0 || entry.count > MAX_TOTAL_SAMPLE_COUNT ||
+            __builtin_add_overflow(cttsSampleCount, entry.count, &temp) || temp > MAX_TOTAL_SAMPLE_COUNT) {
             MEDIA_LOG_E("CTTS count overflow: current=" PUBLIC_LOG_U32 ", add="
                 PUBLIC_LOG_U32, cttsSampleCount, entry.count);
             return Status::ERROR_INVALID_DATA;
@@ -2219,8 +2224,8 @@ uint32_t MPEG4SampleHelper::CalculateSampleCount()
     uint32_t sampleCount = 0;
     for (const auto& entry : sttsEntry_) {
         uint32_t temp = 0;
-        FALSE_RETURN_V_MSG_E(entry.count > 0 && entry.count <= MAX_TIMING_TABLE_SAMPLE_COUNT &&
-            !__builtin_add_overflow(sampleCount, entry.count, &temp) && temp <= MAX_TIMING_TABLE_SAMPLE_COUNT,
+        FALSE_RETURN_V_MSG_E(entry.count > 0 && entry.count <= MAX_TOTAL_SAMPLE_COUNT &&
+            !__builtin_add_overflow(sampleCount, entry.count, &temp) && temp <= MAX_TOTAL_SAMPLE_COUNT,
             0, "sampleCount overflow");
         sampleCount = temp;
     }
