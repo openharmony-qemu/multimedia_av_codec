@@ -2307,6 +2307,7 @@ void MPEG4DemuxerPlugin::ResetParam()
     streamParsers_.reset();
     streamParserInited_ = false;
     dataSource_.reset();
+    readCache_->Invalidate();
     dataReader_.reset();
     userformat_.reset();
     firstFrameMap_.clear();
@@ -2361,6 +2362,7 @@ Status MPEG4DemuxerPlugin::Flush()
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
     MEDIA_LOG_I("In");
     ReleaseReadLoop();
+    readCache_->Invalidate();
     {
         std::lock_guard<std::mutex> configLock(readConfigMutex_);
         InvalidateTrackCachesLocked(false, false);
@@ -2441,6 +2443,7 @@ Status MPEG4DemuxerPlugin::SetDataSource(const std::shared_ptr<DataSource>& sour
 
     seekable_ = source->IsDash() ? Seekable::UNSEEKABLE : source->GetSeekable();
     dataSource_ = source;
+    readCache_->SetDataSource(source);
     demuxerMode_ = Plugins::DemuxerMode::FULL_PARSE;
     if (configs != nullptr && configs->Get<Tag::MEDIA_DEMUXER_MODE>(demuxerMode_)) {
         MEDIA_LOG_I("DemuxerMode: " PUBLIC_LOG_U32, static_cast<uint32_t>(demuxerMode_));
@@ -4099,6 +4102,7 @@ Status MPEG4DemuxerPlugin::DoSeekInternal(int32_t trackIndex, int64_t seekTime, 
     if (ret == Status::OK) {
         track->currentSampleIndex = sampleContext.sampleIndex;
         track->currentSamplePos = 0;
+        readCache_->Invalidate();
     }
     return ret;
 }
@@ -5375,7 +5379,12 @@ Status MPEG4DemuxerPlugin::ConvertSampleToAnnexb(std::shared_ptr<MPEG4Sample> ds
             std::unique_ptr<uint8_t[]> newData = std::make_unique<uint8_t[]>(srcSample->size);
             FALSE_RETURN_V_MSG_E(memcpy_s(newData.get(), srcSample->size, dataPtr, srcSample->size) == EOK,
                 Status::ERROR_UNKNOWN, "Copy annexb data failed");
+            if (srcSample->dataPooled && srcSample->data != nullptr) {
+                Mpeg4SampleBufferPool::Recycle(srcSample->data.release(), srcSample->dataCapacity);
+            }
             srcSample->data = std::move(newData);
+            srcSample->dataPooled = false;
+            srcSample->dataCapacity = 0;
         }
     }
     dstMpeg4Sample->isAnnexb = true;

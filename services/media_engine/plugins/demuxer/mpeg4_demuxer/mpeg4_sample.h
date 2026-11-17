@@ -22,6 +22,7 @@
 #include <mutex>
 #include <vector>
 #include "common/status.h"
+#include "mpeg4_sample_pool.h"
 
 namespace OHOS {
 namespace Media {
@@ -44,6 +45,23 @@ struct Sample {
     int32_t size;
     std::vector<uint8_t> skipSamplesInfo;
     std::unique_ptr<uint8_t[]> data;
+    // Capacity of the pooled buffer backing 'data' (0 when 'data' is not pool-owned).
+    // When the Sample is destroyed the buffer is returned to the pool for reuse
+    // instead of being freed, eliminating a per-frame heap allocation.
+    size_t dataCapacity = 0;
+    bool dataPooled = false;
+
+    Sample() = default;
+    Sample(const Sample&) = delete;
+    Sample& operator=(const Sample&) = delete;
+    Sample(Sample&&) = default;
+    Sample& operator=(Sample&&) = default;
+    ~Sample()
+    {
+        if (dataPooled && data != nullptr) {
+            Mpeg4SampleBufferPool::Recycle(data.release(), dataCapacity);
+        }
+    }
 };
 
 struct MPEG4Sample {
