@@ -360,7 +360,7 @@ void CodecServer::ReportResolutionInfo(const Format &config)
             statisticsMeta.SetData(EventInfoExtentedKey::HEIGHT.data(), height);
         }
     }
-    
+
     CHECK_AND_RETURN_LOG_WITH_TAG(width > 0 && height > 0,
         "Invalid resolution: width %{public}d, height %{public}d", width, height);
 
@@ -515,13 +515,13 @@ int32_t CodecServer::Stop()
                                       AVCS_ERR_INVALID_STATE, "In invalid state, %{public}s",
                                       GetStatusDescription(status_).data());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecBase_ != nullptr, AVCS_ERR_NO_MEMORY, "Codecbase is nullptr");
-    
+
     auto temporal = std::atomic_load(&temporalScalability_);
     if (temporal != nullptr && inputParamTask_ != nullptr) {
         temporal->SetBlockQueueActive();
         inputParamTask_->Stop();
     }
-    
+
     int32_t retPostProcessing = StopPostProcessing();
     int32_t retCodec = codecBase_->Stop();
     CodecStopEventWrite(caller_.pid, caller_.uid, instanceId_);
@@ -748,9 +748,8 @@ int32_t CodecServer::SetOutputSurface(sptr<Surface> surface)
     } else {
         ret = codecBase_->SetOutputSurface(surface);
     }
-    // Invalidate callbacks that started before/during the switch without discarding
-    // surviving source-object bindings. A failed switch closes export conservatively.
-    InvalidateDecodedOutputs(ret != AVCS_ERR_OK, false);
+    // Invalidate callbacks started before/during the switch without discarding surviving source-object bindings.
+    InvalidateDecodedOutputs(ret != AVCS_ERR_OK, false); // A failed switch closes export conservatively.
     surfaceId_ = surface->GetUniqueId();
     isSurfaceMode_ = (ret == AVCS_ERR_OK);
 #ifdef EMULATOR_ENABLED
@@ -965,7 +964,6 @@ void CodecServer::CacheDecodedOutput(uint32_t index, const std::shared_ptr<AVBuf
 
 int32_t CodecServer::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
 {
-    buffer.reset();
     std::shared_lock<std::shared_mutex> freeLock(freeMutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(!isFree_, AVCS_ERR_INVALID_STATE, "Output is closing");
     std::shared_lock<std::shared_mutex> stateLock(mutex_);
@@ -978,11 +976,9 @@ int32_t CodecServer::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> 
     std::lock_guard<std::mutex> lock(decodedOutputMutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(decodedOutputPublishing_, AVCS_ERR_INVALID_STATE, "Output is closing");
     auto it = decodedOutputFrames_.find(index);
-    CHECK_AND_RETURN_RET_LOG_WITH_TAG(it != decodedOutputFrames_.end(), AVCS_ERR_INVALID_VAL,
-        "Output is not outstanding");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(it != decodedOutputFrames_.end(), AVCS_ERR_INVALID_VAL, "Output is not ready");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(it->second != nullptr, AVCS_ERR_UNSUPPORT, "No exported image");
-    // Protect cached metadata from modification by direct in-process callers too.
-    buffer = CreateDecodedSnapshot(it->second, it->second->memory_->GetSurfaceBuffer());
+    buffer = CreateDecodedSnapshot(it->second, it->second->memory_->GetSurfaceBuffer()); // Protect cached metadata
     return buffer != nullptr ? AVCS_ERR_OK : AVCS_ERR_NO_MEMORY;
 }
 
@@ -1501,7 +1497,7 @@ void CodecServer::OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &
     CHECK_AND_RETURN_LOG(videoCb_ != nullptr, "videoCb_ is nullptr!");
     videoCb_->OnOutputBufferBinded(bufferMap);
 }
- 
+
 void CodecServer::OnOutputBufferUnbinded()
 {
     InvalidateDecodedOutputs(false, true);
@@ -2162,7 +2158,7 @@ void CodecServer::HandleOutputBufferAvailability(uint32_t index, std::shared_ptr
     }
     videoCb_->OnOutputBufferAvailable(index, buffer);
 }
- 
+
 void CodecServer::ReleaseBuffer()
 {
     AVCODEC_LOGI_WITH_TAG("CodecServer::ReleaseBuffer");

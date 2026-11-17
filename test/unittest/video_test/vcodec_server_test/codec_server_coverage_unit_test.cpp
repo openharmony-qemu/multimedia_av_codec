@@ -1439,14 +1439,14 @@ HWTEST_F(CodecServerUnitTest, ReleaseBuffer_Test_007, TestSize.Level1)
     server_->isLocalReleaseMode_ = true;
     server_->isReleaseFree_.store(false);
     server_->lastBufferPts_.store(100);
-    
+
     for (uint32_t i = 0; i < 3; i++) {
         std::shared_ptr<AVBuffer> buffer = AVBuffer::CreateAVBuffer();
         EXPECT_NE(buffer, nullptr);
         buffer->pts_ = 200 + i * 100;
         server_->indexs_.push_back(std::make_pair(i, buffer));
     }
-    
+
     EXPECT_CALL(*codecBaseMock_, RenderOutputBuffer).Times(3).WillRepeatedly(Return(AVCS_ERR_OK));
     std::thread notifyThread([this]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1470,20 +1470,20 @@ HWTEST_F(CodecServerUnitTest, ReleaseBuffer_Test_008, TestSize.Level1)
     server_->lastBufferPts_.store(100);
     auto mock = std::make_shared<MediaCodecCallbackMock>();
     server_->videoCb_ = mock;
-    
+
     std::shared_ptr<AVBuffer> buffer1 = AVBuffer::CreateAVBuffer();
     EXPECT_NE(buffer1, nullptr);
     buffer1->pts_ = 200;
     server_->indexs_.push_back(std::make_pair(1, buffer1));
-    
+
     std::shared_ptr<AVBuffer> buffer2 = AVBuffer::CreateAVBuffer();
     EXPECT_NE(buffer2, nullptr);
     buffer2->flag_ = BUFFER_IS_EOS;
     server_->indexs_.push_back(std::make_pair(2, buffer2));
-    
+
     EXPECT_CALL(*codecBaseMock_, RenderOutputBuffer(1)).Times(1).WillOnce(Return(AVCS_ERR_OK));
     EXPECT_CALL(*mock, OnOutputBufferAvailable(2, buffer2)).Times(1);
-    
+
     std::thread notifyThread([this]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         server_->isReleaseFree_.store(true);
@@ -2107,7 +2107,7 @@ HWTEST_F(CodecServerUnitTest, CodecServer_SetParameter_LowPower_008, TestSize.Le
     format1.PutIntValue(Media::Tag::VIDEO_ENCODER_WITH_LOWPOWER_CAMERA, 0);
     server_->SetParameter(format1);
     EXPECT_EQ(server_->oldcodecLowpower_, 0);
-    
+
     // Second: set lowPower=0 again → ternary result=0, oldcodecLowpower_(0) == lowPower(0) → else: lowPower=-1
     Format format2;
     format2.PutIntValue(Media::Tag::VIDEO_ENCODER_WITH_LOWPOWER_CAMERA, 0);
@@ -2184,7 +2184,9 @@ namespace {
 sptr<SurfaceBuffer> CreateRetainedFrameSurface()
 {
     auto surface = SurfaceBuffer::Create();
-    if (surface == nullptr) return nullptr;
+    if (surface == nullptr) {
+        return nullptr;
+    }
     BufferRequestConfig config = { .width = 64, .height = 64, .strideAlignment = 8,
         .format = GRAPHIC_PIXEL_FMT_YCBCR_420_SP,
         .usage = BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA, .timeout = 0 };
@@ -2449,8 +2451,8 @@ HWTEST_F(CodecServerUnitTest, RetainedFrame_FormatChangeKeepsBindingButUnbindCle
 
 HWTEST_F(CodecServerUnitTest, RetainedFrame_UnauthorizedIpcDoesNotReadIndex, TestSize.Level1)
 {
-    constexpr int32_t MEDIA_SERVICE_UID = 1013;
-    if (IPCSkeleton::GetCallingUid() == MEDIA_SERVICE_UID) {
+    constexpr int32_t mediaServiceUid = 1013;
+    if (IPCSkeleton::GetCallingUid() == mediaServiceUid) {
         GTEST_SKIP() << "Unauthorized IPC test requires a non-media_service caller";
     }
     sptr<CodecServiceStub> stub = new CodecServiceStub();

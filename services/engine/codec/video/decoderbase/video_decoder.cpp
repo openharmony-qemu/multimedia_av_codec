@@ -1064,9 +1064,7 @@ void VideoDecoder::FramePostProcess(const std::shared_ptr<CodecBuffer> &frameBuf
                 auto surface = frameBuffer->sMemory->PeekSurfaceBuffer();
                 // AVMemory's factory is private; AVBuffer is its public construction path.
                 auto wrapper = surface != nullptr ? AVBuffer::CreateAVBuffer(surface) : nullptr;
-                if (wrapper != nullptr) {
-                    outAVBuffer4Surface_[index]->memory_ = wrapper->memory_;
-                }
+                outAVBuffer4Surface_[index]->memory_ = wrapper != nullptr ? wrapper->memory_ : nullptr;
             }
         }
         callback_->OnOutputBufferAvailable(index, sInfo_.surface ?
