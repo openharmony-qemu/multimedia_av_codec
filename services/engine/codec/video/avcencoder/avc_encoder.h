@@ -212,6 +212,8 @@ private:
     void StopThread();
     void ReleaseResource();
     void SendFrame();
+    void EncodeOneFrame(uint32_t index, std::shared_ptr<FBuffer> &inputBuffer,
+        std::shared_ptr<AVBuffer> &inputAVBuffer);
     int32_t AllocateInputBuffer(int32_t bufferCnt, int32_t inBufferSize);
     int32_t AllocateOutputBuffer(int32_t bufferCnt, int32_t outBufferSize);
 
