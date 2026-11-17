@@ -153,7 +153,8 @@ private:
 
     std::atomic<bool> isInterruptNeeded_{false};
     bool isAutoSelectBitrate_ {false};
-    bool downloadErrorState_ {false};
+    std::atomic<bool> downloadErrorState_ {false};
+    std::atomic<bool> downloadErrorHandled_ {false};
     int64_t breakpoint_ {0};
     DashMpdBitrateParam bitrateParam_;
     DashMpdTrackParam trackParam_;
