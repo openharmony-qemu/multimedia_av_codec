@@ -19,6 +19,7 @@
 #include "gtest/gtest.h"
 #ifdef CODECLIST_CAPI_UNIT_TEST
 #include "native_avmagic.h"
+#include "native_avcodec_videodecoder.h"
 #endif
 
 #include <iostream>
