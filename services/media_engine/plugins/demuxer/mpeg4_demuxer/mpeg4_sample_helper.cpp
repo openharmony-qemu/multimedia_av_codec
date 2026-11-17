@@ -188,12 +188,8 @@ struct MPEG4SampleHelper::TfhdOptionalUint32Field {
 Status ConvertTimeScaleRoundNearest(int64_t multiplicand, int64_t multiplier, int64_t timeScale, int64_t* result)
 {
     int64_t scaled = 0;
-    if (result == nullptr || timeScale <= 0) {
-        return Status::ERROR_INVALID_DATA;
-    }
-    if (__builtin_mul_overflow(multiplicand, multiplier, &scaled)) {
-        return Status::ERROR_INVALID_DATA;
-    }
+    FALSE_RETURN_V_NOLOG(result != nullptr && timeScale > 0, Status::ERROR_INVALID_DATA);
+    FALSE_RETURN_V_NOLOG(!__builtin_mul_overflow(multiplicand, multiplier, &scaled), Status::ERROR_INVALID_DATA);
     int64_t quotient = scaled / timeScale;
     int64_t remainder = scaled % timeScale;
     int64_t halfTimeScale = timeScale / 2;
@@ -202,9 +198,7 @@ Status ConvertTimeScaleRoundNearest(int64_t multiplicand, int64_t multiplier, in
         FALSE_RETURN_V_NOLOG(quotient != std::numeric_limits<int64_t>::max(), Status::ERROR_INVALID_DATA);
         ++quotient;
     } else if (remainder < 0 && -remainder >= roundThreshold) {
-        if (quotient == std::numeric_limits<int64_t>::min()) {
-            return Status::ERROR_INVALID_DATA;
-        }
+        FALSE_RETURN_V_NOLOG(quotient != std::numeric_limits<int64_t>::min(), Status::ERROR_INVALID_DATA);
         --quotient;
     }
     *result = quotient;
@@ -346,18 +340,16 @@ Status MPEG4SampleHelper::CheckSyncSampleByPts(
         currentIndex = FindPrevSyncByPts(inputPts, currentIndex - 1);
         if (currentIndex < 0) {
             currentIndex = stssEntry_.empty() ? 0 : stssEntry_[0].index;
-            if (inputPts < entry[currentIndex].GetPts() && isBaseTrack) {
-                return Status::ERROR_INVALID_PARAMETER;
-            }
+            FALSE_RETURN_V_NOLOG(
+                inputPts >= entry[currentIndex].GetPts() || !isBaseTrack, Status::ERROR_INVALID_PARAMETER);
         }
         return Status::OK;
     }
 
     if (flag == SeekMode::SEEK_NEXT_SYNC) {
         currentIndex = FindNextSyncByPts(inputPts, currentIndex);
-        if (currentIndex == static_cast<int64_t>(entry.size()) && isBaseTrack) {
-            return Status::ERROR_INVALID_PARAMETER;
-        }
+        FALSE_RETURN_V_NOLOG(
+            currentIndex != static_cast<int64_t>(entry.size()) || !isBaseTrack, Status::ERROR_INVALID_PARAMETER);
         return Status::OK;
     }
 
@@ -810,10 +802,7 @@ Status MPEG4SampleHelper::SetCompositionTimeToSampleParams(int64_t dataOffset, s
     FALSE_RETURN_V_MSG_E(numCttsEntries <= MAX_TIMING_TABLE_ENTRY_COUNT, Status::ERROR_INVALID_DATA,
         "Invalid ctts entry count");
     currentOffset += sizeof(header);
-
-    if ((dataSize - sizeof(header)) / sizeof(CttsEntry) < numCttsEntries) {
-        return Status::ERROR_UNKNOWN;
-    }
+    FALSE_RETURN_V_NOLOG((dataSize - sizeof(header)) / sizeof(CttsEntry) >= numCttsEntries, Status::ERROR_UNKNOWN);
 
     size_t size = numCttsEntries * sizeof(CttsEntry);
     auto data = std::make_unique<uint8_t[]>(size);
@@ -857,9 +846,7 @@ Status MPEG4SampleHelper::SetSyncSampleParams(int64_t dataOffset, size_t dataSiz
     uint8_t header[8];
     auto ret = dataReader_->ReadUintData(currentOffset, header, sizeof(header));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read header failed");
-    if (GetU32Value(header, sizeof(header))) {
-        return Status::ERROR_INVALID_DATA;
-    }
+    FALSE_RETURN_V_NOLOG(!GetU32Value(header, sizeof(header)), Status::ERROR_INVALID_DATA);
 
     uint32_t numSyncs = GetU32Value(&header[4]);
     FALSE_RETURN_V_MSG_E(numSyncs <= MAX_SAMPLE_TABLE_ENTRY_COUNT, Status::ERROR_INVALID_DATA,
@@ -995,12 +982,7 @@ Status MPEG4SampleHelper::SetSampleSizeParams(uint32_t atomType, int64_t dataOff
     uint32_t numSampleSizes = GetU32Value(entryBuffer, sizeof(entryBuffer));
     sampleSizeCount_ = numSampleSizes;
     currentOffset += sizeof(uint32_t);
-    if (!numSampleSizes) {
-        return Status::OK;
-    }
-    if (hasDefaultStszSize_) {
-        return Status::OK;
-    }
+    FALSE_RETURN_V_NOLOG(numSampleSizes && !hasDefaultStszSize_, Status::OK);
 
     constexpr uint32_t inputBufferPaddingSize = 64;
     constexpr uint32_t maxSampleSizeDataBits = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) -
@@ -2123,16 +2105,15 @@ Status MPEG4SampleHelper::AppendEditListSamples(EditListBuildContext& buildCtx,
 
 void MPEG4SampleHelper::FinalizeAppliedEditList(EditListBuildContext& buildCtx)
 {
-    if (buildCtx.minCorrectedPts >= 0 &&
-        !__builtin_sub_overflow(buildCtx.minCorrectedPts, buildCtx.emptyEditsDuration, &buildCtx.minCorrectedPts)) {
-        bool isVideoLike = trackType_ == VIDEO_TYPE ||
-            (trackType_ == AUXILIARY_TYPE && IsVideoMimeType(mimeType_));
-        if (isVideoLike && buildCtx.minCorrectedPts > 0) {
-            for (auto& entry : buildCtx.newEntries) {
-                int64_t shiftedDts = 0;
-                if (!__builtin_sub_overflow(entry.dts, buildCtx.minCorrectedPts, &shiftedDts)) {
-                    entry.dts = shiftedDts;
-                }
+    bool isVideoLike = trackType_ == VIDEO_TYPE ||
+        (trackType_ == AUXILIARY_TYPE && IsVideoMimeType(mimeType_));
+    if (buildCtx.minCorrectedPts >= 0 && isVideoLike &&
+        !__builtin_sub_overflow(buildCtx.minCorrectedPts, buildCtx.emptyEditsDuration, &buildCtx.minCorrectedPts) &&
+        buildCtx.minCorrectedPts > 0) {
+        for (auto& entry : buildCtx.newEntries) {
+            int64_t shiftedDts = 0;
+            if (!__builtin_sub_overflow(entry.dts, buildCtx.minCorrectedPts, &shiftedDts)) {
+                entry.dts = shiftedDts;
             }
         }
     }

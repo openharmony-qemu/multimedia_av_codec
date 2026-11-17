@@ -3814,42 +3814,37 @@ Status MPEG4DemuxerPlugin::DynamicBaseTrackSelect(int64_t seekTime, int64_t &max
         FALSE_RETURN_V_MSG_E(ConvertTimeScale(timeDelay, static_cast<int64_t>(trackTimeBase), 1000LL,
             &timeDelayToPts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
         int64_t seekTimeWithStart = seekTime;
-        if (editListApplied) {
-            FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(seekTime, track->elstInitEmptyEdit, &seekTimeWithStart),
-                Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
-        }
-        int64_t seekTimeToConvert = 0;
-        FALSE_RETURN_V_MSG_E(!__builtin_sub_overflow(seekTimeWithStart, timeDelay, &seekTimeToConvert),
+        FALSE_RETURN_V_MSG_E(!editListApplied ||
+            !__builtin_add_overflow(seekTime, track->elstInitEmptyEdit, &seekTimeWithStart),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
+        FALSE_RETURN_V_MSG_E(!__builtin_sub_overflow(seekTimeWithStart, timeDelay, &seekTimeWithStart),
             Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
         int64_t seekTimeToPts;
-        FALSE_RETURN_V_MSG_E(ConvertTimeScale(seekTimeToConvert, static_cast<int64_t>(trackTimeBase),
+        FALSE_RETURN_V_MSG_E(ConvertTimeScale(seekTimeWithStart, static_cast<int64_t>(trackTimeBase),
             1000LL, &seekTimeToPts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
-        if (!editListApplied) {
-            FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(seekTimeToPts, track->elstShiftStartTime, &seekTimeToPts),
-                Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
-        }
+        FALSE_RETURN_V_MSG_E(editListApplied ||
+            !__builtin_add_overflow(seekTimeToPts, track->elstShiftStartTime, &seekTimeToPts),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
 
         FALSE_RETURN_V_MSG_E(!track->sampleHelper->IsSampleIndexEmpty(), Status::ERROR_NULL_POINTER,
             "sampleIndexEntry_ is empty");
         int64_t firstPts = 0;
         FALSE_RETURN_V_MSG_E(track->sampleHelper->GetSamplePts(0, firstPts) == Status::OK,
             Status::ERROR_INVALID_DATA, "Get first sample pts failed");
-        int64_t lastPts = track->sampleHelper->lastPTS_;
-        if (seekTimeToPts >= firstPts && seekTimeToPts < lastPts) {
+        if (seekTimeToPts >= firstPts && seekTimeToPts < track->sampleHelper->lastPTS_) {
             DynamicBaseTrackState state {minPts, baseTrackTimeBase, baseTrackIsVideo, baseTrackIndex};
             Status ret = UpdateDynamicBaseTrack(track, currentTrackId, timeDelayToPts, state);
             FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Update dynamic base track failed");
         }
         int64_t lastPtsWithDelay = 0;
-        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(lastPts, timeDelayToPts, &lastPtsWithDelay),
+        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(track->sampleHelper->lastPTS_, timeDelayToPts,
+            &lastPtsWithDelay),
             Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
-        int64_t tempMaxPts = 0;
         FALSE_RETURN_V_MSG_E(ConvertTimeScale(lastPtsWithDelay, 1000LL, static_cast<int64_t>(trackTimeBase),
-            &tempMaxPts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
-        maxPts = std::max(maxPts, tempMaxPts);
+            &lastPtsWithDelay) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
+        maxPts = std::max(maxPts, lastPtsWithDelay);
     }
-    MEDIA_LOG_D("Selected track " PUBLIC_LOG_D32 " with smallest PTS:" PUBLIC_LOG_D64,
-        baseTrackIndex, minPts);
+    MEDIA_LOG_D("Selected track " PUBLIC_LOG_D32 " with smallest PTS:" PUBLIC_LOG_D64, baseTrackIndex, minPts);
     return Status::OK;
 }
 
