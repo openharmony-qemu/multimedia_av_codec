@@ -451,7 +451,7 @@ int32_t CodecServiceStub::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuf
 {
     buffer.reset();
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(IPCSkeleton::GetCallingUid() == UID_MEDIA_SERVICE,
-        AVCS_ERR_INVALID_OPERATION, "GetDecodedBuffer requires media_service");
+        AVCS_ERR_INVALID_OPERATION, "Not allowed to call GetDecodedBuffer");
     std::shared_lock<std::shared_mutex> lock(mutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->GetDecodedBuffer(index, buffer);
@@ -775,7 +775,7 @@ int32_t CodecServiceStub::GetDecodedBuffer(MessageParcel &data, MessageParcel &r
 {
     const auto uid = IPCSkeleton::GetCallingUid();
     if (uid != UID_MEDIA_SERVICE) {
-        AVCODEC_LOGE_WITH_TAG("GetDecodedBuffer requires media_service, caller uid %{public}d", uid);
+        AVCODEC_LOGE_WITH_TAG("Not allowed to call GetDecodedBuffer");
         CHECK_AND_RETURN_RET_LOG_WITH_TAG(reply.WriteInt32(AVCS_ERR_INVALID_OPERATION),
             AVCS_ERR_INVALID_OPERATION, "Write permission error failed");
         return AVCS_ERR_OK;

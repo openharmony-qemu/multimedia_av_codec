@@ -191,6 +191,7 @@ private:
     bool isLocalReleaseMode_ = false;
     std::shared_ptr<TaskThread> releaseBufferTask_{nullptr};
     void HandleOutputBufferAvailability(uint32_t index, std::shared_ptr<AVBuffer> buffer);
+    void InitDecodedOutputPublishing();
     void InvalidateDecodedOutputs(bool closePublication, bool clearBindings);
     static std::shared_ptr<AVBuffer> CreateDecodedSnapshot(const std::shared_ptr<AVBuffer> &attributes,
         const sptr<SurfaceBuffer> &surface);

@@ -464,14 +464,7 @@ int32_t CodecServer::Start()
     if (std::atomic_load(&temporalScalability_) != nullptr && isCreateSurface_ && !isSetParameterCb_) {
         StartInputParamTask();
     }
-    {
-        std::lock_guard<std::mutex> cacheLock(decodedOutputMutex_);
-        ++decodedOutputGeneration_;
-        decodedOutputFrames_.clear();
-        decodedOutputPublishing_ = codecType_ == AVCODEC_TYPE_VIDEO_DECODER && isSurfaceMode_ &&
-            !postProcessing_ && !isLocalReleaseMode_ && drmDecryptor_ == nullptr &&
-            codecName_.find(".secure") == std::string::npos;
-    }
+    InitDecodedOutputPublishing();
     int32_t ret = StartPostProcessing();
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Start post processing failed");
     ret = codecBase_->Start();
@@ -871,6 +864,16 @@ int32_t CodecServer::QueueInputParameter(uint32_t index)
 {
     (void)index;
     return AVCS_ERR_UNSUPPORT;
+}
+
+void CodecServer::InitDecodedOutputPublishing()
+{
+    std::lock_guard<std::mutex> cacheLock(decodedOutputMutex_);
+    ++decodedOutputGeneration_;
+    decodedOutputFrames_.clear();
+    decodedOutputPublishing_ = codecType_ == AVCODEC_TYPE_VIDEO_DECODER && isSurfaceMode_ &&
+        !postProcessing_ && !isLocalReleaseMode_ && drmDecryptor_ == nullptr &&
+        codecName_.find(".secure") == std::string::npos;
 }
 
 void CodecServer::InvalidateDecodedOutputs(bool closePublication, bool clearBindings)
