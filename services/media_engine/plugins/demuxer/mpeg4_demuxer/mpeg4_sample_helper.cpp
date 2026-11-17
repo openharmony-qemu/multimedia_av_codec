@@ -949,7 +949,7 @@ void MPEG4SampleHelper::ProcessHalfByteSampleSizes(const uint8_t* data, uint32_t
     uint8_t sampleSize = data[index];
     sampleSizes_.emplace_back(sampleSize >> 0x4);
     if (entryIndex + 1 < numSampleSizes) {
-        sampleSizes_.emplace_back(sampleSize - (sampleSize >> 0x4));
+        sampleSizes_.emplace_back(sampleSize & 0x0F);
         ++entryIndex;
     }
 }

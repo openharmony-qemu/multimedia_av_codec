@@ -134,7 +134,7 @@ constexpr uint64_t MIN_TRADITIONAL_METADATA_SIZE = 4;
 constexpr uint64_t MIN_LOCI_SIZE = 20;
 constexpr uint64_t MIN_CLLI_SIZE = 4;
 constexpr uint64_t MIN_MDCV_SIZE = 24;
-constexpr uint64_t MIN_TENC_SIZE = 20;
+constexpr uint64_t MIN_TENC_SIZE = 24;
 constexpr uint64_t MIN_PSSH_SIZE = 20;
 constexpr uint64_t MIN_SENC_SIZE = 8;
 constexpr uint64_t MIN_SAIZ_SIZE = 8;
@@ -5654,7 +5654,7 @@ Status MPEG4AtomParser::ReadSaioOffsetEntries(int64_t dataOffset, uint8_t versio
                 static_cast<int64_t>(GetU64Value(offsetData, sizeof(offsetData))) + baseOffset);
         }
         currentTrack_->drmInfo.auxiliaryOffsets[i] = newAuxiliaryOffsets;
-        if (__builtin_sub_overflow(dataOffset, static_cast<int64_t>(offsetSize), &newDataOffset)) {
+        if (__builtin_add_overflow(dataOffset, static_cast<int64_t>(offsetSize), &newDataOffset)) {
             MEDIA_LOG_E("ReadSaioOffsetEntries dataOffset overflow");
             continue;
         }
@@ -5781,8 +5781,7 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
                 channelSets = 0;
                 break;
             }
-            uint64_t tempChannelSets = static_cast<uint64_t>(channelSets);
-            channelSets = static_cast<int64_t>(tempChannelSets | tempChannelSets);
+            channelSets = channelSets | channelSet;
         }
     }
     channelLayoutMask = layoutTag == 0 ? (channelSets ? channelSets : 0) : GetChannelLayoutByBitmap(layoutTag, bitmap);
@@ -7455,12 +7454,15 @@ double MPEG4AtomParser::CalculateDuration(std::shared_ptr<Track> track, bool isR
     // The edit-list empty duration is still exposed as start_time, but must not be added again to duration.
     int64_t totalDuration = baseDuration;
     if (!hasSidxBox_ || track->sidxDuration <= 0) {
-        totalDuration += track->elstInitEmptyEdit;
+        int64_t totalDurationWithEmptyEdit = 0;
+        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(totalDuration, track->elstInitEmptyEdit,
+            &totalDurationWithEmptyEdit), 0.0, "Add overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]",
+            totalDuration, track->elstInitEmptyEdit);
+        totalDuration = totalDurationWithEmptyEdit;
     }
     int64_t durationUs = 0;
-    if (__builtin_mul_overflow(totalDuration, S_TO_US, &durationUs)) {
-        MEDIA_LOG_E("Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", totalDuration, S_TO_US);
-    }
+    FALSE_RETURN_V_MSG_E(!(__builtin_mul_overflow(totalDuration, S_TO_US, &durationUs)), 0.0,
+        "Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", totalDuration, S_TO_US);
     double duration = static_cast<double>(durationUs) / timeScale;
     duration = (hasMoofBox_ && ctsTail > 0) ? std::floor(duration) : std::round(duration);
     if (!isRawFile && !hasMoofBox_) {

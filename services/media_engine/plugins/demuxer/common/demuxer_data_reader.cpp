@@ -132,7 +132,7 @@ Status DemuxerDataReader::FillReadCache(int64_t offset)
     bool hasProgress = false;
     MediaAVCodec::AVCodecTrace trace("AVReadPacket_ReadAt");
     while (ret == Status::ERROR_AGAIN &&
-        (readTimeoutConfigured_ || count < READ_RETRY_TIMES)) {
+        (count < READ_RETRY_TIMES || (readTimeoutConfigured_ && readTimeoutMs_ > 0))) {
         ret = dataSource_->ReadAt(offset, bufferInfo, readCache_.size());
         size_t readSize = bufferMemory->GetSize();
         UpdateInitDownloadData(readSize);
@@ -174,7 +174,8 @@ Status DemuxerDataReader::ReadFully(int64_t offset, uint8_t* buffer, size_t size
         Status ret = Status::ERROR_AGAIN;
         uint32_t count = 0;
         bool hasProgress = false;
-        while (ret == Status::ERROR_AGAIN && (readTimeoutConfigured_ || count < READ_RETRY_TIMES)) {
+        while (ret == Status::ERROR_AGAIN &&
+            (count < READ_RETRY_TIMES || (readTimeoutConfigured_ && readTimeoutMs_ > 0))) {
             ret = dataSource_->ReadAt(offset + static_cast<int64_t>(totalRead), bufferInfo, remaining);
             size_t readSize = bufferMemory->GetSize();
             UpdateInitDownloadData(readSize);
