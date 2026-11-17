@@ -119,10 +119,8 @@ Status SeiParserFilter::PrepareInputBufferQueue()
     if (metaRes) {
         int64_t calcCapacity = static_cast<int64_t>(videoWidth) * static_cast<int64_t>(videoHeight) *
             VIDEO_CAPACITY_RATE;
-        if (calcCapacity <= 0 || calcCapacity > INT32_MAX) {
-            capacity = DEFAULT_BUFFER_CAPACITY;
-        } else {
-            capacity = static_cast<int32_t>(DEFAULT_BUFFER_CAPACITY);
+        if (calcCapacity > 0 && calcCapacity <= INT32_MAX) {
+            capacity = static_cast<int32_t>(calcCapacity);
         }
     }
     
