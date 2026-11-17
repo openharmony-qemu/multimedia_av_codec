@@ -69,10 +69,10 @@ Status TimedMetaTrack::Init(const std::shared_ptr<Meta> &trackDesc)
         hdlrName_ = "timed_audio_metadata";
     }
 
-    bool isIOSSitTrack = false;
-    if (trackDesc->Get<Tag::MEDIA_IS_IOS_SIT_TRACK>(isIOSSitTrack) && isIOSSitTrack) {
+    int32_t isIOSSitTrack = 0;
+    if (trackDesc->Get<Tag::MEDIA_IS_IOS_SIT_TRACK>(isIOSSitTrack) && isIOSSitTrack == 1) {
         isIOSSitTrack_ = true;
-        hdlrName_ = IOS_TIMED_META_TRACK_HDLR_NAME;
+        hdlrName_ = IOS_SIT_TRACK_HDLR_NAME;
         predefined_ = FourCC2U32("mhlr");
         manufacturer_ = FourCC2U32("appl");
         trackDesc->Get<Tag::MEDIA_IOS_LIVE_PHOTO_COVER_TIME>(iosLivePhotoCoverTime_);
@@ -185,11 +185,16 @@ void TimedMetaTrack::DisposeDuration()
     FALSE_RETURN_MSG(tkhdBox != nullptr, "tkhd box is empty");
     tkhdBox->duration_ = static_cast<uint64_t>(
         ConvertTimeToMpeg4(durationUs + startTimestampUs, mvhdBox->timeScale_, RoundingType::UP));
+    if (isIOSSitTrack_) {
+        mdhdBox->duration_ = 1;
+        tkhdBox->SetFlags(0x0000000F);
+        tkhdBox->duration_ = ConvertTimeToMpeg4(iosLivePhotoCoverTime_, timeScale_, RoundingType::DOWN) + 1;
+    }
 
     // set elst box
     int64_t delay = ConvertTimeToMpeg4(startTimestampUs_, mvhdBox->timeScale_, RoundingType::DOWN);
     int64_t duration = ConvertTimeToMpeg4(durationUs_, mvhdBox->timeScale_, RoundingType::UP);
-    isIOSSitTrack_ ? DisposeEdtsBox(delay, duration) : DisposeIOSSitTrackEdtsBox();
+    isIOSSitTrack_ ? DisposeIOSSitTrackEdtsBox() : DisposeEdtsBox(delay, duration);
 }
 
 void TimedMetaTrack::DisposeEdtsBox(int64_t delay, int64_t duration)

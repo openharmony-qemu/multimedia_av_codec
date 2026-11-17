@@ -33,10 +33,10 @@ namespace Mpeg4 {
 
 inline uint32_t FourCC2U32(const char* s)
 {
-    return static_cast<uint32_t>(s[0]) |
-          (static_cast<uint32_t>(s[1]) << 8) |
-          (static_cast<uint32_t>(s[2]) << 16) |
-          (static_cast<uint32_t>(s[3]) << 24);
+    return (static_cast<uint32_t>(s[0]) << 24) |
+           (static_cast<uint32_t>(s[1]) << 16) |
+           (static_cast<uint32_t>(s[2]) << 8) |
+           (static_cast<uint32_t>(s[3]));
 }
 
 class BasicBox {
@@ -52,6 +52,7 @@ public:
     void NeedWrite(bool flag);
     virtual int64_t Write(std::shared_ptr<AVIOStream> io);
     virtual void SetVersion(uint8_t version) {return;}
+    virtual void SetFlags(uint32_t flags) {return;}
     virtual Any GetCurBoxPtr() {return Any(this);}
 public:
     template <class T>
@@ -101,6 +102,7 @@ public:
     uint32_t GetSize() override;
     int64_t Write(std::shared_ptr<AVIOStream> io) override;
     void SetVersion(uint8_t version) override;
+    void SetFlags(uint32_t flags) override;
 
 protected:
     uint8_t version_;
@@ -212,9 +214,9 @@ public:
     std::string name_ = ""; // \x00 需要写入
 };
 
-class IOSHdlrBox : public HdlrBox {
+class MovHdlrBox : public HdlrBox {
 public:
-    IOSHdlrBox(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0);
+    MovHdlrBox(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0);
     uint32_t GetSize() override;
     int64_t Write(std::shared_ptr<AVIOStream> io) override;
 

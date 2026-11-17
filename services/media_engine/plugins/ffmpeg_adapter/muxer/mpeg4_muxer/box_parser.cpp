@@ -505,16 +505,16 @@ std::shared_ptr<BasicBox> BoxParser::HdlrBoxGenerate(std::shared_ptr<BasicTrack>
     if (track->GetMediaType() == MediaType::TIMEDMETA) {
         auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
         if (timedMetaTrack && timedMetaTrack->IsIOSSitTrack()) {
-            std::shared_ptr<IOSHdlrBox> iosHdlrBox = std::make_shared<IOSHdlrBox>(0, "hdlr");
-            FALSE_RETURN_V_MSG_E(iosHdlrBox != nullptr, nullptr, "iosHdlrBox is nullptr!");
-            iosHdlrBox->predefined_ = timedMetaTrack->GetComponentType();
-            iosHdlrBox->manufacturer_ = timedMetaTrack->GetManufacturer();
-            iosHdlrBox->nameSize_ = timedMetaTrack->GetHdlrName().size();
-            hdlrBox = iosHdlrBox;
+            std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
+            FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
+            movHdlrBox->predefined_ = timedMetaTrack->GetComponentType();
+            movHdlrBox->manufacturer_ = timedMetaTrack->GetManufacturer();
+            movHdlrBox->nameSize_ = timedMetaTrack->GetHdlrName().size();
+            movHdlrBox->handlerType_ = track->GetHdlrType();
+            movHdlrBox->name_ = track->GetHdlrName();
+            hdlrBox = movHdlrBox;
+            return hdlrBox;
         }
-        hdlrBox->handlerType_ = track->GetHdlrType();
-        hdlrBox->name_ = track->GetHdlrName();
-        return hdlrBox;
     }
 
     hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");

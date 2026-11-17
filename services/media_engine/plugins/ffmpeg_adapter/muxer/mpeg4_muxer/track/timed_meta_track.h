@@ -23,7 +23,7 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
-constexpr const char* IOS_TIMED_META_TRACK_HDLR_NAME = "Core Media Metadata";
+constexpr const char* IOS_SIT_TRACK_HDLR_NAME = "Core Media Data Handler";
 
 class TimedMetaTrack : public BasicTrack {
 public:
@@ -41,7 +41,7 @@ public:
 
 private:
     void DisposeDuration();
-    void DisposeEdtsBox(int64_t delay, int64_t duration)
+    void DisposeEdtsBox(int64_t delay, int64_t duration);
     void DisposeIOSSitTrackEdtsBox();
     void SetIsAuxiliary();
     bool GetSrcTrackDurationUs(int64_t &durationUs, int64_t &startTimeUs);
@@ -52,7 +52,7 @@ private:
     bool isIOSSitTrack_ = false;
     uint32_t predefined_ = 0;
     uint32_t manufacturer_ = 0;
-    int64_t iosLivePhotoCoverTime_ = 0;
+    int32_t iosLivePhotoCoverTime_ = 0;
 };
 } // Mpeg4
 } // Plugins

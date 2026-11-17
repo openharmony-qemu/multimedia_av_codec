@@ -359,7 +359,7 @@ Status Mpeg4MuxerPlugin::SetUserMeta(const std::shared_ptr<Meta> &userMeta)
     FALSE_RETURN_V_MSG_E(keys.size() > 0, Status::ERROR_INVALID_DATA, "user meta is empty!");
     for (auto& k: keys) {
         if (!IsMetaKeyAllowed(k)) {
-            MEDIA_LOG_W("The meta key(%{public}s) is invalid!", key.c_str());
+            MEDIA_LOG_W("The meta key(%{public}s) is invalid!", k.c_str());
             continue;
         }
         std::string value = "";
@@ -623,7 +623,7 @@ void Mpeg4MuxerPlugin::WriteFileLevelMetafBox()
 bool Mpeg4MuxerPlugin::IsMetaKeyAllowed(const std::string& key)
 {
     if (key.compare(0, 16, "com.openharmony.") == 0) {  // 16 "com.openharmony." length
-        MEDIA_LOG_D("The HM meta key is %{public}s", k.c_str());
+        MEDIA_LOG_D("The HM meta key is %{public}s", key.c_str());
         return true;;
     }
 
