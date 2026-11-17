@@ -107,7 +107,12 @@ void DownloadMonitor::Init()
     };
     downloader_->SetStatusCallback(statusCallback);
     task_ = std::make_shared<Task>(std::string("OS_HttpMonitor"));
-    task_->RegisterJob([this] { return HttpMonitorLoop(); });
+    task_->RegisterJob([weakDownloader] {
+        auto shareDownloader = weakDownloader.lock();
+        FALSE_RETURN_V_MSG_E(shareDownloader != nullptr, static_cast<int64_t>(RETRY_SEG),
+            "task job, Downloader monitor already destructed.");
+        return shareDownloader->HttpMonitorLoop();
+    });
     task_->Start();
 }
 
