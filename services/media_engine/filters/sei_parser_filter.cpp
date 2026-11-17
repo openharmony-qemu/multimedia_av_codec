@@ -123,11 +123,6 @@ Status SeiParserFilter::PrepareInputBufferQueue()
             capacity = static_cast<int32_t>(calcCapacity);
         }
     }
-    
-    int32_t capacity = metaRes ? videoWidth * videoHeight * VIDEO_CAPACITY_RATE : DEFAULT_BUFFER_CAPACITY;
-    if (capacity <= 0 || capacity > INT32_MAX) {
-        capacity = DEFAULT_BUFFER_CAPACITY;
-    }
     MemoryType memoryType = MemoryType::VIRTUAL_MEMORY;
 
     MEDIA_LOG_I("PrepareInputBufferQueue");
