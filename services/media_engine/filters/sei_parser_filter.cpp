@@ -121,7 +121,12 @@ Status SeiParserFilter::PrepareInputBufferQueue()
             VIDEO_CAPACITY_RATE;
         if (calcCapacity > 0 && calcCapacity <= INT32_MAX) {
             capacity = static_cast<int32_t>(calcCapacity);
+        } else {
+            MEDIA_LOG_W("invalid video size %{public}d x %{public}d, calcCapacity=%{public}" PRId64
+                ", fallback to default capacity", videoWidth, videoHeight, calcCapacity);
         }
+    } else {
+        MEDIA_LOG_W("get video meta failed, fallback to default capacity");
     }
     MemoryType memoryType = MemoryType::VIRTUAL_MEMORY;
 
