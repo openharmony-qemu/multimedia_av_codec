@@ -977,21 +977,9 @@ Status MediaDemuxer::AddDemuxerCopyTaskByTrack(int32_t trackId, DemuxerTrackType
         return demuxer->SampleConsumerLoop(trackId);
     });
     UpdateThreadPriority(trackId);
-    if (notifySampleConsumeTask_ == nullptr) {
-        notifySampleConsumeTask_
-            = std::make_unique<Task>("SAM_CON", playerId_, TaskType::DECODER, TaskPriority::HIGH, false);
-        FALSE_RETURN_V_MSG_W(notifySampleConsumeTask_ != nullptr, Status::ERROR_NULL_POINTER,
-            "Create notifyConsume task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
-            trackId, trackType);
-    }
-
-    if (notifySampleProduceTask_ == nullptr) {
-        notifySampleProduceTask_
-            = std::make_unique<Task>("SAM_PRO", playerId_, TaskType::DEMUXER, TaskPriority::HIGH, false);
-        FALSE_RETURN_V_MSG_W(notifySampleProduceTask_ != nullptr, Status::ERROR_NULL_POINTER,
-            "Create notifyProduce task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
-            trackId, trackType);
-    }
+    Status initRet = InitNotifySampleTasks(trackId, trackType);
+    FALSE_RETURN_V_MSG_W(initRet == Status::OK, initRet,
+        "Init notify sample tasks failed, track:" PUBLIC_LOG_D32, trackId);
 
     // To wake up DEMUXER TRACK WORKING TASK immediately on input buffer available.
     std::unique_ptr<Task> notifyTask =
@@ -1027,6 +1015,25 @@ void MediaDemuxer::AddHandleFlvSelectBitrateTask()
     handleFlvSelectBitrateTask_ = std::make_unique<Task>(taskName, playerId_, type, TaskPriority::NORMAL, false);
     FALSE_RETURN_MSG_W(handleFlvSelectBitrateTask_ != nullptr,
         "Create handleFlvSelectBitrateTask_ failed, type:" PUBLIC_LOG_D32, type);
+}
+
+Status MediaDemuxer::InitNotifySampleTasks(int32_t trackId, int32_t trackType)
+{
+    if (notifySampleConsumeTask_ == nullptr) {
+        notifySampleConsumeTask_
+            = std::make_unique<Task>("SAM_CON", playerId_, TaskType::DECODER, TaskPriority::HIGH, false);
+        FALSE_RETURN_V_MSG_W(notifySampleConsumeTask_ != nullptr, Status::ERROR_NULL_POINTER,
+            "Create notifyConsume task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
+            trackId, trackType);
+    }
+    if (notifySampleProduceTask_ == nullptr) {
+        notifySampleProduceTask_
+            = std::make_unique<Task>("SAM_PRO", playerId_, TaskType::DEMUXER, TaskPriority::HIGH, false);
+        FALSE_RETURN_V_MSG_W(notifySampleProduceTask_ != nullptr, Status::ERROR_NULL_POINTER,
+            "Create notifyProduce task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
+            trackId, trackType);
+    }
+    return Status::OK;
 }
 
 Status MediaDemuxer::InnerPrepare()

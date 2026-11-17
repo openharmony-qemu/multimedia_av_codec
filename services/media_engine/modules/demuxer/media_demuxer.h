@@ -400,6 +400,7 @@ private:
     void AddDemuxerCopyTaskByTrackIfFilter(int32_t trackId, DemuxerTrackType type);
     void AddDemuxerCopyTaskIfFilter(int32_t trackId, TaskType type);
     void AddHandleFlvSelectBitrateTask();
+    Status InitNotifySampleTasks(int32_t trackId, int32_t trackType);
 
     void InitIsAudioDemuxDecodeAsync();
     Status StopAllTask();
