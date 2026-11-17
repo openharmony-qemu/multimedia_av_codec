@@ -1159,6 +1159,7 @@ int32_t HDecoder::AllocateOutputBuffersFromSurface()
 
         GSError err = surfaceBuffer->Alloc(requestCfg_);
         if (err != GSERROR_OK) {
+            HLOGE("Alloc surfacebuffer %u failed, GSError=%d", i, err);
             UpdateBufferAllocFailStats();
             if (isSecure_ && !isEncoder_) {
                 ReportStatisticsEvent(StatisticsEventType::SECURE_DEC_ALLOC_BUF_FAILED_INFO);
@@ -1215,6 +1216,7 @@ int32_t HDecoder::AllocateOutputBuffersFromOmx()
         shared_ptr<OmxCodecBuffer> outBuffer = make_shared<OmxCodecBuffer>();
         int32_t ret = compNode_->AllocateBuffer(OMX_DirOutput, *omxBuffer, *outBuffer);
         if (ret != HDF_SUCCESS || outBuffer->bufferhandle == nullptr) {
+            HLOGE("Failed to AllocateBuffer on output port");
             UpdateBufferAllocFailStats();
             return AVCS_ERR_NO_MEMORY;
         }
