@@ -865,16 +865,6 @@ int32_t CodecServer::QueueInputParameter(uint32_t index)
     return AVCS_ERR_UNSUPPORT;
 }
 
-void CodecServer::InitDecodedOutputPublishing()
-{
-    std::lock_guard<std::mutex> cacheLock(decodedOutputMutex_);
-    ++decodedOutputGeneration_;
-    decodedOutputFrames_.clear();
-    decodedOutputPublishing_ = codecType_ == AVCODEC_TYPE_VIDEO_DECODER && isSurfaceMode_ &&
-        !postProcessing_ && !isLocalReleaseMode_ && drmDecryptor_ == nullptr &&
-        codecName_.find(".secure") == std::string::npos;
-}
-
 void CodecServer::InvalidateDecodedOutputs(bool closePublication, bool clearBindings)
 {
     std::lock_guard<std::mutex> lock(decodedOutputMutex_);
@@ -884,25 +874,6 @@ void CodecServer::InvalidateDecodedOutputs(bool closePublication, bool clearBind
     if (clearBindings) {
         decodedSurfaceBindings_.clear();
     }
-}
-
-std::shared_ptr<AVBuffer> CodecServer::CreateDecodedSnapshot(const std::shared_ptr<AVBuffer> &attributes,
-    const sptr<SurfaceBuffer> &surface)
-{
-    if (attributes == nullptr || surface == nullptr) {
-        return nullptr;
-    }
-    auto snapshot = AVBuffer::CreateAVBuffer(surface);
-    if (snapshot != nullptr) {
-        snapshot->pts_ = attributes->pts_;
-        snapshot->dts_ = attributes->dts_;
-        snapshot->duration_ = attributes->duration_;
-        snapshot->flag_ = attributes->flag_;
-        if (attributes->meta_ != nullptr) {
-            snapshot->meta_ = std::make_shared<Media::Meta>(*attributes->meta_);
-        }
-    }
-    return snapshot;
 }
 
 sptr<SurfaceBuffer> CodecServer::ResolveDecodedSurface(const std::shared_ptr<AVBuffer> &buffer,
@@ -962,6 +933,7 @@ void CodecServer::CacheDecodedOutput(uint32_t index, const std::shared_ptr<AVBuf
 
 int32_t CodecServer::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
 {
+    buffer.reset();
     std::shared_lock<std::shared_mutex> freeLock(freeMutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(!isFree_, AVCS_ERR_INVALID_STATE, "Output is closing");
     std::shared_lock<std::shared_mutex> stateLock(mutex_);
