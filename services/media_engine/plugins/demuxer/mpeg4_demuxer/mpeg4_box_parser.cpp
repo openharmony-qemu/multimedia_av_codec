@@ -7375,8 +7375,6 @@ int64_t MPEG4AtomParser::GetSidxSampleEndTime(const std::shared_ptr<Track>& trac
     FALSE_RETURN_V_MSG_E(!(__builtin_mul_overflow(sampleDtsEnd, S_TO_US, &durationUs)), 0,
         "Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", sampleDtsEnd, S_TO_US);
     int64_t safeTimeScale = static_cast<int64_t>(timeScale);
-    // mul 防护只保证 durationUs <= INT64_MAX，向上取整时再加 (safeTimeScale - 1)
-    // 仍可能溢出 int64，因此对加法单独做防护。
     int64_t endTimeUs = 0;
     FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(durationUs, safeTimeScale - 1, &endTimeUs), 0,
         "Add overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", durationUs, safeTimeScale);
