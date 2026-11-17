@@ -70,7 +70,7 @@ codec_server_coverage_include_dirs = [
   "$av_codec_root_dir/services/utils/include",
   "$av_codec_root_dir/services/services/codeclist/server/",
 
-  # av_codec_engine_codeclist_mock
+  # av_codec_engine_codeclist_server_mock
   "$av_codec_root_dir/services/engine/codeclist",
   "$av_codec_root_dir/services/media_engine/plugins/ffmpeg_adapter/common/",
   "$av_codec_root_dir/services/services/common/adaptive_framerate_controller",
@@ -128,14 +128,14 @@ ohos_unittest("video_codec_server_coverage_unit_test") {
     "./post_processing_coverage_unit_test.cpp",
   ]
 
-  # av_codec_engine_codeclist_mock
+  # av_codec_engine_codeclist_server_mock
   sources += [
     "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
     "./mock/codec_ability_singleton_mock.cpp",
   ]
 
   deps = [
-    ":av_codec_engine_codeclist_mock",  # av_codec_engine_codeclist_mock
+    ":av_codec_engine_codeclist_server_mock",  # av_codec_engine_codeclist_server_mock
     ":poc_consumer_listener",
     "$av_codec_root_dir/interfaces/kits/c:capi_packages",
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
@@ -202,7 +202,7 @@ ohos_source_set("poc_consumer_listener") {
 
 # 目的：反复mock单例模式的初始化方法
 # 作用：defines将CodecAbilitySingleton替换成Impl，在测试用例中继承Impl并重写GetInstance方法
-ohos_static_library("av_codec_engine_codeclist_mock") {
+ohos_static_library("av_codec_engine_codeclist_server_mock") {
   testonly = true
   cflags = av_codec_unittest_cflags
   cflags_cc = cflags

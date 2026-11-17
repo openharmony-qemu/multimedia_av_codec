@@ -23,7 +23,7 @@ ReclaimManager &ReclaimManager::GetInstance()
     return instance;
 }
 
-bool TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId)
+bool ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId)
 {
     (void)trigger;
     (void)ctx;
