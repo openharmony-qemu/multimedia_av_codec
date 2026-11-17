@@ -115,6 +115,17 @@ Status SeiParserFilter::PrepareInputBufferQueue()
     int32_t videoHeight = 0;
     int32_t videoWidth = 0;
     auto metaRes = trackMeta_->Get<Tag::VIDEO_HEIGHT>(videoHeight) && trackMeta_->Get<Tag::VIDEO_WIDTH>(videoWidth);
+    int32_t capacity = DEFAULT_BUFFER_CAPACITY;
+    if (metaRes) {
+        int64_t calcCapacity = static_cast<int64_t>(videoWidth) * static_cast<int64_t>(videoHeight) *
+            VIDEO_CAPACITY_RATE;
+        if (calcCapacity <= 0 || calcCapacity > INT32_MAX) {
+            capacity = DEFAULT_BUFFER_CAPACITY;
+        } else {
+            capacity = static_cast<int32_t>(DEFAULT_BUFFER_CAPACITY);
+        }
+    }
+    
     int32_t capacity = metaRes ? videoWidth * videoHeight * VIDEO_CAPACITY_RATE : DEFAULT_BUFFER_CAPACITY;
     if (capacity <= 0 || capacity > INT32_MAX) {
         capacity = DEFAULT_BUFFER_CAPACITY;
