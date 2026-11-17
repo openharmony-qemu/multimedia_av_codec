@@ -105,9 +105,9 @@ HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_002, TestSize.Level0)
     EXPECT_EQ(ret, Status::OK);
     EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
 }
- 
+
 /**
- * @tc.name  : Test PrepareInputBufferBuffer with large dimensions causing int32 overflow
+ * @tc.name  : Test PrepareInputBufferQueue with large dimensions causing int32 overflow
  * @tc.number: PrepareInputBufferQueue_003
  * @tc.desc  : Large dimensions (65536x65536), product overflows int32_t,
  *             should fall back to DEFAULT_BUFFER_CAPACITY, returns OK without UB.
@@ -131,7 +131,7 @@ HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_003, TestSize.Level0)
     EXPECT_EQ(ret, Status::OK);
     EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
 }
- 
+
 /**
  * @tc.name  : Test PrepareInputBufferQueue with boundary dimensions
  * @tc.number: PrepareInputBufferQueue_004
@@ -157,7 +157,7 @@ HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_004, TestSize.Level0)
     EXPECT_EQ(ret, Status::OK);
     EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
 }
- 
+
 /**
  * @tc.name  : Test PrepareInputBufferQueue with zero dimension
  * @tc.number: PrepareInputBufferQueue_005
@@ -183,7 +183,7 @@ HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_005, TestSize.Level0)
     EXPECT_EQ(ret, Status::OK);
     EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
 }
- 
+
 /**
  * @tc.name  : Test PrepareInputBufferQueue with negative dimension
  * @tc.number: PrepareInputBufferQueue_006
@@ -209,7 +209,7 @@ HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_006, TestSize.Level0)
     EXPECT_EQ(ret, Status::OK);
     EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
 }
- 
+
 /**
  * @tc.name  : Test PrepareInputBufferQueue without video metadata
  * @tc.number: PrepareInputBufferQueue_007
