@@ -416,7 +416,7 @@ Status Mpeg4MuxerPlugin::AddTrack(int32_t &trackIndex, const std::shared_ptr<Met
     } else if (!mimeType.compare(0, mimeTypeLen, "image")) {
         track = std::make_shared<CoverTrack>(mimeType, moov_, hasAigc_);
     } else if (!mimeType.compare(0, mimeTypeLen - 1, "meta")) {
-        track = std::make_shared<TimedMetaTrack>(mimeType, moov_, tracks_, useTimedMeta_);
+        track = TimedMetaTrackFactory::CreateTimedMetaTrack(mimeType, moov_, tracks_, useTimedMeta_, trackDesc);
     } else {
         MEDIA_LOG_W("mimeType %{public}s is unsupported", mimeType.c_str());
         return Status::ERROR_UNSUPPORTED_FORMAT;

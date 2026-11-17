@@ -30,6 +30,18 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
+
+std::shared_ptr<TimedMetaTrack> TimedMetaTrackFactory::CreateTimedMetaTrack(std::string mimeType,
+    std::shared_ptr<BasicBox> moov, std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta,
+    const std::shared_ptr<Meta> &trackDesc)
+{
+    int32_t isSitTrack = 0;
+    if (trackDesc->Get<Tag::MEDIA_IS_SIT_TRACK>(isSitTrack) && isSitTrack == 1) {
+        return std::make_shared<MovSitTrack>(std::move(mimeType), moov, tracks, useTimedMeta);
+    }
+    return std::make_shared<TimedMetaTrack>(std::move(mimeType), moov, tracks, useTimedMeta);
+}
+
 TimedMetaTrack::TimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
     std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta)
     : BasicTrack(std::move(mimeType), moov), tracks_(tracks), useTimedMeta_(useTimedMeta)
@@ -67,15 +79,6 @@ Status TimedMetaTrack::Init(const std::shared_ptr<Meta> &trackDesc)
     constexpr std::string_view AUDIO_PREFIX = "audio";
     if (mimeTypeOfSrcTrack.compare(0, AUDIO_PREFIX.length(), AUDIO_PREFIX) == 0) {
         hdlrName_ = "timed_audio_metadata";
-    }
-
-    int32_t isIOSSitTrack = 0;
-    if (trackDesc->Get<Tag::MEDIA_IS_IOS_SIT_TRACK>(isIOSSitTrack) && isIOSSitTrack == 1) {
-        isIOSSitTrack_ = true;
-        hdlrName_ = IOS_SIT_TRACK_HDLR_NAME;
-        predefined_ = FourCC2U32("mhlr");
-        manufacturer_ = FourCC2U32("appl");
-        trackDesc->Get<Tag::MEDIA_IOS_LIVE_PHOTO_COVER_TIME>(iosLivePhotoCoverTime_);
     }
 
     double tmpframeRate = 0;
@@ -185,20 +188,10 @@ void TimedMetaTrack::DisposeDuration()
     FALSE_RETURN_MSG(tkhdBox != nullptr, "tkhd box is empty");
     tkhdBox->duration_ = static_cast<uint64_t>(
         ConvertTimeToMpeg4(durationUs + startTimestampUs, mvhdBox->timeScale_, RoundingType::UP));
-    if (isIOSSitTrack_) {
-        mdhdBox->duration_ = 1;
-        tkhdBox->SetFlags(0x0000000F);
-        tkhdBox->duration_ = ConvertTimeToMpeg4(iosLivePhotoCoverTime_, timeScale_, RoundingType::DOWN) + 1;
-    }
 
     // set elst box
     int64_t delay = ConvertTimeToMpeg4(startTimestampUs_, mvhdBox->timeScale_, RoundingType::DOWN);
     int64_t duration = ConvertTimeToMpeg4(durationUs_, mvhdBox->timeScale_, RoundingType::UP);
-    isIOSSitTrack_ ? DisposeIOSSitTrackEdtsBox() : DisposeEdtsBox(delay, duration);
-}
-
-void TimedMetaTrack::DisposeEdtsBox(int64_t delay, int64_t duration)
-{
     auto elstBox = BasicBox::GetBoxPtr<ElstBox>(moov_, trackPath_ + ".edts.elst");
     FALSE_RETURN_MSG(elstBox != nullptr, "elst box is empty");
     elstBox->SetVersion(duration < INT32_MAX && delay < INT32_MAX ? 0 : 1);
@@ -220,19 +213,67 @@ void TimedMetaTrack::DisposeEdtsBox(int64_t delay, int64_t duration)
     elstBox->data_.emplace_back(data);
 }
 
-void TimedMetaTrack::DisposeIOSSitTrackEdtsBox()
+std::shared_ptr<HdlrBox> TimedMetaTrack::CreateHdlrBox()
 {
+    std::shared_ptr<HdlrBox> hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(hdlrBox != nullptr, nullptr, "hdlrBox is nullptr!");
+    hdlrBox->predefined_ = 0;
+    hdlrBox->handlerType_ = hdlrType_;
+    hdlrBox->name_ = hdlrName_;
+    return hdlrBox;
+}
+
+Status MovSitTrack::Init(const std::shared_ptr<Meta> &trackDesc)
+{
+    Status ret = TimedMetaTrack::Init(trackDesc);
+    FALSE_RETURN_V_MSG_E(ret == Status::NO_ERROR, ret, "timed meta base track init failed");
+
+    isIOSSitTrack_ = true;
+    hdlrName_ = "Core Media Data Handler";
+    predefined_ = FourCC2U32("mhlr");
+    manufacturer_ = FourCC2U32("appl");
+    trackDesc->Get<Tag::MEDIA_SIT_TRACK_COVER_TIME>(movSitTrackCoverTime_);
+    return Status::NO_ERROR;
+}
+
+void MovSitTrack::DisposeDuration()
+{
+    auto mdhdBox = BasicBox::GetBoxPtr<MdhdBox>(moov_, trackPath_ + ".mdia.mdhd");
+    FALSE_RETURN_MSG(mdhdBox != nullptr, "mdhd box is empty");
+    mdhdBox->duration_ = 1;
+
+    auto tkhdBox = BasicBox::GetBoxPtr<TkhdBox>(moov_, trackPath_ + ".tkhd");
+    FALSE_RETURN_MSG(tkhdBox != nullptr, "tkhd box is empty");
+    tkhdBox->SetVersion(0);
+    tkhdBox->SetFlags(0x0000000F);
+    tkhdBox->duration_ = ConvertTimeToMpeg4(movSitTrackCoverTime_, timeScale_, RoundingType::DOWN) + 1;
+
+    // set elst box
     auto elstBox = BasicBox::GetBoxPtr<ElstBox>(moov_, trackPath_ + ".edts.elst");
     FALSE_RETURN_MSG(elstBox != nullptr, "elst box is empty");
+    elstBox->SetVersion(0);
+    elstBox->SetFlags(0);
     elstBox->entryCount_ = 2;
     ElstBox::Data data;
-    data.segmentDuration_ = ConvertTimeToMpeg4(iosLivePhotoCoverTime_, timeScale_, RoundingType::DOWN);
+    data.segmentDuration_ = ConvertTimeToMpeg4(movSitTrackCoverTime_, timeScale_, RoundingType::DOWN);
     data.mediaTime_ = -1;
     elstBox->data_.emplace_back(data);
 
     data.segmentDuration_ = 1;
     data.mediaTime_ = 0;
     elstBox->data_.emplace_back(data);
+}
+
+std::shared_ptr<HdlrBox> MovSitTrack::CreateHdlrBox()
+{
+    std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
+    movHdlrBox->predefined_ = predefined_;
+    movHdlrBox->manufacturer_ = manufacturer_;
+    movHdlrBox->nameSize_ = hdlrName_.size();
+    movHdlrBox->handlerType_ = hdlrType_;
+    movHdlrBox->name_ = hdlrName_;
+    return movHdlrBox;
 }
 } // Mpeg4
 } // Plugins

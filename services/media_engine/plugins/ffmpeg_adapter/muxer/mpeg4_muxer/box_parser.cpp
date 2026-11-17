@@ -500,21 +500,11 @@ std::shared_ptr<BasicBox> BoxParser::MdhdBoxGenerate(std::shared_ptr<BasicTrack>
 
 std::shared_ptr<BasicBox> BoxParser::HdlrBoxGenerate(std::shared_ptr<BasicTrack> track)
 {
-    std::shared_ptr<HdlrBox> hdlrBox = nullptr;
-
+    FALSE_RETURN_V_MSG_E(track != nullptr, nullptr, "track is nullptr!");
     if (track->GetMediaType() == MediaType::TIMEDMETA) {
         auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
-        if (timedMetaTrack && timedMetaTrack->IsIOSSitTrack()) {
-            std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
-            FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
-            movHdlrBox->predefined_ = timedMetaTrack->GetComponentType();
-            movHdlrBox->manufacturer_ = timedMetaTrack->GetManufacturer();
-            movHdlrBox->nameSize_ = timedMetaTrack->GetHdlrName().size();
-            movHdlrBox->handlerType_ = track->GetHdlrType();
-            movHdlrBox->name_ = track->GetHdlrName();
-            hdlrBox = movHdlrBox;
-            return hdlrBox;
-        }
+        FALSE_RETURN_V_MSG_E(timedMetaTrack != nullptr, nullptr, "timedMetaTrack is nullptr!");
+        return timedMetaTrack->CreateHdlrBox();
     }
 
     hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");

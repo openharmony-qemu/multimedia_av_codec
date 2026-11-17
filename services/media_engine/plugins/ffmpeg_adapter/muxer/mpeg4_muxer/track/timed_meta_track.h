@@ -23,8 +23,6 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
-constexpr const char* IOS_SIT_TRACK_HDLR_NAME = "Core Media Data Handler";
-
 class TimedMetaTrack : public BasicTrack {
 public:
     TimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
@@ -35,24 +33,45 @@ public:
     Status WriteTailer() override;
     Any GetPointer() override {return Any(this);}
     std::shared_ptr<Meta> &GetTrackDesc() {return trackDesc_;}
-    bool IsIOSSitTrack() const { return isIOSSitTrack_; }
-    uint32_t GetComponentType() const { return predefined_; }
-    uint32_t GetManufacturer() const { return manufacturer_; }
+    virtual std::shared_ptr<HdlrBox> CreateHdlrBox();
+
+protected:
+    virtual void DisposeDuration();
 
 private:
-    void DisposeDuration();
-    void DisposeEdtsBox(int64_t delay, int64_t duration);
-    void DisposeIOSSitTrackEdtsBox();
     void SetIsAuxiliary();
     bool GetSrcTrackDurationUs(int64_t &durationUs, int64_t &startTimeUs);
     int32_t frameSize_ = 0;
     std::shared_ptr<Meta> trackDesc_;
     std::vector<std::shared_ptr<BasicTrack>> &tracks_;
     bool &useTimedMeta_;
-    bool isIOSSitTrack_ = false;
+};
+
+class MovSitTrack : public TimedMetaTrack {
+public:
+    MovSitTrack(std::string mimeType, std::shared_ptr<BasicBox> moov, std::vector<std::shared_ptr<BasicTrack>> &tracks,
+        bool &useTimedMeta) : TimedMetaTrack(std::move(mimeType), moov, tracks, useTimedMeta) {}
+    ~MovSitTrack() override {};
+
+    Status Init(const std::shared_ptr<Meta> &trackDesc) override;
+    std::shared_ptr<HdlrBox> CreateHdlrBox() override;
+
+protected:
+    void DisposeDuration() override;
+
+private:
     uint32_t predefined_ = 0;
     uint32_t manufacturer_ = 0;
-    int32_t iosLivePhotoCoverTime_ = 0;
+    int32_t movSitTrackCoverTime_ = 0;
+};
+
+class TimedMetaTrackFactory {
+public:
+    static std::shared_ptr<TimedMetaTrack> CreateTimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
+        std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta, const std::shared_ptr<Meta> &trackDesc);
+private:
+    TimedMetaTrackFactory() = default;
+    ~TimedMetaTrackFactory() = default;
 };
 } // Mpeg4
 } // Plugins

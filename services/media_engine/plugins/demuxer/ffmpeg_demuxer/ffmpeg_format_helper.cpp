@@ -1394,7 +1394,7 @@ void FFmpegFormatHelper::ParseSitTrackInfo(const AVStream& avStream, Meta& forma
         FALSE_RETURN_MSG(sitCoverTime != nullptr, "sitCoverTime does not exist");
         std::string sitCoverTimeStr = sitCoverTime->value;
         MEDIA_LOG_I("sitCoverTIme is " PUBLIC_LOG_S, sitCoverTimeStr.c_str());
-        format.Set<Tag::MEDIA_IOS_LIVE_PHOTO_COVER_TIME>(stol(sitCoverTimeStr));
+        format.Set<Tag::MEDIA_SIT_TRACK_COVER_TIME>(stol(sitCoverTimeStr));
     }
 }
 } // namespace Ffmpeg
