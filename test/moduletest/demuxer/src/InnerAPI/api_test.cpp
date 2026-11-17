@@ -710,4 +710,172 @@ HWTEST_F(DemuxerInnerApiNdkTest, DEMUXER_PTS_INDEX_INNER_API_0060, TestSize.Leve
     close(fd);
     fd = -1;
 }
+
+/**
+ * @tc.number    : DEMUXER_PTS_INDEX_INNER_API_0070
+ * @tc.name      : GetPresentationTimeUsByFrameIndex with index beyond frame count
+ * @tc.desc      : api test
+ */
+HWTEST_F(DemuxerInnerApiNdkTest, DEMUXER_PTS_INDEX_INNER_API_0070, TestSize.Level1)
+{
+    int32_t trackCount;
+    Format source_format;
+    Format track_format;
+    uint64_t presentationTimeUs = 0;
+    const char *file = "/data/test/media/demuxer_parser_ipb_frame_avc.mp4";
+    int fd = open(file, O_RDONLY);
+    struct stat fileStatus {};
+    if (stat(file, &fileStatus) == 0) {
+        size = static_cast<int64_t>(fileStatus.st_size);
+    }
+    cout << file << "----------------------" << fd << "---------" << size << endl;
+    source = AVSourceFactory::CreateWithFD(fd, 0, size);
+    ASSERT_NE(source, nullptr);
+
+    demuxer = AVDemuxerFactory::CreateWithSource(source);
+    ASSERT_NE(demuxer, nullptr);
+
+    int32_t ret = source->GetSourceFormat(source_format);
+    ASSERT_EQ(AVCS_ERR_OK, ret);
+
+    ASSERT_TRUE(source_format.GetIntValue(OH_MD_KEY_TRACK_COUNT, trackCount));
+    for (int32_t index = 0; index < trackCount; index++) {
+        ret = demuxer->SelectTrackByID(index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = source->GetTrackFormat(track_format, index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = demuxer->GetRelativePresentationTimeUsByIndex(index, 1000000, presentationTimeUs);
+        ASSERT_EQ(AVCS_ERR_INVALID_VAL, ret);
+    }
+    close(fd);
+    fd = -1;
+}
+
+/**
+ * @tc.number    : DEMUXER_PTS_INDEX_INNER_API_0080
+ * @tc.name      : GetFrameIndexByPresentationTimeUs with existent presentationTimeUs
+ * @tc.desc      : api test
+ */
+HWTEST_F(DemuxerInnerApiNdkTest, DEMUXER_PTS_INDEX_INNER_API_0080, TestSize.Level1)
+{
+    int32_t trackCount;
+    Format source_format;
+    Format track_format;
+    uint32_t frameIndex = 0;
+    const char *file = "/data/test/media/demuxer_parser_ipb_frame_avc.mp4";
+    int fd = open(file, O_RDONLY);
+    struct stat fileStatus {};
+    if (stat(file, &fileStatus) == 0) {
+        size = static_cast<int64_t>(fileStatus.st_size);
+    }
+    cout << file << "----------------------" << fd << "---------" << size << endl;
+    source = AVSourceFactory::CreateWithFD(fd, 0, size);
+    ASSERT_NE(source, nullptr);
+
+    demuxer = AVDemuxerFactory::CreateWithSource(source);
+    ASSERT_NE(demuxer, nullptr);
+
+    int32_t ret = source->GetSourceFormat(source_format);
+    ASSERT_EQ(AVCS_ERR_OK, ret);
+
+    ASSERT_TRUE(source_format.GetIntValue(OH_MD_KEY_TRACK_COUNT, trackCount));
+    for (int32_t index = 0; index < trackCount; index++) {
+        ret = demuxer->SelectTrackByID(index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = source->GetTrackFormat(track_format, index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = demuxer->GetIndexByRelativePresentationTimeUs(index, 1000000, frameIndex);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+    }
+    close(fd);
+    fd = -1;
+}
+
+/**
+ * @tc.number    : DEMUXER_PTS_INDEX_INNER_API_0090
+ * @tc.name      : GetFrameIndexByPresentationTimeUs with max presentationTimeUs
+ * @tc.desc      : api test
+ */
+HWTEST_F(DemuxerInnerApiNdkTest, DEMUXER_PTS_INDEX_INNER_API_0090, TestSize.Level1)
+{
+    int32_t trackCount;
+    Format source_format;
+    Format track_format;
+    uint32_t frameIndex = 0;
+    const char *file = "/data/test/media/demuxer_parser_ipb_frame_avc.mp4";
+    int fd = open(file, O_RDONLY);
+    struct stat fileStatus {};
+    if (stat(file, &fileStatus) == 0) {
+        size = static_cast<int64_t>(fileStatus.st_size);
+    }
+    cout << file << "----------------------" << fd << "---------" << size << endl;
+    source = AVSourceFactory::CreateWithFD(fd, 0, size);
+    ASSERT_NE(source, nullptr);
+
+    demuxer = AVDemuxerFactory::CreateWithSource(source);
+    ASSERT_NE(demuxer, nullptr);
+
+    int32_t ret = source->GetSourceFormat(source_format);
+    ASSERT_EQ(AVCS_ERR_OK, ret);
+
+    ASSERT_TRUE(source_format.GetIntValue(OH_MD_KEY_TRACK_COUNT, trackCount));
+    for (int32_t index = 0; index < trackCount; index++) {
+        ret = demuxer->SelectTrackByID(index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = source->GetTrackFormat(track_format, index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = demuxer->GetIndexByRelativePresentationTimeUs(index, static_cast<uint64_t>(INT64_MAX), frameIndex);
+        ASSERT_EQ(AVCS_ERR_INVALID_VAL, ret);
+    }
+    close(fd);
+    fd = -1;
+}
+
+/**
+ * @tc.number    : DEMUXER_PTS_INDEX_INNER_API_0100
+ * @tc.name      : Frame index and presentationTimeUs round trip
+ * @tc.desc      : api test
+ */
+HWTEST_F(DemuxerInnerApiNdkTest, DEMUXER_PTS_INDEX_INNER_API_0100, TestSize.Level1)
+{
+    int32_t trackCount;
+    Format source_format;
+    Format track_format;
+    uint32_t frameIndex = 0;
+    uint64_t presentationTimeUs = 0;
+    const uint64_t queryPts = 1000000;
+    const uint64_t toleranceUs = 200000;
+    const char *file = "/data/test/media/demuxer_parser_ipb_frame_avc.mp4";
+    int fd = open(file, O_RDONLY);
+    struct stat fileStatus {};
+    if (stat(file, &fileStatus) == 0) {
+        size = static_cast<int64_t>(fileStatus.st_size);
+    }
+    cout << file << "----------------------" << fd << "---------" << size << endl;
+    source = AVSourceFactory::CreateWithFD(fd, 0, size);
+    ASSERT_NE(source, nullptr);
+
+    demuxer = AVDemuxerFactory::CreateWithSource(source);
+    ASSERT_NE(demuxer, nullptr);
+
+    int32_t ret = source->GetSourceFormat(source_format);
+    ASSERT_EQ(AVCS_ERR_OK, ret);
+
+    ASSERT_TRUE(source_format.GetIntValue(OH_MD_KEY_TRACK_COUNT, trackCount));
+    for (int32_t index = 0; index < trackCount; index++) {
+        ret = demuxer->SelectTrackByID(index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = source->GetTrackFormat(track_format, index);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = demuxer->GetIndexByRelativePresentationTimeUs(index, queryPts, frameIndex);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ret = demuxer->GetRelativePresentationTimeUsByIndex(index, frameIndex, presentationTimeUs);
+        ASSERT_EQ(AVCS_ERR_OK, ret);
+        ASSERT_LE(presentationTimeUs, queryPts + toleranceUs);
+        ASSERT_GE(presentationTimeUs + toleranceUs, queryPts);
+    }
+    close(fd);
+    fd = -1;
+}
+
 } // namespace

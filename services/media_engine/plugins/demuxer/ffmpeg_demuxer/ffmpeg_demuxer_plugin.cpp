@@ -3669,8 +3669,8 @@ Status FFmpegDemuxerPlugin::GetIndexByRelativePresentationTimeUs(const uint32_t 
     if (relativePTSToIndexLeftDiff_ == 0 || relativePTSToIndexRightDiff_ == 0) {
         index = relativePTSToIndexPosition_;
     } else {
-        index = relativePTSToIndexLeftDiff_ < relativePTSToIndexRightDiff_ ?
-        relativePTSToIndexPosition_ - 1 : relativePTSToIndexPosition_;
+        index = (relativePTSToIndexLeftDiff_ < relativePTSToIndexRightDiff_ &&
+            relativePTSToIndexPosition_ > 0) ? relativePTSToIndexPosition_ - 1 : relativePTSToIndexPosition_;
     }
     return Status::OK;
 }
@@ -3706,7 +3706,11 @@ Status FFmpegDemuxerPlugin::GetRelativePresentationTimeUsByIndex(const uint32_t 
         return Status::ERROR_INVALID_DATA;
     }
 
-    int64_t relativepts = indexToRelativePTSMaxHeap_.top() - absolutePTSIndexZero_;
+    FALSE_RETURN_V_MSG_E(!indexToRelativePTSMaxHeap_.empty(), Status::ERROR_INVALID_DATA,
+        "Index to relative pts conversion is empty");
+    int64_t relativepts = 0;
+    FALSE_RETURN_V_MSG_E(SignedIntSafeSub(indexToRelativePTSMaxHeap_.top(), absolutePTSIndexZero_, relativepts),
+        Status::ERROR_INVALID_DATA, "Relative pts difference overflow");
     FALSE_RETURN_V_MSG_E(relativepts >= 0, Status::ERROR_INVALID_DATA, "Existence of calculation results less than 0");
     relativePresentationTimeUs = static_cast<uint64_t>(relativepts);
 
@@ -3879,11 +3883,12 @@ void FFmpegDemuxerPlugin::RelativePTSToIndexProcess(int64_t pts, int64_t absolut
     if (relativePTSToIndexPTSMax_ < pts) {
         relativePTSToIndexPTSMax_ = pts;
     }
-    uint64_t tempDiff = (pts >= absolutePTS) ?
-        static_cast<uint64_t>(pts) - static_cast<uint64_t>(absolutePTS) :
-        static_cast<uint64_t>(absolutePTS) - static_cast<uint64_t>(pts);
-    relativePTSToIndexTempDiff_ = (tempDiff > static_cast<uint64_t>(INT64_MAX)) ?
-        INT64_MAX : static_cast<int64_t>(tempDiff);
+    int64_t diff = 0;
+    if (!SignedIntSafeSub(pts, absolutePTS, diff)) {
+        relativePTSToIndexTempDiff_ = INT64_MAX;
+    } else {
+        relativePTSToIndexTempDiff_ = (diff == INT64_MIN) ? INT64_MAX : ((diff > 0) ? diff : -diff);
+    }
     if (pts < absolutePTS && relativePTSToIndexTempDiff_ < relativePTSToIndexLeftDiff_) {
         relativePTSToIndexLeftDiff_ = relativePTSToIndexTempDiff_;
     }
