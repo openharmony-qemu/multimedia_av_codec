@@ -349,7 +349,13 @@ Status MediaDemuxer::StartReferenceParser(int64_t startTimeMs, bool isForward)
         FALSE_RETURN_V_MSG(source_->GetSeekable() == Plugins::Seekable::SEEKABLE,
             Status::ERROR_INVALID_OPERATION, "Unsupport online video");
         parserRefInfoTask_ = std::make_unique<Task>("ParserRefInfo", playerId_);
-        parserRefInfoTask_->RegisterJob([this] { return ParserRefInfo(); });
+        parserRefInfoTask_->RegisterJob([demuxerWptr = weak_from_this()] {
+            auto demuxer = demuxerWptr.lock();
+            if (demuxer == nullptr) {
+                return static_cast<int64_t>(0);
+            }
+            return demuxer->ParserRefInfo();
+        });
         ReportSceneCodeForDemuxer(SceneCode::AV_META_SCENE_PARSE_REF_FOR_DRAGGING_PLAY);
         parserRefInfoTask_->Start();
     }
@@ -908,7 +914,13 @@ Status MediaDemuxer::AddDemuxerCopyTask(int32_t trackId, TaskType type)
 
     taskMap_[trackId] = std::move(task);
     UpdateThreadPriority(trackId);
-    taskMap_[trackId]->RegisterJob([this, trackId] { return ReadLoop(trackId); });
+    taskMap_[trackId]->RegisterJob([demuxerWptr = weak_from_this(), trackId] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return static_cast<int64_t>(0);
+        }
+        return demuxer->ReadLoop(trackId);
+    });
 
     // To wake up DEMUXER TRACK WORKING TASK immediately on input buffer available.
     std::unique_ptr<Task> notifyTask =
@@ -943,7 +955,13 @@ Status MediaDemuxer::AddDemuxerCopyTaskByTrack(int32_t trackId, DemuxerTrackType
     FALSE_RETURN_V_MSG_W(task != nullptr, Status::ERROR_NULL_POINTER,
         "Create task failed, track:" PUBLIC_LOG_D32 ",DemuxerTrackType:" PUBLIC_LOG_D32, trackId, trackType);
     taskMap_[trackId] = std::move(task);
-    taskMap_[trackId]->RegisterJob([this, trackId] { return ReadLoop(trackId); });
+    taskMap_[trackId]->RegisterJob([demuxerWptr = weak_from_this(), trackId] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return static_cast<int64_t>(0);
+        }
+        return demuxer->ReadLoop(trackId);
+    });
 
     std::string sampleConsumerTaskName = "SampleConsumer" + TRACK_SUFFIX_MAP.at(type);
     auto sampleConsumerTask = std::make_unique<Task>(sampleConsumerTaskName, playerId_, TaskType::DECODER);
@@ -951,7 +969,13 @@ Status MediaDemuxer::AddDemuxerCopyTaskByTrack(int32_t trackId, DemuxerTrackType
         "Create sampleConsumerTask failed, track:" PUBLIC_LOG_D32 ",DemuxerTrackType:" PUBLIC_LOG_D32,
         trackId, trackType);
     sampleConsumerTaskMap_[trackId] = std::move(sampleConsumerTask);
-    sampleConsumerTaskMap_[trackId]->RegisterJob([this, trackId] { return SampleConsumerLoop(trackId); });
+    sampleConsumerTaskMap_[trackId]->RegisterJob([demuxerWptr = weak_from_this(), trackId] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return static_cast<int64_t>(0);
+        }
+        return demuxer->SampleConsumerLoop(trackId);
+    });
     UpdateThreadPriority(trackId);
     if (notifySampleConsumeTask_ == nullptr) {
         notifySampleConsumeTask_
@@ -5599,9 +5623,13 @@ Status MediaDemuxer::SelectBitrateForNonSQ(int64_t startPts, uint32_t bitRate)
         "isFlvLiveSelectingBitRate, ignore this request");
     isFlvLiveSelectingBitRate_.store(true);
     PauseAllTask();
-    handleFlvSelectBitrateTask_->SubmitJobOnce([this, startPts, bitRate] {
-        HandleSelectBitrateForFlvLive(startPts, bitRate);
-        isFlvLiveSelectingBitRate_.store(false);
+    handleFlvSelectBitrateTask_->SubmitJobOnce([demuxerWptr = weak_from_this(), startPts, bitRate] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return;
+        }
+        demuxer->HandleSelectBitrateForFlvLive(startPts, bitRate);
+        demuxer->isFlvLiveSelectingBitRate_.store(false);
     });
     ResumeAllTask();
     return Status::OK;
@@ -5613,8 +5641,12 @@ Status MediaDemuxer::OnSelectBitrateOk(int64_t startPts, uint32_t bitRate)
     MEDIA_LOG_I("OnSelectBitrateOk startPts=" PUBLIC_LOG_D64 " bitRate=" PUBLIC_LOG_U32, startPts, bitRate);
     FALSE_RETURN_V_MSG_E(handleFlvSelectBitrateTask_ != nullptr, Status::ERROR_NULL_POINTER,
         "handleFlvSelectBitrateTask_ is nullptr");
-    handleFlvSelectBitrateTask_->SubmitJobOnce([this, startPts, bitRate] {
-        HandleSelectBitrateForFlvLive(startPts, bitRate);
+    handleFlvSelectBitrateTask_->SubmitJobOnce([demuxerWptr = weak_from_this(), startPts, bitRate] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return;
+        }
+        demuxer->HandleSelectBitrateForFlvLive(startPts, bitRate);
     });
     return Status::OK;
 }
