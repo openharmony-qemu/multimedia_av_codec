@@ -280,8 +280,10 @@ void CodecListenerProxy::OnReclaim()
     MessageOption option(MessageOption::TF_SYNC);
     option.SetWaitTime(500); // 500ms
     bool token = data.WriteInterfaceToken(CodecListenerProxy::GetDescriptor());
-    CHECK_AND_RETURN_LOG(token, "Write descriptor failed!");
-    (void)Remote()->SendRequest(static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM), data, reply, option);
+    CHECK_AND_RETURN_LOG(token, "OnReclaim write descriptor failed!");
+    int error = Remote()->SendRequest(static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM),
+                                      data, reply, option);
+    CHECK_AND_RETURN_LOG(error == AVCS_ERR_OK, "OnReclaim send request failed, error: %{public}d", error);
 }
 
 bool CodecListenerProxy::InputBufferInfoFromParcel(uint32_t index, AVCodecBufferInfo &info, AVCodecBufferFlag &flag,

@@ -17,13 +17,13 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
-#include <thread>
 #include "ability_manager_client.h"
 #include "avcodec_log.h"
 #include "avcodec_server_manager.h"
 #include "codec_ability_singleton.h"
 #include "codec_service_stub.h"
 #include "event_manager.h"
+#include "thread_utils.h"
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "ReclaimManager"};
@@ -147,14 +147,22 @@ bool ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ct
         AVCODEC_LOGI("Async evaluate already running, wait for it");
         return true;
     }
-    std::thread([this, trigger, ctx, triggerInstanceId] {
-        (void)Evaluate(trigger, ctx, triggerInstanceId);
+    auto onFinish = [this] {
         {
             std::lock_guard<std::mutex> lock(evalNotifyMutex_);
             asyncEvaluating_.store(false);
         }
         evalNotifyCv_.notify_all();
-    }).detach();
+    };
+    int ret = ThreadUtils::StartDetachedTask([this, trigger, ctx, triggerInstanceId, onFinish] {
+        (void)Evaluate(trigger, ctx, triggerInstanceId);
+        onFinish();
+    });
+    if (ret != 0) {
+        AVCODEC_LOGE("Create async evaluate thread failed, error: %{public}d", ret);
+        onFinish();
+        return false;
+    }
     return true;
 }
 

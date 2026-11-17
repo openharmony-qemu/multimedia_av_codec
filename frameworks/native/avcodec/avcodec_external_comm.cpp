@@ -19,7 +19,7 @@
 
 namespace OHOS {
 namespace MediaAVCodec {
-int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
+int32_t AVCodecExternalComm::NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
 {
     return AVCodecServiceFactory::GetInstance().NotifyExternalHDecInstances(instances);
 }

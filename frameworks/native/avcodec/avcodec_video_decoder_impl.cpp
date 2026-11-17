@@ -15,11 +15,11 @@
 
 #include "avcodec_video_decoder_impl.h"
 #include <pthread.h>
-#include <thread>
 #include "avcodec_trace.h"
 #include "avcodec_errors.h"
 #include "avcodec_log.h"
 #include "i_avcodec_service.h"
+#include "thread_utils.h"
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "AVCodecVideoDecoderImpl"};
@@ -363,14 +363,21 @@ int32_t AVCodecVideoDecoderImpl::SetReclaimCallback(const std::function<void()> 
 void AVCodecVideoDecoderImpl::OnReclaim()
 {
     isReclaimed_.store(true);
-    auto self = shared_from_this();
+    auto self = weak_from_this().lock();
+    if (self == nullptr) {
+        AVCODEC_LOGE_WITH_TAG("OnReclaim failed, decoder is not held by shared_ptr");
+        return;
+    }
     auto cb = std::atomic_load(&reclaimCallback_);
-    std::thread([self, cb] {
-        pthread_setname_np(pthread_self(), "AvcodecReclaim");
-        if (cb != nullptr && *cb) {
-            (*cb)();
-        }
-    }).detach();
+    if (cb == nullptr || *cb == nullptr) {
+        AVCODEC_LOGI_WITH_TAG("OnReclaim callback is null");
+        return;
+    }
+    int32_t ret = ThreadUtils::StartDetachedTask([self, cb] {
+        (void)pthread_setname_np(pthread_self(), "AvcodecReclaim");
+        (*cb)();
+    });
+    CHECK_AND_RETURN_LOG_WITH_TAG(ret == 0, "OnReclaim create thread failed, error: %{public}d", ret);
 }
 } // namespace MediaAVCodec
 } // namespace OHOS
