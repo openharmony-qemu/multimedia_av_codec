@@ -23,7 +23,6 @@
 #include "buffer/avbuffer_queue_define.h"
 #include "plugin/plugin_time.h"
 
-
 namespace OHOS {
 namespace Media {
 class SampleQueueCallback {
@@ -61,11 +60,35 @@ public:
     };
     SampleQueue() = default;
     virtual ~SampleQueue() = default;
+
+    Config config_{};
+    std::weak_ptr<SampleQueueCallback> sampleQueueCb_;
+
+    std::shared_ptr<AVBufferQueue> sampleBufferQueue_;
+    sptr<AVBufferQueueProducer> sampleBufferQueueProducer_;
+    sptr<AVBufferQueueConsumer> sampleBufferQueueConsumer_;
+
+    int64_t lastEnterSamplePts_{Plugins::HST_TIME_NONE};
+    int64_t lastOutSamplePts_{Plugins::HST_TIME_NONE};
+    int64_t lastEndSamplePts_{Plugins::HST_TIME_NONE};
+    int64_t startPtsToSwitch_{Plugins::HST_TIME_NONE};
+    SelectBitrateStatus switchStatus_{SelectBitrateStatus::NORMAL};
+    std::mutex statusMutex_;
+
+    std::mutex ptsMutex_;
+    std::set<int64_t> keyFramePtsSet_;
+
+    std::list<std::shared_ptr<AVBuffer>> rollbackBufferQueue_;
+
+    std::mutex waitListMutex_;
+    std::deque<uint32_t> switchBitrateWaitList_;
+    uint32_t nextSwitchBitrate_{0};
+
     MOCK_METHOD(Status, Init, (const Config& config), ());
     MOCK_METHOD(Status, SetSampleQueueCallback, (std::shared_ptr<SampleQueueCallback> sampleQueueCb), ());
     
     MOCK_METHOD(sptr<AVBufferQueueProducer>, GetBufferQueueProducer, (), ());
-    
+
     MOCK_METHOD(Status, RequestBuffer, (std::shared_ptr<AVBuffer>& sampleBuffer,
         const AVBufferConfig& config, int32_t timeoutMs), ());
     MOCK_METHOD(Status, PushBuffer, (std::shared_ptr<AVBuffer>& sampleBuffer, bool available), ());
@@ -97,29 +120,6 @@ public:
     MOCK_METHOD(Status, CopyBufferSlice, (std::shared_ptr<AVBuffer>&, std::shared_ptr<AVBuffer>&, int32_t), ());
     MOCK_METHOD(Status, RollbackBuffer, (std::shared_ptr<AVBuffer>&), ());
     MOCK_METHOD(uint64_t, NewGetCacheDuration, (), ());
-
-    Config config_{};
-    std::weak_ptr<SampleQueueCallback> sampleQueueCb_;
-
-    std::shared_ptr<AVBufferQueue> sampleBufferQueue_;
-    sptr<AVBufferQueueProducer> sampleBufferQueueProducer_;
-    sptr<AVBufferQueueConsumer> sampleBufferQueueConsumer_;
-
-    int64_t lastEnterSamplePts_{Plugins::HST_TIME_NONE};
-    int64_t lastOutSamplePts_{Plugins::HST_TIME_NONE};
-    int64_t lastEndSamplePts_{Plugins::HST_TIME_NONE};
-    int64_t startPtsToSwitch_{Plugins::HST_TIME_NONE};
-    SelectBitrateStatus switchStatus_{SelectBitrateStatus::NORMAL};
-    std::mutex statusMutex_;
-
-    std::mutex ptsMutex_;
-    std::set<int64_t> keyFramePtsSet_;
-
-    std::list<std::shared_ptr<AVBuffer>> rollbackBufferQueue_;
-
-    std::mutex waitListMutex_;
-    std::deque<uint32_t> switchBitrateWaitList_;
-    uint32_t nextSwitchBitrate_{0};
 };
 } // namespace Media
 } // namespace OHOS
