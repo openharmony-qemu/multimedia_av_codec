@@ -467,8 +467,9 @@ Status MPEG4DemuxerPlugin::SeekMs2FrameId(int64_t seekMs, uint32_t &frameId)
         [this](int64_t targetPts, uint32_t sampleIndex) {
             int64_t ptsUs = 0;
             int64_t dtsUs = 0;
+            int64_t relativePtsUs = 0;
             return GetReferenceSampleTime(sampleIndex, ptsUs, dtsUs) == Status::OK &&
-                targetPts < ptsUs - startPts_;
+                !__builtin_sub_overflow(ptsUs, startPts_, &relativePtsUs) && targetPts < relativePtsUs;
         });
     if (iter != refPtsOrder_.begin()) {
         --iter;

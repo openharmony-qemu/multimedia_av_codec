@@ -517,9 +517,11 @@ bool MPEG4SampleHelper::IsInputCoveredByPreviousSample(int64_t inputPts, int64_t
 {
     const auto& entry = sampleIndexEntry_;
     int64_t duration = 0;
+    int64_t sampleEndPts = 0;
     return IsAudioSampleIndexInRange(currentIndex) &&
         GetSampleDurationTicks(static_cast<uint32_t>(currentIndex - 1), duration) == Status::OK &&
-        inputPts < entry[currentIndex - 1].GetPts() + duration;
+        !__builtin_add_overflow(entry[currentIndex - 1].GetPts(), duration, &sampleEndPts) &&
+        inputPts < sampleEndPts;
 }
 
 bool MPEG4SampleHelper::ShouldStepBackForBaseAudioCoverage(int64_t inputPts, SeekMode flag,
@@ -540,8 +542,11 @@ bool MPEG4SampleHelper::ShouldStepBackForFirstNonBaseAudioSample(int64_t inputPt
 {
     const auto& entry = sampleIndexEntry_;
     int64_t duration = 0;
+    int64_t sampleEndPts = 0;
     return !isBaseTrack && currentIndex == 1 && !entry.empty() &&
-        GetSampleDurationTicks(0, duration) == Status::OK && inputPts <= entry[0].GetPts() + duration;
+        GetSampleDurationTicks(0, duration) == Status::OK &&
+        !__builtin_add_overflow(entry[0].GetPts(), duration, &sampleEndPts) &&
+        inputPts <= sampleEndPts;
 }
 
 bool MPEG4SampleHelper::ShouldStepBackForSyncPrerollSample(int64_t inputPts, bool isBaseTrack,
@@ -1981,7 +1986,10 @@ Status MPEG4SampleHelper::PrepareEditListEntry(const EditListEntry& edit, EditLi
         return Status::ERROR_INVALID_DATA;
     }
     if (!buildCtx.foundNonEmptyEdit && edit.mediaTime == -1) {
-        buildCtx.emptyEditsDuration += processCtx.editDuration;
+        if (__builtin_add_overflow(buildCtx.emptyEditsDuration, processCtx.editDuration,
+            &buildCtx.emptyEditsDuration)) {
+            return Status::ERROR_INVALID_DATA;
+        }
         processCtx.skipEntry = true;
         return Status::OK;
     }
@@ -2045,9 +2053,12 @@ Status MPEG4SampleHelper::BuildEditListSampleEntry(const SampleIndexEntry& oldEn
             processCtx.leadingDurations.emplace_back(processCtx.frameDuration);
         }
     } else {
-        int64_t correctedPts = processCtx.dtsCounter + currCtts + dtsShift_;
-        buildCtx.minCorrectedPts = buildCtx.minCorrectedPts < 0 ? correctedPts :
-            std::min(buildCtx.minCorrectedPts, correctedPts);
+        int64_t correctedPts = 0;
+        if (!__builtin_add_overflow(processCtx.dtsCounter, currCtts, &correctedPts) &&
+            !__builtin_add_overflow(correctedPts, dtsShift_, &correctedPts)) {
+            buildCtx.minCorrectedPts = buildCtx.minCorrectedPts < 0 ? correctedPts :
+                std::min(buildCtx.minCorrectedPts, correctedPts);
+        }
     }
     if (!outsideEdit || crossedAudioStart) {
         processCtx.editListStartEncountered = true;
@@ -2112,13 +2123,16 @@ Status MPEG4SampleHelper::AppendEditListSamples(EditListBuildContext& buildCtx,
 
 void MPEG4SampleHelper::FinalizeAppliedEditList(EditListBuildContext& buildCtx)
 {
-    if (buildCtx.minCorrectedPts >= 0) {
-        buildCtx.minCorrectedPts -= buildCtx.emptyEditsDuration;
+    if (buildCtx.minCorrectedPts >= 0 &&
+        !__builtin_sub_overflow(buildCtx.minCorrectedPts, buildCtx.emptyEditsDuration, &buildCtx.minCorrectedPts)) {
         bool isVideoLike = trackType_ == VIDEO_TYPE ||
             (trackType_ == AUXILIARY_TYPE && IsVideoMimeType(mimeType_));
         if (isVideoLike && buildCtx.minCorrectedPts > 0) {
             for (auto& entry : buildCtx.newEntries) {
-                entry.dts -= buildCtx.minCorrectedPts;
+                int64_t shiftedDts = 0;
+                if (!__builtin_sub_overflow(entry.dts, buildCtx.minCorrectedPts, &shiftedDts)) {
+                    entry.dts = shiftedDts;
+                }
             }
         }
     }

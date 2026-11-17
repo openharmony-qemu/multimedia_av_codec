@@ -56,7 +56,7 @@ std::shared_ptr<ReferenceParserManager> ReferenceParserManager::Create(CodecType
                                                                        std::vector<uint32_t> &IFramePos)
 {
     std::shared_ptr<ReferenceParserManager> loader = std::make_shared<ReferenceParserManager>();
-    if (!loader->Init()) {
+    if (loader == nullptr || !loader->Init()) {
         return nullptr;
     }
     loader->referenceParser_ = loader->createFunc_(codecType, IFramePos);

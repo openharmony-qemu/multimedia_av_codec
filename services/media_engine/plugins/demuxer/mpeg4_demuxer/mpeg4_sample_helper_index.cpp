@@ -621,6 +621,7 @@ Status MPEG4SampleHelper::CalculateSampleTableSummary()
     sampleTableSummary_ = SampleTableSummary {};
     sampleTableSummary_.maxDtsEnd = INT64_MIN;
     sampleTableSummary_.maxPtsEnd = INT64_MIN;
+    FALSE_RETURN_V_NOLOG(rawCount <= UINT32_MAX, Status::ERROR_INVALID_DATA);
     sampleTableSummary_.rawSampleCount = static_cast<uint32_t>(rawCount);
     sampleTableSummary_.logicalSampleCount = CalculateLogicalSampleCount(sampleTableSummary_.rawSampleCount);
     FALSE_RETURN_V_NOLOG(sampleTableSummary_.logicalSampleCount > 0, Status::ERROR_INVALID_DATA);
@@ -1439,7 +1440,7 @@ void MPEG4SampleHelper::CalculateDtsShift()
     dtsShift_ = 0;
     for (const auto& entry : cttsEntry_) {
         if (entry.delta < 0) {
-            dtsShift_ = std::max(dtsShift_, static_cast<int64_t>(-entry.delta));
+            dtsShift_ = std::max(dtsShift_, -static_cast<int64_t>(entry.delta));
         }
     }
 }
