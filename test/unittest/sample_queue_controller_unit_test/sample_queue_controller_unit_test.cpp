@@ -138,15 +138,18 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION, TestSize.Level1
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
     // case duration min
+    strategy->bufferDurationForPlaying = 0;
     strategy->duration = 1;
     sampleQueueController_->SetBufferingDuration(strategy);
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
-    EXPECT_EQ(sampleQueueController_->bufferingDuration_, 0);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), S_TO_US);
+    EXPECT_EQ(sampleQueueController_->bufferingDuration_, S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     sampleQueueController_->DisableFirstBufferingDuration();
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
     // case duration max
+    strategy->bufferDurationForPlaying = 3;
     strategy->duration = 99;
     sampleQueueController_->SetBufferingDuration(strategy);
     EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 3 * S_TO_US);
@@ -184,6 +187,12 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION_FOR_PLAYING, Tes
     sampleQueueController_->DisableFirstBufferingDuration();
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
+    // case strategy nullptr
+    sampleQueueController_->SetBufferingDuration(nullptr);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), STOP_PRODUCE_WATER_LOOP);
+    EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
+
     auto strategy = std::make_shared<Plugins::PlayStrategy>();
 
     // case duration for playing normal
@@ -199,23 +208,41 @@ HWTEST_F(SampleQueueControllerUnitTest, TEST_BUFFERING_DURATION_FOR_PLAYING, Tes
     EXPECT_EQ(sampleQueueController_->bufferingDuration_, 10 * S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
-    // case duration for playing max
-    strategy->bufferDurationForPlaying = 99;
+    // case duration <= duration for playing, reject and keep state
+    strategy->bufferDurationForPlaying = 15;
     sampleQueueController_->SetBufferingDuration(strategy);
     EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
-    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 5 * S_TO_US);
-    sampleQueueController_->DisableFirstBufferingDuration();
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
+    EXPECT_EQ(sampleQueueController_->bufferingDuration_, 10 * S_TO_US);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 
-    // case duration for playing min
+    // case duration for playing max, clamp to MAX_DURATION 20
+    strategy->duration = 25;
+    strategy->bufferDurationForPlaying = 21;
+    sampleQueueController_->SetBufferingDuration(strategy);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_TRUE(sampleQueueController_->isSetFirstBufferingDuration_);
+    EXPECT_EQ(sampleQueueController_->bufferingDuration_, MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->firstBufferingDuration_, MAX_DURATION * S_TO_US);
+    sampleQueueController_->DisableFirstBufferingDuration();
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
+    EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
+
+    // case duration for playing min, negative rejected and keep state
     strategy->bufferDurationForPlaying = -1;
     sampleQueueController_->SetBufferingDuration(strategy);
-    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
-    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), 5 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), MAX_DURATION * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
-    sampleQueueController_->DisableFirstBufferingDuration();
+
+    // case duration for playing zero, only set bufferingDuration_
+    strategy->duration = 10;
+    strategy->bufferDurationForPlaying = 0;
+    sampleQueueController_->SetBufferingDuration(strategy);
     EXPECT_EQ(sampleQueueController_->GetBufferingDuration(), 10 * S_TO_US);
+    EXPECT_EQ(sampleQueueController_->GetPlayBufferingDuration(), START_CONSUME_WATER_LOOP);
     EXPECT_FALSE(sampleQueueController_->isSetFirstBufferingDuration_);
 }
 
