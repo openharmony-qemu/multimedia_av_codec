@@ -402,18 +402,17 @@ bool Source::CanAutoSelectBitRate()
 void Source::SetInterruptState(bool isInterruptNeeded)
 {
     MEDIA_LOG_D("Source OnInterrupted %{public}d", isInterruptNeeded);
-    std::unique_lock<std::mutex> lock(mutex_);
-    isInterruptNeeded_ = isInterruptNeeded;
-    lock.unlock();
     std::shared_ptr<Plugins::SourcePlugin> plugin;
     {
+        std::unique_lock<std::mutex> lock(mutex_);
+        isInterruptNeeded_.store(isInterruptNeeded);
         std::lock_guard<std::mutex> pluginLock(pluginMutex_);
         plugin = plugin_;
     }
+    seekCond_.notify_all();
     if (plugin != nullptr) {
         plugin->SetInterruptState(isInterruptNeeded);
     }
-    seekCond_.notify_all();
 }
 
 Plugins::Seekable Source::GetSeekable()
