@@ -1694,9 +1694,7 @@ void MPEG4SampleHelper::NormalizeCttsEntries(uint32_t sttsSampleCount)
     normalizedEntries.reserve(cttsEntry_.size() + 1);
     uint32_t remaining = sttsSampleCount;
     for (const auto& entry : cttsEntry_) {
-        if (entry.count == 0) {
-            continue;
-        }
+        FALSE_CONTINUE_NOLOG(entry.count != 0);
         if (remaining == 0) {
             MEDIA_LOG_W("Ignore trailing ctts entries beyond stts sample count");
             break;
@@ -1727,9 +1725,7 @@ bool MPEG4SampleHelper::RepairStscEntries()
             (hasPrevious && entry.first <= stscEntry_[index - PREVIOUS_ENTRY_INDEX_OFFSET].first) ||
             entry.first < index - 1 ||
             entry.count == 0 || entry.id == 0;
-        if (!invalid) {
-            continue;
-        }
+        FALSE_CONTINUE_NOLOG(invalid);
         ++repairCount;
         if (hasNext) {
             entry.first = stscEntry_[index].first - 1;
@@ -1806,9 +1802,7 @@ Status MPEG4SampleHelper::ValidateAndRepairStsc(uint32_t& sttsSampleCount)
                 "Invalid stsc first chunk order");
         }
     }
-    if (!stscRepaired) {
-        return Status::OK;
-    }
+    FALSE_RETURN_V_NOLOG(stscRepaired, Status::OK);
     uint32_t mappedSampleCount = GetMappedStscSampleCount(sttsSampleCount);
     FALSE_RETURN_V_MSG_E(mappedSampleCount > 0, Status::ERROR_INVALID_DATA, "stsc maps no samples");
     if (mappedSampleCount < sttsSampleCount) {
@@ -1822,9 +1816,7 @@ Status MPEG4SampleHelper::ValidateAndRepairStsc(uint32_t& sttsSampleCount)
 
 Status MPEG4SampleHelper::PreBuildProcessAndCheck()
 {
-    if (isFragmented_) {
-        return Status::OK;
-    }
+    FALSE_RETURN_V_NOLOG(!isFragmented_, Status::OK);
     if (sttsEntry_.empty() && sampleSizeCount_ == 0 && sampleSizes_.empty() && chunkOffsets_.empty() &&
         stscEntry_.empty()) {
         // FFmpeg accepts an otherwise valid track that carries no samples. Keep it as a non-playable track
@@ -1904,9 +1896,7 @@ bool MPEG4SampleHelper::IsSyncSample(const std::vector<StssEntry>& syncSamples, 
         // mime) as keyframe, while other tracks fall back to the first sample only.
         return NeedParseAudioInfo(mimeType_, trackType_) || sampleIndex == 0;
     }
-    if (allSamplesSync) {
-        return true;
-    }
+    FALSE_RETURN_V_NOLOG(!allSamplesSync, true);
     auto it = std::lower_bound(syncSamples.begin(), syncSamples.end(), sampleIndex,
         [](const StssEntry& entry, uint32_t index) { return entry.index < index; });
     return it != syncSamples.end() && it->index == sampleIndex;
@@ -1921,9 +1911,7 @@ int64_t MPEG4SampleHelper::FindPrevClosestIndex(const std::vector<SampleIndexEnt
     int64_t found = -1;
     int64_t foundDts = std::numeric_limits<int64_t>::min();
     for (size_t i = 0; i < entries.size(); ++i) {
-        if (entries[i].dts > timestampPts) {
-            break;
-        }
+        FALSE_BREAK_NOLOG(entries[i].dts <= timestampPts);
         bool isCandidate = anyFrame || IsSyncSample(syncSamples, allSamplesSync, static_cast<uint32_t>(i));
         bool isNewerDts = found < 0 || entries[i].dts > foundDts;
         if (isCandidate && isNewerDts) {
