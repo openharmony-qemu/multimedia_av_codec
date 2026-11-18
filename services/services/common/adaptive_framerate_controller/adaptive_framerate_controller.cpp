@@ -57,14 +57,21 @@ void FramerateCalculator::OnFrameConsumed(int64_t pts, bool render)
         return;
     }
 
-    if ((static_cast<int32_t>(lastFramerate_.load()) == MIN_FRAMERATE || status_ == Status::STOPPED) &&
-        configuredFramerate_ > MIN_FRAMERATE) {
-        SetFramerate2ConfiguredFramerate();
+    bool needRegister = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(afcMutex_);
+        if ((static_cast<int32_t>(lastFramerate_.load()) == MIN_FRAMERATE || status_ == Status::STOPPED) &&
+            configuredFramerate_ > MIN_FRAMERATE) {
+            SetFramerate2ConfiguredFramerate();
+        }
+        if (status_ == Status::INITIALIZED || status_ == Status::STOPPED) {
+            lastAdjustmentTime_ = std::chrono::steady_clock::now();
+            status_ = Status::RUNNING;
+            needRegister = true;
+        }
     }
-    if (status_ == Status::INITIALIZED || status_ == Status::STOPPED) {
-        lastAdjustmentTime_ = std::chrono::steady_clock::now();
+    if (needRegister) {
         Register2AFC();
-        status_ = Status::RUNNING;
     }
 
     if (behaviorAnalyzer_) {
