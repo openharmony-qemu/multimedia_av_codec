@@ -15,6 +15,7 @@
 
 #ifndef VIDEO_CODEC_LOADER_H
 #define VIDEO_CODEC_LOADER_H
+#include <mutex>
 #include "codecbase.h"
 #include "codeclistbase.h"
 
@@ -33,7 +34,9 @@ public:
     void Close();
 
 protected:
+    std::recursive_mutex mutex_;
     std::shared_ptr<void> codecHandle_ = nullptr;
+
 private:
     using CreateByNameFuncType = void (*)(const std::string &name, std::shared_ptr<CodecBase> &codec);
     using GetCapabilityFuncType = int32_t (*)(std::vector<CapabilityData> &caps);

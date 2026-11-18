@@ -15,9 +15,10 @@
 
 #ifndef VP9_DECODER_LOADER_H
 #define VP9_DECODER_LOADER_H
-#include "video_codec_loader.h"
 #include "codecbase.h"
 #include "codeclistbase.h"
+#include "video_codec_loader.h"
+
 namespace OHOS {
 namespace MediaAVCodec {
 class Vp9DecoderLoader : public VideoCodecLoader {
@@ -31,7 +32,6 @@ private:
     void CloseLibrary();
     static Vp9DecoderLoader &GetInstance();
 
-    std::mutex mutex_;
     int32_t vp9DecoderCount_ = 0;
 };
 } // namespace MediaAVCodec

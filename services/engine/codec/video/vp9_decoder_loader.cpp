@@ -34,15 +34,15 @@ std::shared_ptr<CodecBase> Vp9DecoderLoader::CreateByName(const std::string &nam
 
     CodecBase *noDeleterPtr = nullptr;
     {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
         CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, nullptr, "Create codec by name failed: init error");
         noDeleterPtr = loader.Create(name).get();
         CHECK_AND_RETURN_RET_LOG(noDeleterPtr != nullptr, nullptr, "Create vpxdecoder by name failed");
         ++(loader.vp9DecoderCount_);
     }
     auto deleter = [&loader](CodecBase *ptr) {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
-        VpxDecoder *codec = static_cast<VpxDecoder*>(ptr);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
+        VpxDecoder *codec = static_cast<VpxDecoder *>(ptr);
         codec->DecStrongRef(codec);
         --(loader.vp9DecoderCount_);
         loader.CloseLibrary();
@@ -53,15 +53,17 @@ std::shared_ptr<CodecBase> Vp9DecoderLoader::CreateByName(const std::string &nam
 int32_t Vp9DecoderLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
 {
     Vp9DecoderLoader &loader = GetInstance();
-    std::lock_guard<std::mutex> lock(loader.mutex_);
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "Get capability failed: init error");
     int32_t ret = loader.GetCaps(caps);
     loader.CloseLibrary();
     return ret;
 }
 
-Vp9DecoderLoader::Vp9DecoderLoader() : VideoCodecLoader(VP9_DECODER_LIB_PATH,
-    VP9_DECODER_CREATE_FUNC_NAME, VP9_DECODER_GETCAPS_FUNC_NAME) {}
+Vp9DecoderLoader::Vp9DecoderLoader()
+    : VideoCodecLoader(VP9_DECODER_LIB_PATH, VP9_DECODER_CREATE_FUNC_NAME, VP9_DECODER_GETCAPS_FUNC_NAME)
+{
+}
 
 void Vp9DecoderLoader::CloseLibrary()
 {
