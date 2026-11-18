@@ -14,6 +14,7 @@
  */
 #ifndef AUDIO_RAW_DECODER_PLUGIN_H
 #define AUDIO_RAW_DECODER_PLUGIN_H
+#include <mutex>
 #include "plugin/codec_plugin.h"
 namespace OHOS {
 namespace Media {
@@ -58,6 +59,7 @@ public:
     }
 
 private:
+    std::mutex avMutex_;
     Status GetMetaData(const std::shared_ptr<Meta> &meta);
     bool CheckFormat();
     int32_t GetFormatBytes(AudioSampleFormat format);
