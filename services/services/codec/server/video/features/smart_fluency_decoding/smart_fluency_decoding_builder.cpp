@@ -90,6 +90,8 @@ SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Fo
         int32_t onlyIFrame = 0;
         config_.subFeature = (format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) &&
             onlyIFrame != 0) ? SfdSubFeature::IFRAME_ONLY : SfdSubFeature::RATIO;
+        AVCODEC_LOGI("Current SFD feature: %{public}s",
+                     config_.subFeature == SfdSubFeature::IFRAME_ONLY ? "IFRAME_ONLY" : "RATIO");
     }
     double speed = DEFAULT_PLAYBACK_SPEED;
     if (format.GetDoubleValue(Tag::VIDEO_DECODER_SPEED, speed)) {

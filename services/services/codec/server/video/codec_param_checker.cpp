@@ -845,6 +845,7 @@ int32_t OnlyIFrameChecker(CapabilityData &capData, Format &format, CodecScenario
                                 capData.mimeType == CodecMimeType::VIDEO_VVC,
         AVCS_ERR_INVALID_VAL, "Param invalid, codec type not support decoder only i frame");
 
+    AVCODEC_LOGI("AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME checked successful");
     return AVCS_ERR_OK;
 }
 
