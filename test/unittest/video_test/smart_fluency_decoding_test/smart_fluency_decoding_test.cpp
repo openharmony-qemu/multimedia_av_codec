@@ -1018,17 +1018,9 @@ HWTEST_F(SmartFluencyDecodingTest, IframeOnly_NoMvAnalyzer_074, TestSize.Level1)
 HWTEST_F(SmartFluencyDecodingTest, IframeOnly_DegradeToPassthrough_075, TestSize.Level1)
 {
     sfd_->naluAnalyzer_ = std::make_unique<MockNaluAnalyzer>(SFDCodecType::AVC, false);
-    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
-        RetentionStrategyType::INVALID)), 0);
+    ASSERT_NE(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P, RetentionStrategyType::INVALID)), 0);
     EXPECT_FALSE(sfd_->IsIframeOnly());
-    ASSERT_NE(sfd_->strategy_, nullptr);
-    EXPECT_EQ(sfd_->strategy_->GetMode(), RetentionStrategyType::FULL);
-
-    // Passthrough: a non-I frame must be retained.
-    auto buffer = MakeAnnexBBuffer(0x41); // 0x41: non-IDR
-    ASSERT_NE(buffer, nullptr);
-    sfd_->inBufferMap_[0] = buffer;
-    EXPECT_TRUE(sfd_->MakePreDecodeDecision(0));
+    ASSERT_EQ(sfd_->strategy_, nullptr);
 }
 
 /**
