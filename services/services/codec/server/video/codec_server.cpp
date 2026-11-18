@@ -453,19 +453,22 @@ int32_t CodecServer::StartCodecBaseWithReclaim(uint32_t &lackSize)
         "lackSize:%{public}u, instanceId:%{public}d, callerPid:%{public}d", ret,
         static_cast<int32_t>(trigger), ctx.lackMemorySize, instanceId_, caller_.pid);
     auto &rm = ReclaimManager::GetInstance();
-    if (rm.TryEvaluateAsync(trigger, ctx, instanceId_)) {
+    auto ticket = rm.TryEvaluateAsync(trigger, ctx, instanceId_);
+    if (ticket != nullptr) {
         AVCODEC_LOGI_WITH_TAG("Wait async reclaim for start retry, instanceId:%{public}d", instanceId_);
-        rm.WaitForAsyncEvaluate(RECLAIM_START_WAIT_MS);
+        rm.WaitForAsyncEvaluate(ticket, RECLAIM_START_WAIT_MS);
+    } else {
+        return ret;
     }
     if (rm.IsVictimReserved(instanceId_)) {
         AVCODEC_LOGI_WITH_TAG("Instance reserved as reclaim victim, skip start retry, instanceId:%{public}d",
             instanceId_);
         return ret;
     }
-    int32_t retryRet = codecBase_->Start(&lackSize);
+    ret = codecBase_->Start(&lackSize);
     AVCODEC_LOGI_WITH_TAG("Start retry after reclaim, ret:%{public}d, instanceId:%{public}d",
-        retryRet, instanceId_);
-    return retryRet;
+        ret, instanceId_);
+    return ret;
 }
 
 int32_t CodecServer::Start()

@@ -23,12 +23,13 @@ ReclaimManager &ReclaimManager::GetInstance()
     return instance;
 }
 
-bool ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId)
+std::shared_ptr<EvalTicket> ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx,
+                                                            int32_t triggerInstanceId)
 {
     (void)trigger;
     (void)ctx;
     (void)triggerInstanceId;
-    return false;
+    return nullptr;
 }
 } // namespace MediaAVCodec
 } // namespace OHOS

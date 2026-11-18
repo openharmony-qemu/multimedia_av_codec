@@ -18,7 +18,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/types.h>
@@ -28,6 +30,12 @@ namespace OHOS {
 namespace MediaAVCodec {
 class CodecServiceStub;
 struct KillCandidate;
+
+struct EvalTicket {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+};
 
 class ReclaimManager {
 public:
@@ -50,9 +58,9 @@ public:
         uint32_t lackMemorySize = 0;  // DMA 缺口（字节），插件经 Start 的 lackSize 出参给出
     };
 
-    bool Evaluate(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId = -1);
-    bool TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId = -1);
-    void WaitForAsyncEvaluate(uint32_t timeoutMs);
+    std::shared_ptr<EvalTicket> TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx,
+                                                 int32_t triggerInstanceId = -1);
+    void WaitForAsyncEvaluate(const std::shared_ptr<EvalTicket> &ticket, uint32_t timeoutMs);
     uint32_t GetMaxHwDecInstCnt();
     bool KillByPid(const KillCandidate &victim, Trigger trigger, uint32_t &freedMem);
     void ReportReclaimEvent(Trigger trigger, Operation operation, bool result, pid_t pid,
@@ -68,10 +76,8 @@ private:
     std::condition_variable evalGateCv_;
     bool evalBusy_ = false;
     std::unordered_set<int32_t> victimReservations_;
-    std::atomic<bool> asyncEvaluating_ = false;
-    std::mutex evalNotifyMutex_;
-    std::condition_variable evalNotifyCv_;
 
+    bool Evaluate(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId = -1);
     bool AcquireEvalSlot(int32_t instanceId);
     void ReleaseEvalSlot();
     bool ShouldSkipCreateEvaluate();

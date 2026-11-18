@@ -27,7 +27,7 @@
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "ReclaimManager"};
-constexpr uint32_t EVAL_GATE_WAIT_TIMEOUT_MS = 500; // 500ms
+constexpr uint32_t EVAL_GATE_WAIT_TIMEOUT_MS = 1000; // 1000ms
 constexpr double HW_DEC_HIGH_WATERMARK = 0.9; // 0.9 上水线90%
 constexpr double HW_DEC_RECLAIM_TARGET = 0.8; // 0.8 下水线80%
 } // namespace
@@ -136,23 +136,20 @@ bool ReclaimManager::ShouldSkipCreateEvaluate()
     return AVCodecServerManager::GetInstance().CountTotalHwDec() <= highWatermark;
 }
 
-bool ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId)
+std::shared_ptr<EvalTicket> ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx,
+                                                            int32_t triggerInstanceId)
 {
     if (trigger == Trigger::CREATE_HW_OVER_LIMIT && ShouldSkipCreateEvaluate()) {
         AVCODEC_LOGI("Skip async evaluate, below create watermark");
-        return false;
+        return nullptr;
     }
-    bool expected = false;
-    if (!asyncEvaluating_.compare_exchange_strong(expected, true)) {
-        AVCODEC_LOGI("Async evaluate already running, wait for it");
-        return true;
-    }
-    auto onFinish = [this] {
+    auto ticket = std::make_shared<EvalTicket>();
+    auto onFinish = [ticket] {
         {
-            std::lock_guard<std::mutex> lock(evalNotifyMutex_);
-            asyncEvaluating_.store(false);
+            std::lock_guard<std::mutex> lock(ticket->mtx);
+            ticket->done = true;
         }
-        evalNotifyCv_.notify_all();
+        ticket->cv.notify_all();
     };
     int ret = ThreadUtils::StartDetachedTask([this, trigger, ctx, triggerInstanceId, onFinish] {
         (void)Evaluate(trigger, ctx, triggerInstanceId);
@@ -161,16 +158,16 @@ bool ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ct
     if (ret != 0) {
         AVCODEC_LOGE("Create async evaluate thread failed, error: %{public}d", ret);
         onFinish();
-        return false;
+        return nullptr;
     }
-    return true;
+    return ticket;
 }
 
-void ReclaimManager::WaitForAsyncEvaluate(uint32_t timeoutMs)
+void ReclaimManager::WaitForAsyncEvaluate(const std::shared_ptr<EvalTicket> &ticket, uint32_t timeoutMs)
 {
-    std::unique_lock<std::mutex> lock(evalNotifyMutex_);
-    evalNotifyCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-        [this] { return !asyncEvaluating_.load(); });
+    CHECK_AND_RETURN_LOG(ticket != nullptr, "Eval ticket is nullptr");
+    std::unique_lock<std::mutex> lock(ticket->mtx);
+    ticket->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&ticket] { return ticket->done; });
 }
 
 void ReclaimManager::ReserveVictim(int32_t instanceId)
