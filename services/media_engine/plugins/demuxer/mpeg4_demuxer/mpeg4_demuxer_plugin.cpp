@@ -66,6 +66,7 @@ constexpr uint64_t HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN = 10;
 // 解析（found_keyframe_after_edit 等待后续关键帧）无法收敛，HEVC 轨保留容器 hvcC。
 constexpr int64_t HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM = 9;
 constexpr int64_t HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN = 10;
+constexpr size_t HEVC_KEEP_CONTAINER_SYNC_SAMPLE_COUNT = 2;
 constexpr int32_t FIRST_LEVEL_RANK = 100;
 constexpr int32_t SECOND_LEVEL_RANK = 95;
 constexpr int32_t THIRD_LEVEL_RANK = 50;
@@ -3221,11 +3222,11 @@ bool MPEG4DemuxerPlugin::ShouldKeepHevcContainerCsd(
         if (dataSource_ != nullptr && dataSource_->GetSize(fileSize) == Status::OK && fileSize > 0) {
             const uint64_t pos = static_cast<uint64_t>(sampleView.pos);
             if (pos <= std::numeric_limits<uint64_t>::max() /
-                    HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN &&
+                HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN &&
                 fileSize <= std::numeric_limits<uint64_t>::max() /
-                    HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM &&
+                HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM &&
                 pos * HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN >=
-                    fileSize * HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM) {
+                fileSize * HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM) {
                 return true;
             }
         }
@@ -3235,15 +3236,15 @@ bool MPEG4DemuxerPlugin::ShouldKeepHevcContainerCsd(
     // 该轨在初始化阶段无法解析出可用首关键帧，CSD 保留容器 hvcC。
     if (track.sampleHelper->GetCttsEntryCount() > 0 &&
         track.elstInitEmptyEdit > 0 && track.elstShiftStartTime > 0 &&
-        track.sampleHelper->GetSyncSamplesIndexFromStssEntry().size() == 2) {
+        track.sampleHelper->GetSyncSamplesIndexFromStssEntry().size() == HEVC_KEEP_CONTAINER_SYNC_SAMPLE_COUNT) {
         const int64_t emptyDuration = track.elstInitEmptyEdit;
         const int64_t mediaStart = track.elstShiftStartTime;
         if (emptyDuration <= std::numeric_limits<int64_t>::max() /
-                HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM &&
+            HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN &&
             mediaStart <= std::numeric_limits<int64_t>::max() /
-                HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN &&
+            HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM &&
             emptyDuration * HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN >=
-                mediaStart * HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM) {
+            mediaStart * HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM) {
             return true;
         }
     }

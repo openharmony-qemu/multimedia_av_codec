@@ -1716,12 +1716,14 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
-    // Dense materialization uses the same ceiling as FFmpeg mov_build_index() (MAX_TOTAL_SAMPLE_COUNT)
+    // Dense materialization uses the same ceiling as FFmpeg mov_build_index() (maxTotalSampleCount)
     // and is probed with nothrow first: std::vector reserve() aborts on std::bad_alloc under
     // -fno-exceptions, so an index too large for the device memory returns an error instead of crashing
     // (equivalent to FFmpeg's av_reallocp_array failure). Sparse playback stays available when memory is
     // insufficient; only dense-only paths (seek, complex edit list) are limited.
-    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_TOTAL_SAMPLE_COUNT, Status::ERROR_INVALID_DATA,
+    constexpr uint32_t maxTotalSampleCount =
+        std::numeric_limits<uint32_t>::max() / sizeof(SampleIndexEntry);
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= maxTotalSampleCount, Status::ERROR_INVALID_DATA,
         "Sample count exceeds total sample ceiling");
     size_t denseBytes = 0;
     FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),

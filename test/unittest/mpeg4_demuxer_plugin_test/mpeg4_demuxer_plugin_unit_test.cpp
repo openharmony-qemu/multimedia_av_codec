@@ -10980,7 +10980,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LongStreamDenseIndexSupp
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TotalSampleCeilingBoundary_001, TestSize.Level1)
 {
-    constexpr uint32_t ceiling = Plugins::MPEG4::MPEG4SampleHelper::MAX_TOTAL_SAMPLE_COUNT;
+    constexpr uint32_t ceiling = std::numeric_limits<uint32_t>::max() /
+        sizeof(Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry);
     Plugins::MPEG4::MPEG4SampleHelper helper;
     helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
     helper.mimeType_ = Plugins::MimeType::AUDIO_AAC;
@@ -11001,7 +11002,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TotalSampleCeilingBounda
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TotalSampleCeilingExceeded_001, TestSize.Level1)
 {
-    constexpr uint32_t ceiling = Plugins::MPEG4::MPEG4SampleHelper::MAX_TOTAL_SAMPLE_COUNT;
+    constexpr uint32_t ceiling = std::numeric_limits<uint32_t>::max() /
+        sizeof(Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry);
     Plugins::MPEG4::MPEG4SampleHelper helper;
     helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
     helper.mimeType_ = Plugins::MimeType::AUDIO_AAC;

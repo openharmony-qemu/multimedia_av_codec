@@ -125,7 +125,10 @@ bool SkipH264ScalingList(RbspContext& reader, uint32_t sizeOfScalingList)
             int32_t deltaScale = 0;
             FALSE_RETURN_V(reader.RbspReadSE(deltaScale), false);
             const int64_t scaleSum = static_cast<int64_t>(lastScale) + deltaScale + H264_SCALING_LIST_MOD;
-            nextScale = static_cast<int32_t>(scaleSum % H264_SCALING_LIST_MOD);
+            // % 的符号与被除数一致：deltaScale 由 RbspReadSE 读出可为负，scaleSum 可能为负，
+            // 需取非负余数（与 FFmpeg 的 (x + 256) & 255 等价），避免 nextScale 为负值破坏后续解析。
+            nextScale = static_cast<int32_t>(
+                (scaleSum % H264_SCALING_LIST_MOD + H264_SCALING_LIST_MOD) % H264_SCALING_LIST_MOD);
         }
         lastScale = (nextScale == 0) ? lastScale : nextScale;
     }
