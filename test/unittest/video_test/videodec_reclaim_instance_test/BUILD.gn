@@ -305,7 +305,7 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   ]
 
   deps = [
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:av_codec_engine_codeclist_mock",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:av_codec_engine_codeclist_server_mock",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:poc_consumer_listener",
     "$av_codec_root_dir/interfaces/kits/c:capi_packages",
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
