@@ -857,6 +857,107 @@ private:
     size_t maxReadSize_ = 0;
 };
 
+// DataSource returning a scripted status/size per ReadAt call, used to pin down the
+// error codes the demuxer read path must return (OK / ERROR_AGAIN / END_OF_STREAM).
+class ScriptedStatusDataSource : public DataSource {
+public:
+    struct Step {
+        Status status;
+        size_t bytes;
+    };
+
+    ScriptedStatusDataSource(std::vector<uint8_t> data, std::vector<Step> steps)
+        : data_(std::move(data)), steps_(std::move(steps)) {}
+
+    Status ReadAt(int64_t offset, std::shared_ptr<Buffer>& buffer, size_t expectedLen) override
+    {
+        Step step = steps_.empty() ? Step {Status::ERROR_AGAIN, 0} :
+            steps_[std::min(cursor_, steps_.size() - 1)];
+        ++cursor_;
+        if (step.bytes == 0) {
+            return step.status;
+        }
+        if (offset < 0 || buffer == nullptr || buffer->GetMemory() == nullptr ||
+            static_cast<size_t>(offset) >= data_.size()) {
+            return Status::END_OF_STREAM;
+        }
+        size_t available = data_.size() - static_cast<size_t>(offset);
+        size_t copySize = std::min({step.bytes, expectedLen, available});
+        size_t writeSize = buffer->GetMemory()->Write(data_.data() + offset, copySize, 0);
+        return writeSize > 0 ? step.status : Status::ERROR_UNKNOWN;
+    }
+
+    Status GetSize(uint64_t& size) override
+    {
+        size = data_.size();
+        return Status::OK;
+    }
+
+    Seekable GetSeekable() override
+    {
+        return Seekable::SEEKABLE;
+    }
+
+    int32_t GetStreamID() override
+    {
+        return 0;
+    }
+
+    bool IsDash() override
+    {
+        return false;
+    }
+
+private:
+    std::vector<uint8_t> data_;
+    std::vector<Step> steps_;
+    size_t cursor_ = 0;
+};
+
+// DataSource that rejects any ReadAt crossing EOF with END_OF_STREAM instead of a short
+// read, which is the behaviour that forces the read-ahead window to be clamped to EOF.
+class StrictEofDataSource : public DataSource {
+public:
+    explicit StrictEofDataSource(std::vector<uint8_t> data) : data_(std::move(data)) {}
+
+    Status ReadAt(int64_t offset, std::shared_ptr<Buffer>& buffer, size_t expectedLen) override
+    {
+        if (offset < 0 || buffer == nullptr || buffer->GetMemory() == nullptr) {
+            return Status::ERROR_INVALID_PARAMETER;
+        }
+        size_t start = static_cast<size_t>(offset);
+        if (start >= data_.size() || expectedLen > data_.size() - start) {
+            return Status::END_OF_STREAM;
+        }
+        size_t writeSize = buffer->GetMemory()->Write(data_.data() + start, expectedLen, 0);
+        return writeSize == expectedLen ? Status::OK : Status::ERROR_UNKNOWN;
+    }
+
+    Status GetSize(uint64_t& size) override
+    {
+        size = data_.size();
+        return Status::OK;
+    }
+
+    Seekable GetSeekable() override
+    {
+        return Seekable::SEEKABLE;
+    }
+
+    int32_t GetStreamID() override
+    {
+        return 0;
+    }
+
+    bool IsDash() override
+    {
+        return false;
+    }
+
+private:
+    std::vector<uint8_t> data_;
+};
+
 class BlockingReadAtDataSource final : public DataSource {
 public:
     explicit BlockingReadAtDataSource(std::vector<uint8_t> data) : data_(std::move(data)) {}
@@ -3465,6 +3566,12 @@ void Mpeg4DemuxerPluginUnitTest::RunInFlightAbaRace(InFlightAbaTestContext& cont
     ASSERT_TRUE(context.armSource);
     ASSERT_TRUE(context.waitUntilBlocked);
     ASSERT_TRUE(context.releaseSource);
+    // The race asserts an in-flight read actually reaches the armed DataSource.
+    // Drop any read-ahead data first so the first read of the racing thread must
+    // hit the source (the production cache stays enabled).
+    if (context.plugin->readCache_ != nullptr) {
+        context.plugin->readCache_->Invalidate();
+    }
     context.armSource();
     auto plugin = context.plugin;
     auto* readContinues = &context.readContinues;
@@ -4509,7 +4616,13 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioCompleteSampleD
     EXPECT_EQ(output.mediaAVBuffer->memory_->GetSize(), frame.size());
     EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
         output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()), frame);
-    EXPECT_EQ(source->readExpectedLens, std::vector<size_t>({sizeof(MPEG_AUDIO_TEST_HEADER), frame.size()}));
+    // The read-ahead cache batches the header probe and the payload into a single
+    // fill, so assert the batching and the delivered data rather than the exact
+    // per-read sizes of the legacy direct-read path.
+    ASSERT_FALSE(source->readExpectedLens.empty());
+    EXPECT_LE(source->readExpectedLens.size(), 2U);
+    EXPECT_EQ(source->readExpectedLens.front(), sizeof(MPEG_AUDIO_TEST_HEADER));
+    EXPECT_GE(source->readExpectedLens.back(), frame.size());
 }
 
 /**
@@ -4534,8 +4647,11 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MpegAudioDirectSizeQuery
     ASSERT_EQ(plugin.ReadSample(MPEG_AUDIO_TEST_TRACK_ID, output.mediaAVBuffer), Status::OK);
     EXPECT_EQ(std::vector<uint8_t>(output.mediaAVBuffer->memory_->GetAddr(),
         output.mediaAVBuffer->memory_->GetAddr() + output.mediaAVBuffer->memory_->GetSize()), frame);
-    EXPECT_EQ(source->readExpectedLens,
-        std::vector<size_t>({sizeof(MPEG_AUDIO_TEST_HEADER), sizeof(MPEG_AUDIO_TEST_HEADER), frame.size()}));
+    // Header probes stay exact; the payload is then served by one batched fill.
+    ASSERT_FALSE(source->readExpectedLens.empty());
+    EXPECT_LE(source->readExpectedLens.size(), 3U);
+    EXPECT_EQ(source->readExpectedLens.front(), sizeof(MPEG_AUDIO_TEST_HEADER));
+    EXPECT_GE(source->readExpectedLens.back(), frame.size());
 }
 
 /**
@@ -9809,6 +9925,73 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DemuxerDataReader_ReadFu
     EXPECT_EQ(dataSource->readOffsets[1], baseOffset + static_cast<int64_t>(shortReadSize));
     EXPECT_EQ(dataSource->readExpectedLens[0], requestSize);
     EXPECT_EQ(dataSource->readExpectedLens[1], requestSize - shortReadSize);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ReadSampleDataToBuffer_ErrorCodeParity_0001
+ * @tc.desc: Verify read failures keep the error codes of the former per-sample read path
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReadSampleDataToBuffer_ErrorCodeParity_0001,
+    TestSize.Level1)
+{
+    constexpr int32_t requestSize = 128;
+    std::vector<uint8_t> sourceData(static_cast<size_t>(requestSize) * 4, 0x3C);
+    struct StatusCase {
+        Status scripted;
+        Status expected;
+    };
+    const std::vector<StatusCase> statusCases = {
+        {Status::END_OF_STREAM, Status::END_OF_STREAM},
+        {Status::ERROR_UNKNOWN, Status::ERROR_UNKNOWN},
+        {Status::ERROR_AGAIN, Status::ERROR_AGAIN},
+    };
+    for (const auto& item : statusCases) {
+        Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+        auto source = std::make_shared<ScriptedStatusDataSource>(sourceData,
+            std::vector<ScriptedStatusDataSource::Step>{{item.scripted, 0}});
+        plugin.dataSource_ = source;
+        plugin.readTimeoutMs_.store(-1);
+        auto sample = std::make_shared<Plugins::MPEG4::Sample>();
+        ASSERT_NE(sample, nullptr);
+        EXPECT_EQ(plugin.ReadSampleDataToBuffer(sample, 0, requestSize), item.expected);
+    }
+
+    // A short read that is not enough to fill the sample stays END_OF_STREAM, as before.
+    Plugins::MPEG4::MPEG4DemuxerPlugin shortPlugin("avdemux_mpeg4");
+    auto shortSource = std::make_shared<ScriptedStatusDataSource>(sourceData,
+        std::vector<ScriptedStatusDataSource::Step>{{Status::OK, 16}, {Status::END_OF_STREAM, 0}});
+    shortPlugin.dataSource_ = shortSource;
+    shortPlugin.readTimeoutMs_.store(-1);
+    auto shortSample = std::make_shared<Plugins::MPEG4::Sample>();
+    ASSERT_NE(shortSample, nullptr);
+    EXPECT_EQ(shortPlugin.ReadSampleDataToBuffer(shortSample, 0, requestSize), Status::END_OF_STREAM);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ReadAheadCacheClampsToEof_0001
+ * @tc.desc: Verify the read-ahead window never requests past EOF, so the tail sample stays OK
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReadAheadCacheClampsToEof_0001, TestSize.Level1)
+{
+    constexpr int32_t sampleSize = 300;
+    std::vector<uint8_t> sourceData(static_cast<size_t>(sampleSize) * 2);
+    for (size_t i = 0; i < sourceData.size(); ++i) {
+        sourceData[i] = static_cast<uint8_t>(i % 256);
+    }
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto source = std::make_shared<StrictEofDataSource>(sourceData);
+    plugin.dataSource_ = source;
+    plugin.readTimeoutMs_.store(-1);
+    auto sample = std::make_shared<Plugins::MPEG4::Sample>();
+    ASSERT_NE(sample, nullptr);
+    const uint64_t tailPos = static_cast<uint64_t>(sampleSize);
+    ASSERT_EQ(plugin.ReadSampleDataToBuffer(sample, tailPos, sampleSize), Status::OK);
+    ASSERT_NE(sample->data, nullptr);
+    std::vector<uint8_t> actual(sample->data.get(), sample->data.get() + sampleSize);
+    std::vector<uint8_t> expected(sourceData.begin() + sampleSize, sourceData.end());
+    EXPECT_EQ(actual, expected);
 }
 
 /**
