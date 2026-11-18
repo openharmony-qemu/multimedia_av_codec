@@ -145,5 +145,11 @@ int32_t AVCodecServiceStub::Init(const sptr<IRemoteObject> &listener)
     UNITTEST_CHECK_AND_RETURN_RET_LOG(mock != nullptr, AVCS_ERR_UNKNOWN, "mock object is nullptr");
     return mock->Init(listener);
 }
+
+int32_t AVCodecServiceStub::NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
+{
+    (void)instances;
+    return AVCS_ERR_OK;
+}
 } // namespace MediaAVCodec
 } // namespace OHOS

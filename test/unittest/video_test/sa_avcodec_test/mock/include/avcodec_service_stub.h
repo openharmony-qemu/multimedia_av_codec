@@ -50,11 +50,7 @@ public:
     virtual int32_t VideoCallNotifyPiPState(const std::string &bundleName, const bool isFloatingWindow) = 0;
     virtual int32_t NotifyCamRegister(const bool camRegisterFlag) = 0;
     virtual int32_t Init(const sptr<IRemoteObject> &listener) = 0;
-    virtual int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
-    {
-        (void)instances;
-        return AVCS_ERR_OK;
-    }
+    virtual int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances) = 0;
     DECLARE_INTERFACE_DESCRIPTOR(u"IStandardAVCodecServiceInterface");
 };
 
