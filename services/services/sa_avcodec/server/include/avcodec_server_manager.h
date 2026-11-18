@@ -51,6 +51,7 @@ public:
     std::string GetCallerNameByPid(pid_t pid);
     std::unordered_map<std::string, uint32_t> GetHDecUsageStatistics();
     void SetInstanceInfoByInstanceId(int32_t instanceId, const InstanceInfo &info);
+    std::optional<InstanceInfo> UpdateInstanceMemoryByInstanceId(int32_t instanceId, uint32_t memory);
     std::vector<pid_t> GetActiveSecureDecoderPids();
     using InstanceInfoCallback = std::function<void(const CodecParamInfo &codecParam,
                                                    const std::string &forwardCallerName,
