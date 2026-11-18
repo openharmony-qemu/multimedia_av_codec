@@ -1793,8 +1793,8 @@ int32_t FCodec::ReplaceOutputSurfaceWhenRunning(sptr<Surface> newSurface)
     int32_t outputBufferCnt = 0;
     CHECK_AND_RETURN_RET_LOG(
         format_.GetIntValue(FMTKey::REQUIRED_OUT_BUFFER_CNT, outputBufferCnt) &&
-        outputBufferCnt >= DEFAULT_MIN_BUFFER_CNT, AVCS_ERR_INVALID_VAL,
-        "Invalid output buffer cnt: %{public}d", outputBufferCnt);
+        outputBufferCnt >= DEFAULT_MIN_BUFFER_CNT && outputBufferCnt <= DEFAULT_MAX_BUFFER_CNT, 
+        AVCS_ERR_INVALID_VAL, "Invalid output buffer cnt: %{public}d", outputBufferCnt);
     ret = SetQueueSize(newSurface, static_cast<uint32_t>(outputBufferCnt));
     if (ret != AVCS_ERR_OK) {
         UnRegisterListenerToSurface(newSurface);
