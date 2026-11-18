@@ -161,6 +161,15 @@ public:
     };
     static_assert(sizeof(SampleIndexEntry) == 24, "SampleIndexEntry must remain compact");
 
+    // Total media sample ceiling aligned with FFmpeg mov_build_index() (UINT_MAX / sizeof(AVIndexEntry)).
+    // The dense index materialization uses the same bound, so seek/read support matches FFmpeg up to the
+    // ceiling; long streams, e.g. a 32-hour AAC track with a single 5.4M-sample STTS run, are accepted
+    // instead of being rejected as invalid. On memory-constrained devices the nothrow precheck in
+    // BuildDenseSampleIndexEntries() fails gracefully (same as FFmpeg's av_reallocp_array failure) instead
+    // of attempting a multi-GB allocation, while per-table row counts (MAX_*_ENTRY_COUNT) stay bounded.
+    static constexpr uint32_t MAX_TOTAL_SAMPLE_COUNT =
+        static_cast<uint32_t>(std::numeric_limits<uint32_t>::max() / sizeof(SampleIndexEntry));
+
     using SampleIndexView = ::OHOS::Media::Plugins::MPEG4::SampleIndexView;
     struct CttsEntry {
         uint32_t count;

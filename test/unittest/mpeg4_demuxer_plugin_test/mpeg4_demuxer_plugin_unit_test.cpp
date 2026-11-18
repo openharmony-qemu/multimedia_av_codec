@@ -10930,7 +10930,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SparseCheckpointAndDense
 
 /**
  * @tc.name: Mpeg4DemuxerPlugin_LongStreamSparseOverSampleLimit_001
- * @tc.desc: A long stream (single STTS run above the 4M table sample cap) is accepted via the sparse
+ * @tc.desc: A long stream (single STTS run above the legacy 4M sample cap) is accepted via the sparse
  *           cursor without materializing the dense index, aligned with FFmpeg mov_build_index()
  * @tc.type: FUNC
  */
@@ -10954,23 +10954,64 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LongStreamSparseOverSamp
 }
 
 /**
- * @tc.name: Mpeg4DemuxerPlugin_LongStreamDenseIndexGuarded_001
- * @tc.desc: Materializing the dense index for a long stream fails gracefully (no allocation) and the
- *           sparse cursor keeps serving samples afterwards
+ * @tc.name: Mpeg4DemuxerPlugin_LongStreamDenseIndexSupported_001
+ * @tc.desc: A long stream above the legacy 4M sample cap materializes the dense index successfully,
+ *           aligned with FFmpeg mov_build_index()'s UINT_MAX / sizeof(AVIndexEntry) bound
  * @tc.type: FUNC
  */
-HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LongStreamDenseIndexGuarded_001, TestSize.Level1)
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LongStreamDenseIndexSupported_001, TestSize.Level1)
 {
     constexpr uint32_t longSampleCount = 5 * 1024 * 1024 + 1024;
     Plugins::MPEG4::MPEG4SampleHelper helper;
     PrepareSparseSampleHelper(helper, longSampleCount);
-    EXPECT_NE(helper.EnsureDenseIndex(), Status::OK);
-    EXPECT_TRUE(helper.sampleIndexEntry_.empty());
-    EXPECT_EQ(helper.GetSampleCount(), static_cast<size_t>(longSampleCount));
-
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    EXPECT_EQ(helper.GetSampleIndexState(), Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::DENSE);
+    EXPECT_EQ(helper.sampleIndexEntry_.size(), static_cast<size_t>(longSampleCount));
+    EXPECT_TRUE(helper.sparseCheckpoints_.empty());
     Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
     ASSERT_EQ(helper.GetSampleIndexView(0, view), Status::OK);
     EXPECT_EQ(view.pos, 100);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TotalSampleCeilingBoundary_001
+ * @tc.desc: A total sample count exactly at the FFmpeg-aligned ceiling is accepted
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TotalSampleCeilingBoundary_001, TestSize.Level1)
+{
+    constexpr uint32_t ceiling = Plugins::MPEG4::MPEG4SampleHelper::MAX_TOTAL_SAMPLE_COUNT;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper.mimeType_ = Plugins::MimeType::AUDIO_AAC;
+    helper.sttsEntry_ = {{ceiling, 1}};
+    helper.stscEntry_ = {{0, ceiling, 1}};
+    helper.sampleSizes_ = {1};
+    helper.hasDefaultStszSize_ = true;
+    helper.sampleSizeCount_ = ceiling;
+    helper.chunkOffsets_ = {0};
+    EXPECT_EQ(helper.FinalizeSampleTables(), Status::OK);
+    EXPECT_EQ(helper.GetSampleCount(), static_cast<size_t>(ceiling));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TotalSampleCeilingExceeded_001
+ * @tc.desc: A total sample count beyond the FFmpeg-aligned ceiling is still rejected
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TotalSampleCeilingExceeded_001, TestSize.Level1)
+{
+    constexpr uint32_t ceiling = Plugins::MPEG4::MPEG4SampleHelper::MAX_TOTAL_SAMPLE_COUNT;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::AUDIO_TYPE;
+    helper.mimeType_ = Plugins::MimeType::AUDIO_AAC;
+    helper.sttsEntry_ = {{ceiling + 1, 1}};
+    helper.stscEntry_ = {{0, 1, 1}};
+    helper.sampleSizes_ = {1};
+    helper.sampleSizeCount_ = 1;
+    helper.chunkOffsets_ = {0};
+    EXPECT_NE(helper.FinalizeSampleTables(), Status::OK);
+    EXPECT_TRUE(helper.IsSampleIndexEmpty());
 }
 
 /**

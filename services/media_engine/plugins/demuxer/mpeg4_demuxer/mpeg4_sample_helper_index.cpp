@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
 
 #include "common/log.h"
 #include "mpeg4_format_checker.h"
@@ -30,6 +31,16 @@ constexpr uint32_t MAX_TIMING_TABLE_SAMPLE_COUNT = 4 * 1024 * 1024;
 constexpr size_t MAX_SIMPLE_EDIT_ENTRY_COUNT = 2;
 constexpr size_t SKIP_SAMPLES_INFO_SIZE = 10;
 constexpr uint32_t BITS_PER_BYTE = 8;
+
+static bool CanAllocateBytes(size_t bytes)
+{
+    void* probe = ::operator new(bytes, std::nothrow);
+    if (probe == nullptr) {
+        return false;
+    }
+    ::operator delete(probe);
+    return true;
+}
 
 static bool AssignSampleIndex(int64_t currentIndex, uint32_t& sampleIndex)
 {
@@ -1705,10 +1716,19 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
-    // Long streams use the sparse cursor (no per-sample materialization); materializing a dense index is
-    // bounded here so an oversized sample table cannot allocate the whole sampleIndexEntry_ vector.
-    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_TIMING_TABLE_SAMPLE_COUNT, Status::ERROR_INVALID_DATA,
-        "Sample count exceeds dense index limit");
+    // Dense materialization uses the same ceiling as FFmpeg mov_build_index() (MAX_TOTAL_SAMPLE_COUNT)
+    // and is probed with nothrow first: std::vector reserve() aborts on std::bad_alloc under
+    // -fno-exceptions, so an index too large for the device memory returns an error instead of crashing
+    // (equivalent to FFmpeg's av_reallocp_array failure). Sparse playback stays available when memory is
+    // insufficient; only dense-only paths (seek, complex edit list) are limited.
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_TOTAL_SAMPLE_COUNT, Status::ERROR_INVALID_DATA,
+        "Sample count exceeds total sample ceiling");
+    size_t denseBytes = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
+        sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_INVALID_DATA, "Dense index size overflow");
+    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_INVALID_DATA,
+        "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
         FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,

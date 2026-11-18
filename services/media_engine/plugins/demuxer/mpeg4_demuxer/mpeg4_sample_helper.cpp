@@ -35,13 +35,8 @@ constexpr uint32_t TRUN_HEADER_SIZE = 8; // version/flags + sample_count
 constexpr uint64_t MAX_TRUN_PAYLOAD_BYTES = 8 + static_cast<uint64_t>(MAX_TRUN_SAMPLES) * 16; // 16B per sample
 constexpr uint32_t MAX_TIMING_TABLE_ENTRY_COUNT = 4 * 1024 * 1024;
 constexpr uint32_t MAX_TIMING_TABLE_SAMPLE_COUNT = 4 * 1024 * 1024;
-// Per-table row counts stay conservatively bounded (4M), while the total media sample ceiling follows
-// FFmpeg mov_build_index() (UINT_MAX / sizeof(AVIndexEntry)) so long streams, e.g. a 32-hour AAC track
-// with a single 5.4M-sample STTS run, are accepted instead of being rejected as invalid data.
-constexpr uint32_t MAX_TOTAL_SAMPLE_COUNT =
-    static_cast<uint32_t>(std::numeric_limits<uint32_t>::max() / sizeof(MPEG4SampleHelper::SampleIndexEntry));
 constexpr uint32_t MAX_SAMPLE_TABLE_ENTRY_COUNT = MAX_TIMING_TABLE_SAMPLE_COUNT;
-constexpr uint32_t MAX_SAMPLE_TABLE_SAMPLES = MAX_TOTAL_SAMPLE_COUNT;
+constexpr uint32_t MAX_SAMPLE_TABLE_SAMPLES = MPEG4SampleHelper::MAX_TOTAL_SAMPLE_COUNT;
 constexpr int64_t NEXT_FRAME = 1;
 constexpr int64_t PREVIOUS_FRAME = 0;
 constexpr int64_t MAX_SAMPLES_PER_FRAME = 1024;
