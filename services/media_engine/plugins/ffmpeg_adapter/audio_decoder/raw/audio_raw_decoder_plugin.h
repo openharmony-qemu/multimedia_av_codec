@@ -59,7 +59,7 @@ public:
     }
 
 private:
-    mutable std::mutex avMutex_;
+    std::mutex avMutex_;
     Status GetMetaData(const std::shared_ptr<Meta> &meta);
     bool CheckFormat();
     int32_t GetFormatBytes(AudioSampleFormat format);
