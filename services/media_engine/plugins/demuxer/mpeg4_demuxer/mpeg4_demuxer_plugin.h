@@ -216,8 +216,7 @@ private:
     Status ParseAVFirstFrameForTrack(uint32_t trackId);
     Status GetSeekableVideoOrUnseekableFirstFrame(const std::shared_ptr<MPEG4AtomParser::Track>& track,
         uint32_t trackId, std::shared_ptr<MPEG4Sample>& mpeg4Sample, uint32_t originalSampleIndex);
-    uint32_t GetFirstSyncSampleIndex(const MPEG4AtomParser::Track& track) const;
-    bool ShouldKeepHevcContainerCsd(const MPEG4AtomParser::Track& track) const;
+    uint32_t GetFirstSyncSampleIndex(const std::shared_ptr<MPEG4AtomParser::Track>& track) const;
     Status ReadAudioMetadataProbeSample(const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t trackId,
         const std::shared_ptr<MPEG4Sample>& mpeg4Sample, bool& sampleReady);
     void ProbeAacInbandSbrWindow(const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t trackId,

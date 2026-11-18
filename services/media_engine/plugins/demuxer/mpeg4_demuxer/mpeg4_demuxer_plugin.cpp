@@ -58,15 +58,6 @@ const uint32_t SETTIMER_TIMEOUT = 5;
 constexpr uint32_t DEFAULT_CACHE_LIMIT = 50 * 1024 * 1024;
 constexpr int32_t DEF_PROBE_SCORE_LIMIT = 50;
 constexpr uint32_t PROBE_SIZE = 5000000;
-// 与 FFmpegDemuxer 初始化首帧读取行为对齐：首样本位于文件后部时 FFmpeg 顺序读帧
-// 无法在初始化阶段读到该轨首帧，HEVC 轨保留容器 hvcC；此处仅作为比值阈值使用。
-constexpr uint64_t HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM = 7;
-constexpr uint64_t HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN = 10;
-// 首空 edit 时长与首个媒体 edit 起始时间接近时，FFmpeg 的 CTTS+editlist 首关键帧
-// 解析（found_keyframe_after_edit 等待后续关键帧）无法收敛，HEVC 轨保留容器 hvcC。
-constexpr int64_t HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM = 9;
-constexpr int64_t HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN = 10;
-constexpr size_t HEVC_KEEP_CONTAINER_SYNC_SAMPLE_COUNT = 2;
 constexpr int32_t FIRST_LEVEL_RANK = 100;
 constexpr int32_t SECOND_LEVEL_RANK = 95;
 constexpr int32_t THIRD_LEVEL_RANK = 50;
@@ -2676,7 +2667,7 @@ Status MPEG4DemuxerPlugin::GetSeekableVideoOrUnseekableFirstFrame(
     if (track != nullptr && seekable_ == Seekable::SEEKABLE && IsVideoType(*track)) {
         // Aligned with FFmpeg ParseVideoFirstFramesFull: the metadata-probe frame is the first stss
         // sync sample; sample 0 is kept when stss is absent/empty or out of range.
-        track->currentSampleIndex = GetFirstSyncSampleIndex(*track);
+        track->currentSampleIndex = GetFirstSyncSampleIndex(track);
     }
     // FindTrackById returns the same Track instance held by this function (shared_ptr from the
     // track list), so the cursor set above is visible to GetSeekableSample's internal lookup.
@@ -2694,13 +2685,13 @@ Status MPEG4DemuxerPlugin::GetSeekableVideoOrUnseekableFirstFrame(
 }
 
 uint32_t MPEG4DemuxerPlugin::GetFirstSyncSampleIndex(
-    const MPEG4AtomParser::Track& track) const
+    const std::shared_ptr<MPEG4AtomParser::Track>& track) const
 {
-    if (track.sampleHelper == nullptr) {
+    if (track == nullptr || track->sampleHelper == nullptr) {
         return 0;
     }
-    const auto& syncSamples = track.sampleHelper->GetSyncSamplesIndexFromStssEntry();
-    const uint32_t sampleCount = static_cast<uint32_t>(track.sampleHelper->GetSampleCount());
+    const auto& syncSamples = track->sampleHelper->GetSyncSamplesIndexFromStssEntry();
+    const uint32_t sampleCount = static_cast<uint32_t>(track->sampleHelper->GetSampleCount());
     // stssEntry_ is already 0-based: ParseStss/AppendStssEntry store sampleNumber - 1, so the
     // entries returned here are zero-based sample indexes aligned with currentSampleIndex.
     // Aligned with FFmpeg ParseVideoFirstFramesFull / Mp4CheckKeyFrame: probe the first stss sync
@@ -2834,11 +2825,6 @@ bool MPEG4DemuxerPlugin::ProcessVideoFirstFrame(const std::shared_ptr<MPEG4AtomP
     uint32_t trackId, const std::shared_ptr<MPEG4Sample>& mpeg4Sample)
 {
     if (!IsVideoType(*track) || streamParsers_ == nullptr) {
-        return true;
-    }
-    if (ShouldKeepHevcContainerCsd(*track)) {
-        // 与 FFmpeg 对齐：初始化阶段无法解析出可用首关键帧的 HEVC 轨不建立 parser，
-        // CSD 与帧均保留容器格式（hvcC/长度前缀）。
         return true;
     }
     if (track->hasMultipleCodecConfigs &&
@@ -3206,51 +3192,6 @@ Status MPEG4DemuxerPlugin::FillDrmSubsamples(MetaDrmCencInfo& cencInfo,
 }
 // LCOV_EXCL_STOP
 
-bool MPEG4DemuxerPlugin::ShouldKeepHevcContainerCsd(
-    const MPEG4AtomParser::Track& track) const
-{
-    if (track.sampleHelper == nullptr || track.sampleHelper->mimeType_ != MimeType::VIDEO_HEVC) {
-        return false;
-    }
-    // FFmpeg 的 ParseVideoFirstFramesFull 按文件顺序读帧，初始化阶段读到首样本位置
-    // 之前若其他轨已就绪/读到 EOF，该轨不会建立 parser，CSD 保留容器 hvcC。
-    const uint32_t firstSyncIndex = GetFirstSyncSampleIndex(track);
-    MPEG4SampleHelper::SampleIndexView sampleView;
-    if (track.sampleHelper->GetSampleIndexView(firstSyncIndex, sampleView) == Status::OK &&
-        sampleView.pos >= 0) {
-        uint64_t fileSize = 0;
-        if (dataSource_ != nullptr && dataSource_->GetSize(fileSize) == Status::OK && fileSize > 0) {
-            const uint64_t pos = static_cast<uint64_t>(sampleView.pos);
-            if (pos <= std::numeric_limits<uint64_t>::max() /
-                HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN &&
-                fileSize <= std::numeric_limits<uint64_t>::max() /
-                HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM &&
-                pos * HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_DEN >=
-                fileSize * HEVC_KEEP_CONTAINER_FIRST_SAMPLE_RATIO_NUM) {
-                return true;
-            }
-        }
-    }
-    // 首空 edit 时长 ≈ 首个媒体 edit 起始时间 且仅 2 个 stss 关键帧时，FFmpeg
-    // mov_fix_index 的 CTTS 分支在 edit 结束后等待下一个关键帧但不存在后续关键帧，
-    // 该轨在初始化阶段无法解析出可用首关键帧，CSD 保留容器 hvcC。
-    if (track.sampleHelper->GetCttsEntryCount() > 0 &&
-        track.elstInitEmptyEdit > 0 && track.elstShiftStartTime > 0 &&
-        track.sampleHelper->GetSyncSamplesIndexFromStssEntry().size() == HEVC_KEEP_CONTAINER_SYNC_SAMPLE_COUNT) {
-        const int64_t emptyDuration = track.elstInitEmptyEdit;
-        const int64_t mediaStart = track.elstShiftStartTime;
-        if (emptyDuration <= std::numeric_limits<int64_t>::max() /
-            HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN &&
-            mediaStart <= std::numeric_limits<int64_t>::max() /
-            HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM &&
-            emptyDuration * HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_DEN >=
-            mediaStart * HEVC_KEEP_CONTAINER_EMPTY_MEDIA_RATIO_NUM) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void MPEG4DemuxerPlugin::ConvertCsdToAnnexb(MPEG4AtomParser::Track& track, Meta &format, uint32_t trackIndex,
     bool parseVideoMetadataFromCsd)
 {
@@ -3264,15 +3205,14 @@ void MPEG4DemuxerPlugin::ConvertCsdToAnnexb(MPEG4AtomParser::Track& track, Meta 
     // FFmpeg keeps the container CSD when no packet exists to initialize the
     // parser. Do not convert an empty track's hvcC/avcC into Annex-B here.
     bool hasSamples = track.sampleHelper != nullptr && !track.sampleHelper->IsSampleIndexEmpty();
-    bool keepHevcContainerCsd = ShouldKeepHevcContainerCsd(track);
-    if (hasSamples && !keepHevcContainerCsd && HaveValidParser(mime) && streamParsers_ != nullptr &&
+    if (hasSamples && HaveValidParser(mime) && streamParsers_ != nullptr &&
         streamParsers_->ParserIsCreated(trackIndex) && !streamParsers_->ParserIsInited(trackIndex)) {
         if (extradata == nullptr || extradataSize <= 0 ||
             !streamParsers_->ConvertExtraDataToAnnexb(trackIndex, extradata, extradataSize)) {
             MEDIA_LOG_W("Initialize stream parser from CSD failed, track " PUBLIC_LOG_U32, trackIndex);
         }
     }
-    if (!keepHevcContainerCsd && HaveValidParser(mime) && streamParsers_ != nullptr &&
+    if (HaveValidParser(mime) && streamParsers_ != nullptr &&
         streamParsers_->ParserIsInited(trackIndex)) {
         PacketConvertInfo convertInfo {nullptr, 0, true};
         annexbReady = streamParsers_->ConvertPacketToAnnexb(trackIndex, &extradata, extradataSize, convertInfo);
