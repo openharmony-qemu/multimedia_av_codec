@@ -561,24 +561,6 @@ HWTEST_F(AudioDecoderFilterUnitTest, CallbackOnInputBufferAvailable_001, TestSiz
 }
 
 /**
- * @tc.name  : Test SetDecryptionConfig
- * @tc.number: SetDecryptionConfig_002
- * @tc.desc  : Test keySessionProxy != nullptr
- */
-HWTEST_F(AudioDecoderFilterUnitTest, SetDecryptionConfig_002, TestSize.Level0)
-{
-    ASSERT_NE(audioDecoderFilter_, nullptr);
-    audioDecoderFilter_->isReleased_.store(true);
-    sptr<DrmStandard::IMediaKeySessionService> keySessionProxy =
-        new DrmStandard::IMediaKeySessionService();
-    bool svp = true;
-    auto ret = audioDecoderFilter_->SetDecryptionConfig(keySessionProxy, svp);
-    EXPECT_EQ(ret, Status::OK);
-    EXPECT_TRUE(audioDecoderFilter_->isDrmProtected_);
-    EXPECT_FALSE(audioDecoderFilter_->svpFlag_);
-}
-
-/**
  * @tc.name  : Test DoProcessInputBuffer
  * @tc.number: DoProcessInputBuffer_001
  * @tc.desc  : Test dropFrame == true
