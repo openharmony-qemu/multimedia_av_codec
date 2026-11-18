@@ -24,7 +24,6 @@
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = { LOG_CORE, LOG_DOMAIN_SYSTEM_PLAYER, "SeiParserFilter" };
-constexpr float VIDEO_CAPACITY_RATE = 1.5F;
 constexpr int32_t DEFAULT_BUFFER_CAPACITY = 1024 * 1024;
 }
 
@@ -117,8 +116,8 @@ Status SeiParserFilter::PrepareInputBufferQueue()
     auto metaRes = trackMeta_->Get<Tag::VIDEO_HEIGHT>(videoHeight) && trackMeta_->Get<Tag::VIDEO_WIDTH>(videoWidth);
     int32_t capacity = DEFAULT_BUFFER_CAPACITY;
     if (metaRes) {
-        int64_t calcCapacity = static_cast<int64_t>(videoWidth) * static_cast<int64_t>(videoHeight) *
-            VIDEO_CAPACITY_RATE;
+        int64_t pixelCount = static_cast<int64_t>(videoWidth) * static_cast<int64_t>(videoHeight);
+        int64_t calcCapacity = pixelCount + pixelCount / 2;
         if (calcCapacity > 0 && calcCapacity <= INT32_MAX) {
             capacity = static_cast<int32_t>(calcCapacity);
         } else {
