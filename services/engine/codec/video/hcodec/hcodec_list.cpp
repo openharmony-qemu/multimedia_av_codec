@@ -415,7 +415,7 @@ void HCodecList::GetSupportedFeatureParam(const CodecVideoPortCap& hdiVideoCap,
             {AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME, "isSupportOnlyIFrame"}
         },
         {   static_cast<CodecHDI::VideoFeatureKey>(CODEC_VIDEO_FEATURE_OPEN_GOP),
-            {AVCapabilityFeature::VIDEO_ENCODER_OPEN_GOP , "isSupportOpenGop"}
+            {AVCapabilityFeature::VIDEO_ENCODER_OPEN_GOP, "isSupportOpenGop"}
         },
     };
 
