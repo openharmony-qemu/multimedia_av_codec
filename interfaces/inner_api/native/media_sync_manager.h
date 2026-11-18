@@ -15,6 +15,7 @@
 
 #ifndef HISTREAMER_PIPELINE_CORE_PIPELINE_CLOCK_H
 #define HISTREAMER_PIPELINE_CORE_PIPELINE_CLOCK_H
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <vector>
@@ -135,17 +136,17 @@ private:
     std::atomic<int64_t> lastReportMediaTime_ {HST_TIME_NONE};
     std::atomic<bool> isFrameAfterSeeked_ {false};
 
-    double videoInitialFrameRate_ {-1.0};
+    std::atomic<double> videoInitialFrameRate_ {-1.0};
 
     OHOS::Media::Mutex clockMutex_ {};
     float playRate_ {1.0f};
-    bool isSeeking_ {false};
+    std::atomic<bool> isSeeking_ {false};
     State clockState_ {State::PAUSED};
     int64_t delayTime_ {HST_TIME_NONE};
-    int64_t startPts_ {HST_TIME_NONE};
+    std::atomic<int64_t> startPts_ {HST_TIME_NONE};
     int64_t firstMediaTimeAfterSeek_ {HST_TIME_NONE};
     bool alreadySetSyncersShouldWait_ {false};
-    int64_t seekingMediaTime_ {HST_TIME_NONE};
+    std::atomic<int64_t> seekingMediaTime_ {HST_TIME_NONE};
     int64_t pausedMediaTime_ {HST_TIME_NONE};
     int64_t pausedClockTime_ {HST_TIME_NONE};
     int64_t minRangeStartOfMediaTime_ {HST_TIME_NONE};
@@ -156,7 +157,7 @@ private:
     int8_t currentRangeStartPriority_ {IMediaSynchronizer::NONE};
     int8_t currentRangeEndPriority_ {IMediaSynchronizer::NONE};
 
-    int64_t lastVideoBufferAbsPts_ {HST_TIME_NONE};
+    std::atomic<int64_t> lastVideoBufferAbsPts_ {HST_TIME_NONE};
 };
 } // namespace Pipeline
 } // namespace Media

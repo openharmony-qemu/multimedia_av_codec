@@ -167,11 +167,17 @@ Status SampleQueue::PushBuffer(std::shared_ptr<AVBuffer>& sampleBuffer, bool ava
     if (!IsEosFrame(sampleBuffer)) {
         UpdateLastEnterSamplePts(sampleBuffer->pts_);
     }
-    if (lastOutSamplePts_ == Plugins::HST_TIME_NONE) {
-        lastOutSamplePts_ = lastEnterSamplePts_ - 1;
+    int64_t lastOutSamplePts = lastOutSamplePts_.load(std::memory_order_acquire);
+    if (lastOutSamplePts == Plugins::HST_TIME_NONE) {
+        int64_t expected = Plugins::HST_TIME_NONE;
+        lastOutSamplePts_.compare_exchange_strong(expected, lastEnterSamplePts_.load(std::memory_order_acquire) - 1,
+            std::memory_order_release, std::memory_order_relaxed);
     }
-    if (lastEnterSamplePts_ < lastOutSamplePts_) {
-        lastOutSamplePts_ = lastEnterSamplePts_ - 1;
+    int64_t lastEnterSamplePts = lastEnterSamplePts_.load(std::memory_order_acquire);
+    lastOutSamplePts = lastOutSamplePts_.load(std::memory_order_acquire);
+    if (lastEnterSamplePts < lastOutSamplePts) {
+        lastOutSamplePts_.compare_exchange_strong(lastOutSamplePts, lastEnterSamplePts - 1,
+            std::memory_order_release, std::memory_order_relaxed);
     }
     MEDIA_LOG_DD(PUBLIC_LOG_S " PushBuffer pts=" PUBLIC_LOG_D64 " dts=" PUBLIC_LOG_D64 " duration=" PUBLIC_LOG_D64,
         config_.queueName_.c_str(), sampleBuffer->pts_, sampleBuffer->dts_, sampleBuffer->duration_);
