@@ -34,6 +34,8 @@ using namespace OHOS::MediaAVCodec;
 using namespace testing;
 using namespace testing::ext;
 
+#ifdef ONLY_FOR_FLAGSHIP_CHIP
+
 namespace {
 // Test data of the reclaim scenarios below.
 // Watermark truncation: the max hardware instance count is not divisible by 10.
@@ -118,11 +120,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimManager_HwCapZero_008
+ * @tc.name      : ReclaimManager_HwCapZero_009
  * @tc.desc      : No reclaim when hwCap is zero (capability query failure)
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_008, TestSize.Level1)
+HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_009, TestSize.Level1)
 {
     // empty capability array: simulate capability query failure returning hwCap = 0
     CodecAbilitySingleton::SetTestCapabilityArray({});
@@ -138,11 +140,11 @@ HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_HwCapZero_008, TestSize.Level1)
 }
 
 /**
- * @tc.name      : ReclaimManager_ZeroMaxInstance_008
+ * @tc.name      : ReclaimManager_ZeroMaxInstance_009
  * @tc.desc      : When hardware decoder maxInstance is 0, hwCap is 0 and no reclaim happens
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_ZeroMaxInstance_008, TestSize.Level1)
+HWTEST_F(ReclaimHwCapZeroTest, ReclaimManager_ZeroMaxInstance_009, TestSize.Level1)
 {
     CapabilityData hwDec;
     hwDec.codecName = "OMX.hisilicon.video.decoder.avc";
@@ -218,11 +220,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimManager_TruncateWatermarkTrigger_009
+ * @tc.name      : ReclaimManager_TruncateWatermarkTrigger_010
  * @tc.desc      : High watermark truncated when hwCap is not divisible by ratio
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkTrigger_009, TestSize.Level1)
+HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkTrigger_010, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(HW_CAP_NON_DIVISIBLE)});
     ASSERT_EQ(static_cast<uint32_t>(HW_CAP_NON_DIVISIBLE), ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
@@ -243,11 +245,11 @@ HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkTrigger
 }
 
 /**
- * @tc.name      : ReclaimManager_TruncateWatermarkNoTrigger_009
+ * @tc.name      : ReclaimManager_TruncateWatermarkNoTrigger_010
  * @tc.desc      : No reclaim when count+1 equals the truncated high watermark
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkNoTrigger_009, TestSize.Level1)
+HWTEST_F(ReclaimWatermarkTruncationTest, ReclaimManager_TruncateWatermarkNoTrigger_010, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(HW_CAP_NON_DIVISIBLE)});
     ASSERT_EQ(static_cast<uint32_t>(HW_CAP_NON_DIVISIBLE), ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
@@ -325,11 +327,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimStart_InsufficientHwReclaim_036
+ * @tc.name      : ReclaimStart_InsufficientHwReclaim_019
  * @tc.desc      : Start with INSUFFICIENT_HARDWARE_RESOURCES triggers reclaim then retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_InsufficientHwReclaim_036, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_InsufficientHwReclaim_019, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2) // first Start fails, retry succeeds after reclaim orchestration
@@ -343,11 +345,11 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_InsufficientHwReclaim_036, TestSize
 }
 
 /**
- * @tc.name      : ReclaimStart_NonDmaErrorNoReclaim_012
+ * @tc.name      : ReclaimStart_NonDmaErrorNoReclaim_013
  * @tc.desc      : Non-DMA start error does not trigger reclaim orchestration or retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_NonDmaErrorNoReclaim_012, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_NonDmaErrorNoReclaim_013, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1).WillOnce(Return(AVCS_ERR_UNKNOWN));
@@ -359,11 +361,11 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_NonDmaErrorNoReclaim_012, TestSize.
 }
 
 /**
- * @tc.name      : ReclaimStart_SurfaceModeStartFail_016
+ * @tc.name      : ReclaimStart_SurfaceModeStartFail_017
  * @tc.desc      : Input-surface mode start failure triggers reclaim retries
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_SurfaceModeStartFail_016, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_SurfaceModeStartFail_017, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
@@ -381,11 +383,11 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_SurfaceModeStartFail_016, TestSize.
 }
 
 /**
- * @tc.name      : ReclaimStart_FullFunctionAfterRetry_017
+ * @tc.name      : ReclaimStart_FullFunctionAfterRetry_018
  * @tc.desc      : Full lifecycle works after reclaim retry succeeds
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_017, TestSize.Level1)
+HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_018, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(3)
@@ -471,11 +473,11 @@ private:
 };
 
 /**
- * @tc.name      : ReclaimStart_DmaInsufficientReclaimRetry_036
+ * @tc.name      : ReclaimStart_DmaInsufficientReclaimRetry_021
  * @tc.desc      : Start NO_MEMORY with lackSize triggers MEM_INSUFFICIENT reclaim, retry succeeds
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaInsufficientReclaimRetry_036, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaInsufficientReclaimRetry_021, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
@@ -501,11 +503,11 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaInsufficientReclaimRetry_036, Test
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaNoCandidateStillRetry_013
+ * @tc.name      : ReclaimStart_DmaNoCandidateStillRetry_020
  * @tc.desc      : No candidate: reclaim frees nothing, Start still retries once
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaNoCandidateStillRetry_013, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaNoCandidateStillRetry_020, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
@@ -519,11 +521,11 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaNoCandidateStillRetry_013, TestSiz
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaPartialFreedStillRetry_013
+ * @tc.name      : ReclaimStart_DmaPartialFreedStillRetry_020
  * @tc.desc      : Candidates exhausted below lack: reclaim all, retry Start anyway
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaPartialFreedStillRetry_013, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaPartialFreedStillRetry_020, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
@@ -539,11 +541,11 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaPartialFreedStillRetry_013, TestSi
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaZeroLackNoReclaimNoRetry_013
+ * @tc.name      : ReclaimStart_DmaZeroLackNoReclaimNoRetry_020
  * @tc.desc      : lackSize 0: short-circuit before reclaim orchestration, original error returned, no retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroLackNoReclaimNoRetry_013, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroLackNoReclaimNoRetry_020, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1)
@@ -558,11 +560,11 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroLackNoReclaimNoRetry_013, Test
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaZeroDmaCandidateFiltered_013
+ * @tc.name      : ReclaimStart_DmaZeroDmaCandidateFiltered_020
  * @tc.desc      : Zero-dma candidate is filtered as useless for the gap (requireNonZeroDma)
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroDmaCandidateFiltered_013, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroDmaCandidateFiltered_020, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
@@ -580,11 +582,11 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaZeroDmaCandidateFiltered_013, Test
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaVictimReservedNoRetry_036
+ * @tc.name      : ReclaimStart_DmaVictimReservedNoRetry_021
  * @tc.desc      : Trigger instance reserved as victim: evaluation canceled, original NO_MEMORY, no retry
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaVictimReservedNoRetry_036, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaVictimReservedNoRetry_021, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1)
@@ -598,11 +600,11 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaVictimReservedNoRetry_036, TestSiz
 }
 
 /**
- * @tc.name      : ReclaimStart_DmaRetryStillNoMemory_036
+ * @tc.name      : ReclaimStart_DmaRetryStillNoMemory_021
  * @tc.desc      : Retry after reclaim still fails with NO_MEMORY
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaRetryStillNoMemory_036, TestSize.Level1)
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaRetryStillNoMemory_021, TestSize.Level1)
 {
     ExpectCreateAndInit();
     EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
@@ -624,11 +626,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimManager_LocalKillCandidateZeroDmaFiltered_054
+ * @tc.name      : ReclaimManager_LocalKillCandidateZeroDmaFiltered_026
  * @tc.desc      : DMA route filters zero-dma pids from memory-manager kill candidates; watermark route keeps them
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_LocalKillCandidateZeroDmaFiltered_054, TestSize.Level1)
+HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_LocalKillCandidateZeroDmaFiltered_026, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     std::vector<KillCandidate> owners = {
@@ -649,11 +651,11 @@ HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_LocalKillCandidateZeroDmaFilte
 }
 
 /**
- * @tc.name      : ReclaimManager_ExternalKillCandidateExcludedDmaRoute_054
+ * @tc.name      : ReclaimManager_ExternalKillCandidateExcludedDmaRoute_026
  * @tc.desc      : DMA route excludes external (lake-side) kill candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_ExternalKillCandidateExcludedDmaRoute_054, TestSize.Level1)
+HWTEST_F(ReclaimDmaKillFilterTest, ReclaimManager_ExternalKillCandidateExcludedDmaRoute_026, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     std::vector<KillCandidate> owners = {
@@ -742,11 +744,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimManager_ReclaimToLackStop_013
+ * @tc.name      : ReclaimManager_ReclaimToLackStop_014
  * @tc.desc      : Reclaim stops once freed memory meets lackMemorySize
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackStop_013, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackStop_014, TestSize.Level1)
 {
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 300);     // dma = 300: largest candidate, reclaimed first
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 200); // dma = 200
@@ -762,11 +764,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackStop_013, TestS
 }
 
 /**
- * @tc.name      : ReclaimManager_ReclaimToLackAll_013
+ * @tc.name      : ReclaimManager_ReclaimToLackAll_014
  * @tc.desc      : All candidates reclaimed when lack exceeds total freeable memory
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackAll_013, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackAll_014, TestSize.Level1)
 {
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 100);     // dma = 100
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 150); // dma = 150
@@ -779,11 +781,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackAll_013, TestSi
 }
 
 /**
- * @tc.name      : ReclaimManager_ReclaimToLackZeroLack_013
+ * @tc.name      : ReclaimManager_ReclaimToLackZeroLack_014
  * @tc.desc      : No reclaim when lack is zero
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroLack_013, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroLack_014, TestSize.Level1)
 {
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 100);     // dma = 100
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 200); // dma = 200
@@ -794,11 +796,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroLack_013, T
 }
 
 /**
- * @tc.name      : ReclaimManager_ReclaimToLackZeroDma_013
+ * @tc.name      : ReclaimManager_ReclaimToLackZeroDma_014
  * @tc.desc      : Candidate with zero DMA usage is filtered out
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroDma_013, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroDma_014, TestSize.Level1)
 {
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 0);
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 100); // dma = 100: reclaiming it meets lack = 50
@@ -810,11 +812,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_ReclaimToLackZeroDma_013, Te
 }
 
 /**
- * @tc.name      : ReclaimManager_AccumulatePartialSum_014
+ * @tc.name      : ReclaimManager_AccumulatePartialSum_015
  * @tc.desc      : Accumulated free memory matches exact partial sum
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulatePartialSum_014, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulatePartialSum_015, TestSize.Level1)
 {
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 250);     // dma = 250
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 150); // dma = 150
@@ -830,11 +832,11 @@ HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulatePartialSum_014, Te
 }
 
 /**
- * @tc.name      : ReclaimManager_AccumulateSamePid_014
+ * @tc.name      : ReclaimManager_AccumulateSamePid_015
  * @tc.desc      : Memory accumulated across multiple instances of the same pid
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulateSamePid_014, TestSize.Level1)
+HWTEST_F(ReclaimMemInsufficientTest, ReclaimManager_AccumulateSamePid_015, TestSize.Level1)
 {
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID, 100);     // same-pid instance 1, dma = 100
     AddHwDecoderInstance(LACK_FIRST_INSTANCE_ID + 1, 100); // same-pid instance 2, dma = 100
@@ -927,11 +929,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimManager_CandidateScopeSecure_015
+ * @tc.name      : ReclaimManager_CandidateScopeSecure_016
  * @tc.desc      : Secure hardware decoder is a reclaim candidate
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSecure_015, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSecure_016, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(3)}); // hwCap = 3
     ASSERT_EQ(3u, ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
@@ -951,11 +953,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSecure_015, Tes
 }
 
 /**
- * @tc.name      : ReclaimManager_CandidateScopeTriggerSelf_015
+ * @tc.name      : ReclaimManager_CandidateScopeTriggerSelf_016
  * @tc.desc      : Trigger process itself is excluded from candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeTriggerSelf_015, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeTriggerSelf_016, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
 
@@ -972,11 +974,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeTriggerSelf_015
 }
 
 /**
- * @tc.name      : ReclaimManager_CandidateScopeSwEncoder_015
+ * @tc.name      : ReclaimManager_CandidateScopeSwEncoder_016
  * @tc.desc      : Software decoders and encoders are excluded from candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSwEncoder_015, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSwEncoder_016, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
     // dma = 100: normal hardware decoder (kept after sw/encoder excluded)
@@ -998,11 +1000,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateScopeSwEncoder_015, 
 }
 
 /**
- * @tc.name      : ReclaimManager_ReclaimedExcludedCandidate_018
+ * @tc.name      : ReclaimManager_ReclaimedExcludedCandidate_022
  * @tc.desc      : Reclaimed instance is excluded from reclaim candidates
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcludedCandidate_018, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcludedCandidate_022, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
 
@@ -1022,11 +1024,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedExcludedCandidate_01
 }
 
 /**
- * @tc.name      : ReclaimManager_ReclaimedTwiceIdempotent_018
+ * @tc.name      : ReclaimManager_ReclaimedTwiceIdempotent_022
  * @tc.desc      : Reclaiming the same instance twice is idempotent
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedTwiceIdempotent_018, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedTwiceIdempotent_022, TestSize.Level1)
 {
     // dma = 100: reclaim target instance
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 20, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
@@ -1044,11 +1046,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_ReclaimedTwiceIdempotent_018,
 }
 
 /**
- * @tc.name      : ReclaimManager_CandidateSortDescending_019
+ * @tc.name      : ReclaimManager_CandidateSortDescending_023
  * @tc.desc      : Candidates sorted by DMA usage descending
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortDescending_019, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortDescending_023, TestSize.Level1)
 {
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 30, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 31, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300); // dma = 300
@@ -1060,11 +1062,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortDescending_019, 
 }
 
 /**
- * @tc.name      : ReclaimManager_CandidateSortTopN_019
+ * @tc.name      : ReclaimManager_CandidateSortTopN_023
  * @tc.desc      : Top-N candidates reclaimed by DMA usage descending
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortTopN_019, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortTopN_023, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(3)}); // hwCap = 3
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 33, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100);
@@ -1083,11 +1085,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CandidateSortTopN_019, TestSi
 // currently always true), which is not landed yet, so it is untestable for now.
 
 /**
- * @tc.name      : ReclaimManager_DynamicMemorySort_020
+ * @tc.name      : ReclaimManager_DynamicMemorySort_024
  * @tc.desc      : Dynamically updated DMA usage participates in sorting
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_DynamicMemorySort_020, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_DynamicMemorySort_024, TestSize.Level1)
 {
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 40, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100); // dma = 100
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 41, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 300); // dma = 300
@@ -1104,11 +1106,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_DynamicMemorySort_020, TestSi
 }
 
 /**
- * @tc.name      : ReclaimManager_EmptyCandidateFallback_021
+ * @tc.name      : ReclaimManager_EmptyCandidateFallback_025
  * @tc.desc      : Empty candidate set returns false and falls back to the memory manager
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateFallback_021, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateFallback_025, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
     // dma = 100: trigger-process instance (not a candidate)
@@ -1124,22 +1126,22 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateFallback_021, T
 }
 
 /**
- * @tc.name      : ReclaimManager_EmptyCandidateEmptyMap_021
+ * @tc.name      : ReclaimManager_EmptyCandidateEmptyMap_025
  * @tc.desc      : No candidate found in empty instance map
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateEmptyMap_021, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateEmptyMap_025, TestSize.Level1)
 {
     ASSERT_EQ(0u, AVCodecServerManager::GetInstance().CountTotalHwDec());
     EXPECT_FALSE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
 }
 
 /**
- * @tc.name      : ReclaimManager_CountSecureDec_025
+ * @tc.name      : ReclaimManager_CountSecureDec_030
  * @tc.desc      : CountSecureDec counts secure decoders by .secure name suffix
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CountSecureDec_025, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CountSecureDec_030, TestSize.Level1)
 {
     AddInstance(SCOPE_FIRST_INSTANCE_ID + 60, OTHER_PID, VideoCodecType::DECODER_HARDWARE, true, 100,
                 "OMX.test.video.decoder.avc.secure");
@@ -1158,11 +1160,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_CountSecureDec_025, TestSize.
 }
 
 /**
- * @tc.name      : ReclaimManager_HighWatermarkBoundaryNoTrigger_026
+ * @tc.name      : ReclaimManager_HighWatermarkBoundaryNoTrigger_031
  * @tc.desc      : No trigger when count+1 equals the high watermark
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryNoTrigger_026, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryNoTrigger_031, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(10)}); // hwCap = 10
     for (int32_t i = 0; i < 9; ++i) {  // fill 9 instances: count exactly equals high watermark
@@ -1176,11 +1178,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryNoTrigge
 }
 
 /**
- * @tc.name      : ReclaimManager_HighWatermarkBoundaryOverTrigger_026
+ * @tc.name      : ReclaimManager_HighWatermarkBoundaryOverTrigger_031
  * @tc.desc      : One instance over the high watermark triggers reclaim
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryOverTrigger_026, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryOverTrigger_031, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(10)}); // hwCap = 10
     for (int32_t i = 0; i < 10; ++i) {  // fill 10 instances: count+1 exceeds high watermark
@@ -1194,11 +1196,11 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_HighWatermarkBoundaryOverTrig
 }
 
 /**
- * @tc.name      : ReclaimManager_EraseOnReclaim_027
+ * @tc.name      : ReclaimManager_EraseOnReclaim_032
  * @tc.desc      : Erase on reclaim: instance map is the live set, no zombie stub
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EraseOnReclaim_027, TestSize.Level1)
+HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EraseOnReclaim_032, TestSize.Level1)
 {
     CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)}); // hwCap = 2
     auto &mgr = AVCodecServerManager::GetInstance();
@@ -1243,11 +1245,11 @@ public:
 };
 
 /**
- * @tc.name      : ReclaimManager_StubSurviveAfterErase_023
+ * @tc.name      : ReclaimManager_StubSurviveAfterErase_028
  * @tc.desc      : Stub survives server-side erase and keeps answering AV_ERR_RECLAIM
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_StubSurviveAfterErase_023, TestSize.Level1)
+HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_StubSurviveAfterErase_028, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     sptr<CodecServiceStub> stub = CodecServiceStub::Create(TEST_INSTANCE_ID);
@@ -1284,11 +1286,11 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_StubSurviveAfterErase_023, Test
 }
 
 /**
- * @tc.name      : ReclaimManager_LateDestroyStub_024
+ * @tc.name      : ReclaimManager_LateDestroyStub_029
  * @tc.desc      : Late DestroyStub is idempotent: null codecServer early-return and map miss no-op
  * @tc.type      : FUNC
  */
-HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_LateDestroyStub_024, TestSize.Level1)
+HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_LateDestroyStub_029, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     sptr<CodecServiceStub> stub = CodecServiceStub::Create(TEST_INSTANCE_ID + 1);
@@ -1319,3 +1321,5 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_LateDestroyStub_024, TestSize.L
 }
 } // namespace MediaAVCodec
 } // namespace OHOS
+
+#endif // ONLY_FOR_FLAGSHIP_CHIP

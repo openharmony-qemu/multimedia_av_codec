@@ -34,9 +34,9 @@
 
 namespace OHOS {
 namespace MediaAVCodec {
-static constexpr int32_t DEFAULT_WIDTH = 720;
-static constexpr int32_t DEFAULT_HEIGHT = 1280;
-static constexpr int32_t DEFAULT_PIXEL_FORMAT = static_cast<int32_t>(VideoPixelFormat::NV12);
+inline constexpr int32_t DEFAULT_WIDTH = 720;
+inline constexpr int32_t DEFAULT_HEIGHT = 1280;
+inline constexpr int32_t DEFAULT_PIXEL_FORMAT = static_cast<int32_t>(VideoPixelFormat::NV12);
 
 class VideoDecReclaimSample : public NoCopyable {
 public:

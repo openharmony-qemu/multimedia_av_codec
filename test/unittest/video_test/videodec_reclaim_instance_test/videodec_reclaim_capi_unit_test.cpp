@@ -24,6 +24,8 @@ using namespace OHOS;
 using namespace OHOS::MediaAVCodec;
 using namespace testing::ext;
 
+#ifdef ONLY_FOR_FLAGSHIP_CHIP
+
 namespace {
 class VideoDecReclaimCapiTest : public VideoDecReclaimTestBase {};
 
@@ -110,11 +112,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_Reregister_006, TestSize.Level
 }
 
 /**
- * @tc.name      : VideoDecReclaim_SoftwareCreateNoReclaim_007
+ * @tc.name      : VideoDecReclaim_SoftwareCreateNoReclaim_008
  * @tc.desc      : Software decoder creation does not trigger watermark evaluation
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SoftwareCreateNoReclaim_007, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SoftwareCreateNoReclaim_008, TestSize.Level1)
 {
     auto capability = CodecListMockFactory::GetCapabilityByCategory(CodecMimeType::VIDEO_AVC.data(), false,
                                                                   AVCodecCategory::AVCODEC_SOFTWARE);
@@ -136,11 +138,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SoftwareCreateNoReclaim_007, T
 }
 
 /**
- * @tc.name      : VideoDecReclaim_SecureDecoderByName_010
+ * @tc.name      : VideoDecReclaim_SecureDecoderByName_011
  * @tc.desc      : byname secure decoder (name ends .secure) is identified as secure
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderByName_010, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderByName_011, TestSize.Level1)
 {
     uint32_t capCount = 0;
     OH_AVCapability **capList = OH_AVCodec_GetCapabilityList(OH_AVCODEC_TYPE_VIDEO_DECODER, &capCount);
@@ -210,11 +212,11 @@ uint32_t FindSecureCapability(std::string &secureCodecName)
 }
 
 /**
- * @tc.name      : VideoDecReclaim_SecureDecoderLimit_011
+ * @tc.name      : VideoDecReclaim_SecureDecoderLimit_012
  * @tc.desc      : Secure decoder at capability limit: create fails, no reclaim or kill
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderLimit_011, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderLimit_012, TestSize.Level1)
 {
     std::string secureCodecName;
     int32_t maxInstances = static_cast<int32_t>(FindSecureCapability(secureCodecName));
@@ -246,11 +248,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderLimit_011, TestSi
 }
 
 /**
- * @tc.name      : VideoDecReclaim_UnreclaimedNoCallback_022
+ * @tc.name      : VideoDecReclaim_UnreclaimedNoCallback_027
  * @tc.desc      : Non-reclaimed instance never receives reclaim callback during lifecycle
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_UnreclaimedNoCallback_022, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_UnreclaimedNoCallback_027, TestSize.Level1)
 {
     auto victim = CreateVictim();
     ASSERT_NE(nullptr, victim);
@@ -277,11 +279,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_UnreclaimedNoCallback_022, Tes
 }
 
 /**
- * @tc.name      : VideoDecReclaim_CreateLatencyBelow_028
+ * @tc.name      : VideoDecReclaim_CreateLatencyBelow_033
  * @tc.desc      : Create latency below watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyBelow_028, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyBelow_033, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     std::vector<int64_t> samples =
@@ -291,11 +293,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyBelow_028, TestSi
 }
 
 /**
- * @tc.name      : VideoDecReclaim_CreateLatencyAt_028
+ * @tc.name      : VideoDecReclaim_CreateLatencyAt_033
  * @tc.desc      : Create latency at watermark including reclaim evaluation overhead
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyAt_028, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyAt_033, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
@@ -306,11 +308,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_CreateLatencyAt_028, TestSize.
 }
 
 /**
- * @tc.name      : VideoDecReclaim_StartLatencyBelow_029
+ * @tc.name      : VideoDecReclaim_StartLatencyBelow_034
  * @tc.desc      : Start latency below DMA watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyBelow_029, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyBelow_034, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     std::vector<int64_t> samples =
@@ -320,11 +322,11 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyBelow_029, TestSiz
 }
 
 /**
- * @tc.name      : VideoDecReclaim_StartLatencyAt_029
+ * @tc.name      : VideoDecReclaim_StartLatencyAt_034
  * @tc.desc      : Start latency at DMA watermark, print statistics
  * @tc.type      : FUNC
  */
-HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyAt_029, TestSize.Level1)
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyAt_034, TestSize.Level1)
 {
     if (codecName_.empty()) { GTEST_SKIP() << "No hardware decoder capability"; }
     auto fillers = FillHwDecoders(codecName_, TRIGGER_MAX_INSTANCES);
@@ -334,3 +336,5 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyAt_029, TestSize.L
     ReleaseInstances(fillers);
 }
 } // namespace
+
+#endif // ONLY_FOR_FLAGSHIP_CHIP

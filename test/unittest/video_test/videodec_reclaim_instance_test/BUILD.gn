@@ -114,6 +114,9 @@ ohos_unittest("videodec_reclaim_capi_async_unit_test") {
     "VIDEODEC_CAPI_UNIT_TEST",
     "VideoDecSample=VideoDecAsyncSample",
   ]
+  if (av_codec_enable_only_for_flagship_chip) {
+    defines += [ "ONLY_FOR_FLAGSHIP_CHIP" ]
+  }
 
   cflags = vcodec_unittest_cflags
 
@@ -179,6 +182,9 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
     "VIDEODEC_INNER_UNIT_TEST",
     "VideoDecSample=VideoDecAsyncSample",
   ]
+  if (av_codec_enable_only_for_flagship_chip) {
+    defines += [ "ONLY_FOR_FLAGSHIP_CHIP" ]
+  }
 
   cflags = vcodec_unittest_cflags
 
@@ -265,6 +271,9 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   defines += [ "SUPPORT_PRIORITY" ]
   if (av_codec_enable_special_codec) {
     defines += [ "AV_CODEC_AUDIO_SPECIAL_CAPACITY" ]
+  }
+  if (av_codec_enable_only_for_flagship_chip) {
+    defines += [ "ONLY_FOR_FLAGSHIP_CHIP" ]
   }
 
   sources = [
