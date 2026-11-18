@@ -1060,7 +1060,7 @@ public:
         if (appIndex == INVALID_APP_NAME_INDEX) {
             return;
         }
-        std::string key = JoinKey({std::to_string(appIndex), trigger, operation, result ? "SUCCESS" : "FAILED"});
+        std::string key = JoinKey({std::to_string(appIndex), trigger, operation, result ? "Success" : "Failed"});
         CreateOrIncrementMapCount(records_, key);
     }
 
@@ -1381,10 +1381,11 @@ void StatisticsEventInfo::OnSubmitEventInfo()
             CODEC_ERROR_INFO,                   getJsonField(CODEC_ERROR_INFO).CStr(),
             CODEC_INSTANCE_USAGE_INFO,          getJsonField(CODEC_INSTANCE_USAGE_INFO).CStr(),
             RESOLUTION_SPEC_INFO,               getJsonField(RESOLUTION_SPEC_INFO).CStr(),
-            CONTAINER_FORMAT_INFO,               getJsonField(CONTAINER_FORMAT_INFO).CStr(),
+            CONTAINER_FORMAT_INFO,              getJsonField(CONTAINER_FORMAT_INFO).CStr(),
             CODEC_MODE_INFO,                    getJsonField(CODEC_MODE_INFO).CStr(),
             ADVANCED_FEATURE_INFO,              getJsonField(ADVANCED_FEATURE_INFO).CStr(),
-            SECURE_DEC_ALLOC_BUF_FAILED_INFO, getJsonField(SECURE_DEC_ALLOC_BUF_FAILED_INFO).CStr()
+            SECURE_DEC_ALLOC_BUF_FAILED_INFO,   getJsonField(SECURE_DEC_ALLOC_BUF_FAILED_INFO).CStr(),
+            RECLAIM_INFO,                       getJsonField(RECLAIM_INFO).CStr()
         );
     }
 

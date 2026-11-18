@@ -35,27 +35,27 @@ constexpr double HW_DEC_RECLAIM_TARGET = 0.8; // 0.8 下水线80%
 namespace OHOS {
 namespace MediaAVCodec {
 namespace {
-const char *ReclaimTriggerToString(ReclaimManager::Trigger trigger)
+std::string ReclaimTriggerToString(ReclaimManager::Trigger trigger)
 {
     switch (trigger) {
         case ReclaimManager::Trigger::MEM_INSUFFICIENT:
-            return "MEM_INSUFFICIENT";
+            return "MemInsufficient";
         case ReclaimManager::Trigger::CREATE_HW_OVER_LIMIT:
-            return "CREATE_HW_OVER_LIMIT";
+            return "CreateOverLimit";
         default:
-            return "NONE";
+            return "None";
     }
 }
 
-const char *ReclaimOperationToString(ReclaimManager::Operation operation)
+std::string ReclaimOperationToString(ReclaimManager::Operation operation)
 {
-    static const std::map<ReclaimManager::Operation, const char *> operationMap = {
-        {ReclaimManager::Operation::RECLAIM_REGISTER, "RECLAIM_REGISTER"},
-        {ReclaimManager::Operation::INSTANCE_RECLAIM, "INSTANCE_RECLAIM"},
-        {ReclaimManager::Operation::PROCESS_KILL, "PROCESS_KILL"},
+    static const std::map<ReclaimManager::Operation, std::string> operationMap = {
+        {ReclaimManager::Operation::RECLAIM_REGISTER, "ReclaimRegister"},
+        {ReclaimManager::Operation::INSTANCE_RECLAIM, "InstanceReclaim"},
+        {ReclaimManager::Operation::PROCESS_KILL, "ProcessKill"},
     };
     auto it = operationMap.find(operation);
-    return it == operationMap.end() ? "UNKNOWN" : it->second;
+    return it == operationMap.end() ? "Unknown" : it->second;
 }
 } // namespace
 
