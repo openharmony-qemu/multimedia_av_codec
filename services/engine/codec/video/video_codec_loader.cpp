@@ -25,6 +25,7 @@ constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "
 
 int32_t VideoCodecLoader::Init()
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (codecHandle_ != nullptr) {
         return AVCS_ERR_OK;
     }
@@ -47,6 +48,7 @@ int32_t VideoCodecLoader::Init()
 
 void VideoCodecLoader::Close()
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     codecHandle_ = nullptr;
     createFunc_ = nullptr;
     getCapsFunc_ = nullptr;
@@ -55,6 +57,7 @@ void VideoCodecLoader::Close()
 
 std::shared_ptr<CodecBase> VideoCodecLoader::Create(const std::string &name)
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::shared_ptr<CodecBase> codec;
     (void)createFunc_(name, codec);
     return codec;
@@ -62,6 +65,7 @@ std::shared_ptr<CodecBase> VideoCodecLoader::Create(const std::string &name)
 
 int32_t VideoCodecLoader::GetCaps(std::vector<CapabilityData> &caps)
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return getCapsFunc_(caps);
 }
 } // namespace MediaAVCodec

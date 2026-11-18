@@ -34,15 +34,15 @@ std::shared_ptr<CodecBase> FCodecLoader::CreateByName(const std::string &name)
 
     CodecBase *noDeleterPtr = nullptr;
     {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
         CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, nullptr, "Create codec by name failed: init error");
         noDeleterPtr = loader.Create(name).get();
         CHECK_AND_RETURN_RET_LOG(noDeleterPtr != nullptr, nullptr, "Create fcodec by name failed: no memory");
         ++(loader.fcodecCount_);
     }
     auto deleter = [&loader](CodecBase *ptr) {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
-        FCodec *codec = reinterpret_cast<FCodec*>(ptr);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
+        FCodec *codec = reinterpret_cast<FCodec *>(ptr);
         codec->DecStrongRef(codec);
         --(loader.fcodecCount_);
         loader.CloseLibrary();
@@ -54,7 +54,7 @@ int32_t FCodecLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
 {
     FCodecLoader &loader = GetInstance();
 
-    std::lock_guard<std::mutex> lock(loader.mutex_);
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "Get capability failed: init error");
     int32_t ret = loader.GetCaps(caps);
     loader.CloseLibrary();

@@ -15,9 +15,10 @@
 
 #ifndef AV1_DECODER_LOADER_H
 #define AV1_DECODER_LOADER_H
-#include "video_codec_loader.h"
 #include "codecbase.h"
 #include "codeclistbase.h"
+#include "video_codec_loader.h"
+
 namespace OHOS {
 namespace MediaAVCodec {
 class Av1DecoderLoader : public VideoCodecLoader {
@@ -31,7 +32,6 @@ private:
     void CloseLibrary();
     static Av1DecoderLoader &GetInstance();
 
-    std::mutex mutex_;
     int32_t av1DecoderCount_ = 0;
 };
 } // namespace MediaAVCodec

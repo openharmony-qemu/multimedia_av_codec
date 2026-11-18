@@ -15,9 +15,10 @@
 
 #ifndef HEVC_DECODER_LOADER_H
 #define HEVC_DECODER_LOADER_H
-#include "video_codec_loader.h"
 #include "codecbase.h"
 #include "codeclistbase.h"
+#include "video_codec_loader.h"
+
 namespace OHOS {
 namespace MediaAVCodec {
 class HevcDecoderLoader : public VideoCodecLoader {
@@ -31,7 +32,6 @@ private:
     void CloseLibrary();
     static HevcDecoderLoader &GetInstance();
 
-    std::mutex mutex_;
     int32_t hevcDecoderCount_ = 0;
 };
 } // namespace MediaAVCodec

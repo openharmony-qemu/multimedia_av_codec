@@ -34,15 +34,15 @@ std::shared_ptr<CodecBase> HevcDecoderLoader::CreateByName(const std::string &na
 
     CodecBase *noDeleterPtr = nullptr;
     {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
         CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, nullptr, "Create codec by name failed: init error");
         noDeleterPtr = loader.Create(name).get();
         CHECK_AND_RETURN_RET_LOG(noDeleterPtr != nullptr, nullptr, "Create hevcdecoder by name failed");
         ++(loader.hevcDecoderCount_);
     }
     auto deleter = [&loader](CodecBase *ptr) {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
-        HevcDecoder *codec = static_cast<HevcDecoder*>(ptr);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
+        HevcDecoder *codec = static_cast<HevcDecoder *>(ptr);
         codec->DecStrongRef(codec);
         --(loader.hevcDecoderCount_);
         loader.CloseLibrary();
@@ -54,15 +54,17 @@ int32_t HevcDecoderLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
 {
     HevcDecoderLoader &loader = GetInstance();
 
-    std::lock_guard<std::mutex> lock(loader.mutex_);
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "Get capability failed: init error");
     int32_t ret = loader.GetCaps(caps);
     loader.CloseLibrary();
     return ret;
 }
 
-HevcDecoderLoader::HevcDecoderLoader() : VideoCodecLoader(HEVC_DECODER_LIB_PATH,
-    HEVC_DECODER_CREATE_FUNC_NAME, HEVC_DECODER_GETCAPS_FUNC_NAME) {}
+HevcDecoderLoader::HevcDecoderLoader()
+    : VideoCodecLoader(HEVC_DECODER_LIB_PATH, HEVC_DECODER_CREATE_FUNC_NAME, HEVC_DECODER_GETCAPS_FUNC_NAME)
+{
+}
 
 void HevcDecoderLoader::CloseLibrary()
 {
