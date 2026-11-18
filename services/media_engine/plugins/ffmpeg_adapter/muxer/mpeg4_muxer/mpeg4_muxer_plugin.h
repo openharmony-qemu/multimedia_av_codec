@@ -39,10 +39,8 @@ public:
 
     Status SetParameter(const std::shared_ptr<Meta> &param) override;
     Status SetUserMeta(const std::shared_ptr<Meta> &userMeta) override;
-    Status Reset() override
-    {
-        return Status::NO_ERROR;
-    }
+    Status Reset() override { return Status::NO_ERROR; }
+    void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys);
 
 private:
     Status WriteHeader();
@@ -77,6 +75,7 @@ private:
     bool useTimedMeta_ = false;
     bool needFree_ = false;
     bool hasAigc_ = false;
+    std::vector<std::string> extraAllowedUserMetaKeys_;
 };
 } // Mpeg4
 } // Plugins

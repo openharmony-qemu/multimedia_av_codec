@@ -229,10 +229,11 @@ Status MovSitTrack::Init(const std::shared_ptr<Meta> &trackDesc)
     FALSE_RETURN_V_MSG_E(ret == Status::NO_ERROR, ret, "timed meta base track init failed");
 
     isIOSSitTrack_ = true;
-    hdlrName_ = "Core Media Data Handler";
     predefined_ = FourCC2U32("mhlr");
     manufacturer_ = FourCC2U32("appl");
+    hdlrName_ = "Core Media Data Handler";
     trackDesc->Get<Tag::MEDIA_SIT_TRACK_COVER_TIME>(movSitTrackCoverTime_);
+    MEDIA_LOG_I("movSitTrackCoverTime_ is %{public}d", movSitTrackCoverTime_);
     return Status::NO_ERROR;
 }
 
@@ -264,15 +265,39 @@ void MovSitTrack::DisposeDuration()
     elstBox->data_.emplace_back(data);
 }
 
+/**
+ * hdlr in moov-sit_track-mdia--hdlr, after moov-sit_track-mdia-mdhd
+ */
 std::shared_ptr<HdlrBox> MovSitTrack::CreateHdlrBox()
 {
     std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
     FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
+    movHdlrBox->SetVersion(0);
+    movHdlrBox->SetFlags(0);
     movHdlrBox->predefined_ = predefined_;
-    movHdlrBox->manufacturer_ = manufacturer_;
-    movHdlrBox->nameSize_ = hdlrName_.size();
     movHdlrBox->handlerType_ = hdlrType_;
+    movHdlrBox->manufacturer_ = manufacturer_;
+    memset(movHdlrBox->reserved_, 0, sizeof(reserved_));
+    movHdlrBox->nameSize_ = hdlrName_.size();
     movHdlrBox->name_ = hdlrName_;
+    return movHdlrBox;
+}
+
+/**
+ * hdlr in moov-sit_track-mdia-minf-hdlr, after moov-sit_track-mdia-minf-gmhd
+ */
+std::shared_ptr<HdlrBox> MovSitTrack::CreateMdiaMinfHdlrBox()
+{
+    std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
+    movHdlrBox->SetVersion(0);
+    movHdlrBox->SetFlags(0);
+    movHdlrBox->predefined_ = FourCC2U32("dhlr");
+    movHdlrBox->handlerType_ = FourCC2U32("alis");
+    movHdlrBox->manufacturer_ = FourCC2U32("appl");
+    memset(movHdlrBox->reserved_, 0, sizeof(reserved_));
+    movHdlrBox->nameSize_ = 20;
+    movHdlrBox->name_ = "Core Media Data Handler";
     return movHdlrBox;
 }
 } // Mpeg4

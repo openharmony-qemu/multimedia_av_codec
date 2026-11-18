@@ -42,6 +42,7 @@ public:
     virtual Status WriteSample(uint32_t trackIndex, const std::shared_ptr<AVBuffer> &sample);
     virtual Status Stop();
     void OnEvent(const Plugins::PluginEvent &event) override;
+    void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys);
 
 private:
     uint64_t avcodecUniqueId_ = MediaAVCodec::AllocateUniqueId();

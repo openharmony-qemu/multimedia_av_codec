@@ -590,6 +590,18 @@ public:
     uint32_t trefTag_ = 0;
     std::vector<uint32_t> srcTrackIds_;
 };
+
+class GminBox : public FullBox {
+public:
+    GminBox(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0);
+    uint32_t GetSize() override;
+    int64_t Write(std::shared_ptr<AVIOStream> io) override;
+
+    uint16_t graphicsMode_ = 0x0040;
+    uint16_t opColor_[3] = {0, 0, 0};
+    uint16_t balance_ = 0;
+    uint16_t reserved_ = 0;
+};
 } // Mpeg4
 } // Plugins
 } // Media

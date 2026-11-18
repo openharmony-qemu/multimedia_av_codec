@@ -245,6 +245,7 @@ Mpeg4MuxerPlugin::~Mpeg4MuxerPlugin()
     moov_ = nullptr;
     boxParser_ = nullptr;
     tracks_.clear();
+    extraAllowedUserMetaKeys_.clear();
     MEDIA_LOG_D("%{public}" PRIu64 " Instances destroy", avcodecUniqueId_);
 }
 
@@ -627,15 +628,33 @@ bool Mpeg4MuxerPlugin::IsMetaKeyAllowed(const std::string& key)
         return true;;
     }
 
-    static const std::unordered_set<std::string> otherAllowedKeys = {
-        "com.apple.quicktime.still-image-time",
-        "com.apple.quicktime.content.identifier",
-    };
-    if (otherAllowedKeys.find(key) != otherAllowedKeys.end()) {
+    if (extraAllowedUserMetaKeys_.find(key) != extraAllowedUserMetaKeys_.end()) {
         MEDIA_LOG_D("The other meta key is %{public}s", key.c_str());
-        return true;;
+        return true;
     }
     return false;
+}
+
+void MediaMuxer::SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys)
+{
+    static constexpr size_t MIN_KEY_LEN = 5;
+    static constexpr size_t MAX_KEY_LEN = 128;
+
+    for (const auto& key : keys) {
+        if (key.length() < MIN_KEY_LEN || key.length() > MAX_KEY_LEN) {
+            MEDIA_LOG_D("invalid key length, skip: %{public}s", key.c_str());
+            continue;
+        }
+        if (key.compare(0, 4, "com.") != 0) {
+            MEDIA_LOG_W("key must start with 'com.', skip: %{public}s", prefix.c_str());
+            continue;
+        }
+        if (key.compare(0, 16, "com.openharmony.") == 0) {
+            continue;
+        }
+        extraAllowedUserMetaKeys_.push_back(key);
+    }
+    MEDIA_LOG_I("extraAllowedUserMetaKeys_ size is %{public}zu", extraAllowedUserMetaKeys_.size());
 }
 } // Mpeg4
 } // namespace Plugins

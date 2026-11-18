@@ -1291,6 +1291,34 @@ int64_t TrefBox::Write(std::shared_ptr<AVIOStream> io)
     WriteChild(io);
     return io->GetPos();
 }
+
+GminBox::GminBox(uint32_t size, std::string type, uint8_t version = 0, uint32_t flags = 0)
+    : FullBox(size, std::move(type), version, flags)
+{
+}
+
+uint32_t GminBox::GetSize()
+{
+    size_ = BOX_BASE_LEN + 12;
+    AppendChildSize();
+    return size_;
+}
+
+int64_t GminBox::Write(std::shared_ptr<AVIOStream> io)
+{
+    io->Write(size_);
+    io->Write(type_.data(), BOX_TYPE_LEN);
+    io->Write(version_);
+    io->Write(flags_, BOX_FLAGS_LEN);
+    io->Write(graphicsMode_);
+    for (auto &color : opColor_) {
+        io->Write(color);
+    }
+    io->Write(balance_);
+    io->Write(reserved_);
+    WriteChild(io);
+    return io->GetPos();
+}
 } // Mpeg4
 } // Plugins
 } // Media

@@ -559,5 +559,11 @@ void MediaMuxer::PrintWriteCount()
             track->mimeType_.c_str(), track->writeCount_);
     }
 }
+
+void MediaMuxer::SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys)
+{
+    FALSE_RETURN_MSG(mediaMuxerPlugin_ != nullptr, "plugin is nullptr");
+    mediaMuxerPlugin_->SetExtraAllowedUserMetaKeys(keys);
+}
 } // Media
 } // OHOS

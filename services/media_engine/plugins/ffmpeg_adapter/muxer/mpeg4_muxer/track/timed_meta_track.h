@@ -25,15 +25,22 @@ namespace Plugins {
 namespace Mpeg4 {
 class TimedMetaTrack : public BasicTrack {
 public:
+    enum class TimedMetaTrackType {
+        STANDARD_TRACK = 0,
+        SIT_TRACK = 1,
+    };
+
     TimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
         std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta);
     ~TimedMetaTrack() override;
     Status Init(const std::shared_ptr<Meta> &trackDesc) override;
     Status WriteSample(std::shared_ptr<AVIOStream> io, const std::shared_ptr<AVBuffer> &sample) override;
     Status WriteTailer() override;
-    Any GetPointer() override {return Any(this);}
-    std::shared_ptr<Meta> &GetTrackDesc() {return trackDesc_;}
+    Any GetPointer() override { return Any(this); }
+    std::shared_ptr<Meta> &GetTrackDesc() { return trackDesc_; }
+    virtual TimedMetaTrackType GetTimedMetaTrackType() { return TimedMetaTrackType::STANDARD_TRACK; }
     virtual std::shared_ptr<HdlrBox> CreateHdlrBox();
+    virtual std::shared_ptr<HdlrBox> CreateMdiaMinfHdlrBox() { return nullptr; }
 
 protected:
     virtual void DisposeDuration();
@@ -54,7 +61,9 @@ public:
     ~MovSitTrack() override {};
 
     Status Init(const std::shared_ptr<Meta> &trackDesc) override;
+    TimedMetaTrackType GetTimedMetaTrackType() override { return TimedMetaTrackType::SIT_TRACK; }
     std::shared_ptr<HdlrBox> CreateHdlrBox() override;
+    std::shared_ptr<HdlrBox> CreateMdiaMinfHdlrBox() override;
 
 protected:
     void DisposeDuration() override;

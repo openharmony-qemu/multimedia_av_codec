@@ -38,7 +38,7 @@ public:
     void AddMoovUdtaMetaBox();
     void SetEdtsBoxFlag(bool flag) {enableEdtsBox_ = flag;}
     std::shared_ptr<BasicBox> FileLevelMetaBoxGenerate(const std::shared_ptr<Meta> &param);
-    void SetMvhdTimeScale(uint32_t timeScale);
+    void SetMvhdTimeScale(uint32_t mvhdTimeScale);
 
 public:
     static std::string Uint32ToString(uint32_t num);
@@ -72,7 +72,6 @@ private:
     bool enableEdtsBox_ = true;
     bool isFirstVideoTrack_ = true;
     bool isFirstAudioTrack_ = true;
-    uint32_t mvhdTimeScale_ = 1000;  // set 1000 by default
 };
 } // Mpeg4
 } // Plugins
