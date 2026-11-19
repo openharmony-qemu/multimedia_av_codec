@@ -28,11 +28,11 @@ namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_DEMUXER, "MPEG4SampleHelper"};
 constexpr uint32_t MAX_REORDER_DELAY = 16;
 constexpr uint32_t MAX_TIMING_TABLE_SAMPLE_COUNT = 4 * 1024 * 1024;
-// Dense sample index allocation ceiling. Linux overcommit makes a nothrow allocation
-// probe succeed even when physical memory is insufficient, so the byte ceiling is the
-// primary guard against a tiny file declaring up to maxTotalSampleCount samples and
-// forcing a multi-GB dense index (OOM instead of graceful sparse fallback).
-constexpr size_t MAX_DENSE_INDEX_BYTES = 1ULL * 1024 * 1024 * 1024;
+// Dense sample index allocation ceiling (256 MiB ~ 11M entries). Linux overcommit makes a
+// nothrow allocation probe succeed even when physical memory is insufficient, so the byte
+// ceiling is the primary guard against a tiny file declaring up to maxTotalSampleCount
+// samples and forcing a multi-GB dense index (OOM instead of graceful sparse fallback).
+constexpr size_t MAX_DENSE_INDEX_BYTES = 256ULL * 1024 * 1024;
 constexpr size_t MAX_SIMPLE_EDIT_ENTRY_COUNT = 2;
 constexpr size_t SKIP_SAMPLES_INFO_SIZE = 10;
 constexpr uint32_t BITS_PER_BYTE = 8;
@@ -1740,7 +1740,7 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     // so cap the materialized index so a small crafted file cannot force a multi-GB dense index.
     FALSE_RETURN_V_MSG_E(denseBytes <= MAX_DENSE_INDEX_BYTES, Status::ERROR_INVALID_DATA,
         "Dense index exceeds byte ceiling, count=" PUBLIC_LOG_U64, expectedSampleCount);
-    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_INVALID_DATA,
+    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
         "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
     sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();

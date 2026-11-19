@@ -157,6 +157,7 @@ constexpr uint32_t TENC_V1_IS_PROTECTED_OFFSET = 5;
 constexpr uint32_t TENC_V1_PER_SAMPLE_IV_SIZE_OFFSET = 6;
 constexpr uint32_t TENC_V1_KID_OFFSET = 7;
 constexpr uint32_t TENC_PATTERN_BYTE_OFFSET = 5;
+constexpr uint32_t TENC_KID_SIZE = 16;
 constexpr uint32_t SUBSAMPLE_COUNT_SIZE = 2;
 constexpr uint32_t SUBSAMPLE_CLEAR_HEADER_LEN_SIZE = 2;
 constexpr uint32_t SUBSAMPLE_ENTRY_SIZE = 6;
@@ -2168,11 +2169,17 @@ Status MPEG4AtomParser::FinalizeParsedTrackSampleTables()
         if (lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
             Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
             if (denseRet != Status::OK) {
-                // Aligned with FFmpeg mov_build_index(): a failed index build (sample count over
-                // the ceiling or allocation failure) drops the dense index instead of failing moov
-                // parsing. Non-fragmented tracks keep sequential playback via the sparse index;
+                // Aligned with FFmpeg mov_build_index(): any failed index build (allocation
+                // failure or sample count over the ceiling) drops the dense index instead of
+                // failing moov parsing.
+                // Non-fragmented tracks keep sequential playback via the sparse index;
                 // dense-only paths (seek, complex edit list) remain limited and report on demand.
-                MEDIA_LOG_W("Build dense sample index failed, degrade, ret=" PUBLIC_LOG_D32, denseRet);
+                if (denseRet == Status::ERROR_NO_MEMORY) {
+                    MEDIA_LOG_E("Build dense sample index failed, out of memory, degrade, ret="
+                        PUBLIC_LOG_D32, denseRet);
+                } else {
+                    MEDIA_LOG_W("Build dense sample index failed, degrade, ret=" PUBLIC_LOG_D32, denseRet);
+                }
             }
         }
     }
@@ -5331,9 +5338,9 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint8_t version = tencData[0];
     // KID must be fully readable: tenc v0 needs 24 bytes (2 reserved), v1 needs 23 bytes
     // (patternByte). Rejecting on MIN_TENC_SIZE alone would read uninitialized bytes when
-    // version and box size mismatch.
-    uint32_t requiredSize = (version == 0) ? TENC_V0_KID_OFFSET + PSSH_UUID_SIZE :
-        TENC_V1_KID_OFFSET + PSSH_UUID_SIZE;
+    // version and box size mismatch. Unknown versions are treated as v1, same as FFmpeg.
+    uint32_t requiredSize = (version == 0) ? TENC_V0_KID_OFFSET + TENC_KID_SIZE :
+        TENC_V1_KID_OFFSET + TENC_KID_SIZE;
     FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= requiredSize, Status::ERROR_INVALID_DATA,
         "tenc box too small for version " PUBLIC_LOG_U32, version);
     // tenc v0: [version+flags(4)][reserved(1)][reserved(1)][isProtected(1)][perSampleIvSize(1)][KID(16)]
@@ -5348,9 +5355,9 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     lastTrack_->drmInfo.isEncrypted = (defaultIsProtected != 0);
     lastTrack_->drmInfo.perSampleIvSize = defaultPerSampleIvSize;
     errno_t memcpyRet = memcpy_s(lastTrack_->drmInfo.defaultCencInfo.keyId,
-        sizeof(lastTrack_->drmInfo.defaultCencInfo.keyId), &tencData[kidOffset], PSSH_UUID_SIZE);
+        sizeof(lastTrack_->drmInfo.defaultCencInfo.keyId), &tencData[kidOffset], TENC_KID_SIZE);
     FALSE_RETURN_V_MSG_E(memcpyRet == EOK, Status::ERROR_INVALID_OPERATION, "Copy tenc keyId failed");
-    lastTrack_->drmInfo.defaultCencInfo.keyIdLen = PSSH_UUID_SIZE;
+    lastTrack_->drmInfo.defaultCencInfo.keyIdLen = TENC_KID_SIZE;
     bool ivSizeInvalid = false;
     if (defaultPerSampleIvSize != 0 && defaultPerSampleIvSize != DRM_IV_SIZE_8 &&
             defaultPerSampleIvSize != DRM_IV_SIZE_16) {
