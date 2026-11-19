@@ -999,11 +999,8 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
     pendingWrittenFrame_ = {};
     VideoPixelFormat targetPixelFmt = outputPixelFmt_;
     AVPixelFormat ffmpegFormat;
-    if (bitDepth_ == BITS_PER_PIXEL_COMPONENT_10) {
-        ffmpegFormat = AVPixelFormat::AV_PIX_FMT_P010LE;
-    } else {
-        ffmpegFormat = ConvertPixelFormatToFFmpeg(targetPixelFmt);
-    }
+    ffmpegFormat = bitDepth_ == BITS_PER_PIXEL_COMPONENT_10 ? AVPixelFormat::AV_PIX_FMT_P010LE :
+                                                              ConvertPixelFormatToFFmpeg(targetPixelFmt);
     // yuv420 -> nv12 or nv21
     std::lock_guard<std::mutex> convertLock(convertDataMutex_);
     int32_t ret = ConvertVideoFrame(&scale_, cachedFrame_, scaleData_, scaleLineSize_, ffmpegFormat);
