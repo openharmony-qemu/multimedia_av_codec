@@ -814,7 +814,6 @@ int32_t CodecServiceStub::SetLowPowerPlayerMode(MessageParcel &data, MessageParc
 
 int32_t CodecServiceStub::QueueInputBuffer(MessageParcel &data, MessageParcel &reply)
 {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec listener is nullptr");
     uint32_t index = data.ReadUint32();
     AVCodecBufferInfo info;
@@ -856,7 +855,6 @@ int32_t CodecServiceStub::RenderOutputBufferAtTime(MessageParcel &data, MessageP
 {
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
 
-    std::shared_lock<std::shared_mutex> lock(mutex_);
     uint32_t index = data.ReadUint32();
     int64_t renderTimestampNs = data.ReadInt64();
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec listener is nullptr");

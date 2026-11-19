@@ -277,12 +277,11 @@ void CodecListenerProxy::OnReclaim()
     needNotify_.store(false);
     MessageParcel data;
     MessageParcel reply;
-    MessageOption option(MessageOption::TF_SYNC);
-    option.SetWaitTime(500); // 500ms
+    MessageOption option(MessageOption::TF_ASYNC);
     bool token = data.WriteInterfaceToken(CodecListenerProxy::GetDescriptor());
     CHECK_AND_RETURN_LOG(token, "OnReclaim write descriptor failed!");
     int error = Remote()->SendRequest(static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM),
-                                      data, reply, option);
+                                       data, reply, option);
     CHECK_AND_RETURN_LOG(error == AVCS_ERR_OK, "OnReclaim send request failed, error: %{public}d", error);
 }
 
