@@ -772,6 +772,7 @@ void HCodec::UpdateBufferAllocFailStats()
  
 void HCodec::ReportBufferAllocStats()
 {
+    // 动态buffer在解码过程中动态申请，这里上报的时机是start结束，所以上报的是根据surfacebuffer预估的值
     auto& input = portStats_[OMX_DirInput];
     auto& output = portStats_[OMX_DirOutput];
     callback_->OnMemoryChanged(input.bufferSize * input.requestedCount + output.bufferSize * output.requestedCount);
@@ -809,7 +810,7 @@ int32_t HCodec::AllocateAvHardwareBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM
             avBuffer->memory_->GetCapacity() != static_cast<int32_t>(def.nBufferSize)) {
             HLOGE("CreateAVBuffer failed");
             UpdateBufferAllocFailStats();
-            return AVCS_ERR_UNKNOWN;
+            return AVCS_ERR_NO_MEMORY;
         }
         UpdateBufferAllocSuccStats(portIndex, def.nBufferSize);
         SetCallerToBuffer(outBuffer->fd, def.format.video.nFrameWidth, def.format.video.nFrameHeight);

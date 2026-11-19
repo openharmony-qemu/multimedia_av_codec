@@ -55,6 +55,7 @@ public:
     int32_t GetOutputFormat(Format& format) override;
     std::string GetHidumperInfo() override;
     int32_t SetLowPowerPlayerMode(bool isLpp) override;
+
     int32_t Start(uint32_t *lackSize = nullptr) override;
     int32_t GetInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>>& inputBuffers) override;
     int32_t Stop() override;
