@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+#include <limits>
 #include "codec_server.h"
 #include "buffer/avbuffer.h"
 #include "meta/meta.h"
@@ -22,7 +23,8 @@ namespace MediaAVCodec {
 void CodecServer::InitDecodedOutputPublishing()
 {
     std::lock_guard<std::mutex> cacheLock(decodedOutputMutex_);
-    ++decodedOutputGeneration_;
+    decodedOutputGeneration_ =
+        decodedOutputGeneration_ == std::numeric_limits<uint64_t>::max() ? 0 : decodedOutputGeneration_ + 1;
     decodedOutputFrames_.clear();
     decodedOutputPublishing_ = codecType_ == AVCODEC_TYPE_VIDEO_DECODER && isSurfaceMode_ &&
         !postProcessing_ && !isLocalReleaseMode_ && drmDecryptor_ == nullptr &&

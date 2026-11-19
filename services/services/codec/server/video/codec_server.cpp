@@ -868,7 +868,8 @@ int32_t CodecServer::QueueInputParameter(uint32_t index)
 void CodecServer::InvalidateDecodedOutputs(bool closePublication, bool clearBindings)
 {
     std::lock_guard<std::mutex> lock(decodedOutputMutex_);
-    ++decodedOutputGeneration_;
+    decodedOutputGeneration_ =
+        decodedOutputGeneration_ == std::numeric_limits<uint64_t>::max() ? 0 : decodedOutputGeneration_ + 1;
     decodedOutputFrames_.clear();
     decodedOutputPublishing_ = decodedOutputPublishing_ && !closePublication;
     if (clearBindings) {
