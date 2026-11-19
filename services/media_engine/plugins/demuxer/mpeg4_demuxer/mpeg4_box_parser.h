@@ -345,7 +345,7 @@ private:
         uint32_t& samplePerFrame;
     };
     Status ParseAudioVersionInfo(MPEG4Atom currentAtom, AudioVersionInfoContext& context);
-    int64_t GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap);
+    uint64_t GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap);
     Status SetAudioAttribute();
     void SetHdrTypeInfo(MPEG4Atom currentAtom);
 
