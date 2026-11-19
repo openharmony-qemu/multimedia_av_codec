@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include "avcodec_errors.h"
 #include "avcodec_log.h"
 #include "codeclist_builder.h"
@@ -25,6 +26,7 @@ namespace {
 std::vector<OHOS::MediaAVCodec::CapabilityData> g_testCapabilityArray;
 bool g_useTestCapabilityArray = false;
 std::mutex g_testCapabilityMutex;
+std::atomic<int32_t> g_testVideoCodecType{-1};
 } // namespace
 
 namespace OHOS {
@@ -41,6 +43,16 @@ void CodecAbilitySingleton::ClearTestCapabilityArray()
     std::lock_guard<std::mutex> lock(g_testCapabilityMutex);
     g_testCapabilityArray.clear();
     g_useTestCapabilityArray = false;
+}
+
+void CodecAbilitySingleton::SetTestVideoCodecType(int32_t videoCodecType)
+{
+    g_testVideoCodecType.store(videoCodecType);
+}
+
+void CodecAbilitySingleton::ClearTestVideoCodecType()
+{
+    g_testVideoCodecType.store(-1);
 }
 
 CodecAbilitySingleton &CodecAbilitySingleton::GetInstance()
@@ -86,6 +98,11 @@ std::unordered_map<std::string, std::vector<size_t>> CodecAbilitySingleton::GetM
 
 int32_t CodecAbilitySingleton::GetVideoCodecTypeByCodecName(const std::string &codecName)
 {
+    (void)codecName;
+    int32_t testVideoCodecType = g_testVideoCodecType.load();
+    if (testVideoCodecType >= 0) {
+        return testVideoCodecType;
+    }
     return 0;
 }
 

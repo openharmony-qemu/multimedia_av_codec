@@ -58,10 +58,10 @@ public:
     std::unordered_map<std::string, std::vector<size_t>> GetMimeCapIdxMap();
     int32_t GetVideoCodecTypeByCodecName(const std::string &codecName);
     int32_t Dump(int32_t fd, const std::vector<std::u16string> &args);
-
-    // Test-only helpers to inject a controlled capability array
     static void SetTestCapabilityArray(const std::vector<CapabilityData> &array);
     static void ClearTestCapabilityArray();
+    static void SetTestVideoCodecType(int32_t videoCodecType);
+    static void ClearTestVideoCodecType();
 };
 #endif
 } // namespace MediaAVCodec
