@@ -134,7 +134,7 @@ constexpr uint64_t MIN_TRADITIONAL_METADATA_SIZE = 4;
 constexpr uint64_t MIN_LOCI_SIZE = 20;
 constexpr uint64_t MIN_CLLI_SIZE = 4;
 constexpr uint64_t MIN_MDCV_SIZE = 24;
-constexpr uint64_t MIN_TENC_SIZE = 24;
+constexpr uint64_t MIN_TENC_SIZE = 23;
 constexpr uint64_t MIN_PSSH_SIZE = 20;
 constexpr uint64_t MIN_SENC_SIZE = 8;
 constexpr uint64_t MIN_SAIZ_SIZE = 8;
@@ -157,6 +157,7 @@ constexpr uint32_t TENC_V1_IS_PROTECTED_OFFSET = 5;
 constexpr uint32_t TENC_V1_PER_SAMPLE_IV_SIZE_OFFSET = 6;
 constexpr uint32_t TENC_V1_KID_OFFSET = 7;
 constexpr uint32_t TENC_PATTERN_BYTE_OFFSET = 5;
+constexpr uint32_t TENC_KID_SIZE = 16;
 constexpr uint32_t SUBSAMPLE_COUNT_SIZE = 2;
 constexpr uint32_t SUBSAMPLE_CLEAR_HEADER_LEN_SIZE = 2;
 constexpr uint32_t SUBSAMPLE_ENTRY_SIZE = 6;
@@ -1185,7 +1186,7 @@ void PrintMatrixToLog(const int32_t* matrix, const std::string& matrixName)
 }
 
 // LCOV_EXCL_START
-static int64_t ReadChannelSet(uint32_t tag)
+static uint64_t ReadChannelSet(uint32_t tag)
 {
     const uint32_t chanTopBackRightTag = 18;
     const uint32_t chanWideLeftTag = 35;
@@ -1198,21 +1199,21 @@ static int64_t ReadChannelSet(uint32_t tag)
 
     switch (tag) {
         case chanWideLeftTag:
-            return static_cast<int64_t>(AudioChannelSet::WIDE_LEFT);
+            return static_cast<uint64_t>(AudioChannelSet::WIDE_LEFT);
         case chanWideRightTag:
-            return static_cast<int64_t>(AudioChannelSet::WIDE_RIGHT);
+            return static_cast<uint64_t>(AudioChannelSet::WIDE_RIGHT);
         case chanLowFrequency2:
-            return static_cast<int64_t>(AudioChannelSet::LOW_FREQUENCY_2);
+            return static_cast<uint64_t>(AudioChannelSet::LOW_FREQUENCY_2);
         case chanStereoLeft:
-            return static_cast<int64_t>(AudioChannelSet::STEREO_LEFT);
+            return static_cast<uint64_t>(AudioChannelSet::STEREO_LEFT);
         case chanStereoRight:
-            return static_cast<int64_t>(AudioChannelSet::STEREO_RIGHT);
+            return static_cast<uint64_t>(AudioChannelSet::STEREO_RIGHT);
         default:
             return 0;
     }
 }
 
-int64_t MPEG4AtomParser::GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap)
+uint64_t MPEG4AtomParser::GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap)
 {
     if (tag == (1 << 0x10)) {
         return bitmap < 0x040000 ? bitmap : 0;
@@ -2151,23 +2152,37 @@ void MPEG4AtomParser::UpdateParsedTrackVideoInfo()
 
 Status MPEG4AtomParser::FinalizeParsedTrackSampleTables()
 {
-    if (lastTrack_->sampleHelper) {
-        int32_t movieTimeScale = 0;
-        int32_t trackTimeScale = 0;
-        if (!lastTrack_->editListEntries.empty()) {
-            movieTimeScale = movieTimeScale_;
-            trackTimeScale = lastTrack_->timeScale;
-            lastTrack_->sampleHelper->SetEditListParams(
-                lastTrack_->editListEntries, movieTimeScale, trackTimeScale);
-        }
-        Status finalizeRet = lastTrack_->sampleHelper->FinalizeSampleTables();
-        if (finalizeRet != Status::OK) {
-            MEDIA_LOG_E("Finalize sample tables failed");
-            return finalizeRet;
-        }
-        if (lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
-            Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
-            FALSE_RETURN_V_MSG_E(denseRet == Status::OK, denseRet, "Build dense sample index failed");
+    if (!lastTrack_->sampleHelper) {
+        return Status::OK;
+    }
+    int32_t movieTimeScale = 0;
+    int32_t trackTimeScale = 0;
+    if (!lastTrack_->editListEntries.empty()) {
+        movieTimeScale = movieTimeScale_;
+        trackTimeScale = lastTrack_->timeScale;
+        lastTrack_->sampleHelper->SetEditListParams(
+            lastTrack_->editListEntries, movieTimeScale, trackTimeScale);
+    }
+    Status finalizeRet = lastTrack_->sampleHelper->FinalizeSampleTables();
+    if (finalizeRet != Status::OK) {
+        MEDIA_LOG_E("Finalize sample tables failed");
+        return finalizeRet;
+    }
+    if (!lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
+        return Status::OK;
+    }
+    Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
+    if (denseRet != Status::OK) {
+        // Aligned with FFmpeg mov_build_index(): any failed index build (allocation
+        // failure or sample count over the ceiling) drops the dense index instead of
+        // failing moov parsing.
+        // Non-fragmented tracks keep sequential playback via the sparse index;
+        // dense-only paths (seek, complex edit list) remain limited and report on demand.
+        if (denseRet == Status::ERROR_NO_MEMORY) {
+            MEDIA_LOG_E("Build dense sample index failed, out of memory, degrade, ret="
+                PUBLIC_LOG_D32, denseRet);
+        } else {
+            MEDIA_LOG_W("Build dense sample index failed, degrade, ret=" PUBLIC_LOG_D32, denseRet);
         }
     }
     return Status::OK;
@@ -5323,6 +5338,13 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, tencData, readSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tenc data failed");
     uint8_t version = tencData[0];
+    // KID must be fully readable: tenc v0 needs 24 bytes (2 reserved), v1 needs 23 bytes
+    // (patternByte). Rejecting on MIN_TENC_SIZE alone would read uninitialized bytes when
+    // version and box size mismatch. Unknown versions are treated as v1, same as FFmpeg.
+    uint32_t requiredSize = (version == 0) ? TENC_V0_KID_OFFSET + TENC_KID_SIZE :
+        TENC_V1_KID_OFFSET + TENC_KID_SIZE;
+    FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= requiredSize, Status::ERROR_INVALID_DATA,
+        "tenc box too small for version " PUBLIC_LOG_U32, version);
     // tenc v0: [version+flags(4)][reserved(1)][reserved(1)][isProtected(1)][perSampleIvSize(1)][KID(16)]
     // tenc v1: [version+flags(4)][patternByte(1)][isProtected(1)][perSampleIvSize(1)][KID(16)]
     uint32_t isProtectedOffset = (version == 0) ? TENC_V0_IS_PROTECTED_OFFSET : TENC_V1_IS_PROTECTED_OFFSET;
@@ -5335,9 +5357,9 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     lastTrack_->drmInfo.isEncrypted = (defaultIsProtected != 0);
     lastTrack_->drmInfo.perSampleIvSize = defaultPerSampleIvSize;
     errno_t memcpyRet = memcpy_s(lastTrack_->drmInfo.defaultCencInfo.keyId,
-        sizeof(lastTrack_->drmInfo.defaultCencInfo.keyId), &tencData[kidOffset], PSSH_UUID_SIZE);
+        sizeof(lastTrack_->drmInfo.defaultCencInfo.keyId), &tencData[kidOffset], TENC_KID_SIZE);
     FALSE_RETURN_V_MSG_E(memcpyRet == EOK, Status::ERROR_INVALID_OPERATION, "Copy tenc keyId failed");
-    lastTrack_->drmInfo.defaultCencInfo.keyIdLen = PSSH_UUID_SIZE;
+    lastTrack_->drmInfo.defaultCencInfo.keyIdLen = TENC_KID_SIZE;
     bool ivSizeInvalid = false;
     if (defaultPerSampleIvSize != 0 && defaultPerSampleIvSize != DRM_IV_SIZE_8 &&
             defaultPerSampleIvSize != DRM_IV_SIZE_16) {
@@ -5767,8 +5789,8 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint32_t bitmap = GetU32Value(&chanData[8]);
     uint32_t entryNum = GetU32Value(&chanData[12]);
     uint32_t currentOffset = entryOffset;
-    int64_t channelSets = 0;
-    int64_t channelLayoutMask = 0;
+    uint64_t channelSets = 0;
+    uint64_t channelLayoutMask = 0;
     uint64_t requiredSize = entryOffset + static_cast<uint64_t>(entryNum) * chanEntrySize;
     FALSE_RETURN_V(currentAtom.dataSize >= requiredSize, Status::OK);
 
@@ -5776,7 +5798,7 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
         uint32_t channelLabel = GetU32Value(&chanData[currentOffset]);
         currentOffset += chanEntrySize;
         if (layoutTag == 0) {
-            int64_t channelSet = ReadChannelSet(channelLabel);
+            uint64_t channelSet = ReadChannelSet(channelLabel);
             if (channelSet == 0) {
                 channelSets = 0;
                 break;
@@ -5788,7 +5810,7 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
     if (channelLayoutMask) {
         auto audioParser = std::make_shared<MPEG4AudioParser>();
         FALSE_RETURN_V_MSG_E(audioParser != nullptr, Status::ERROR_NO_MEMORY, "Failed create audioParser");
-        AudioChannelLayout layout = audioParser->FindValidChannelLayout(static_cast<uint64_t>(channelLayoutMask));
+        AudioChannelLayout layout = audioParser->FindValidChannelLayout(channelLayoutMask);
         // Aligned with the full FFmpeg pipeline (ff_mov_read_chan + ffmpeg_demuxer
         // ConvertFFToOHAudioChannelLayoutV2): when the chan mask maps to no standard OH
         // layout, both sides fall back to GetDefaultChannelLayout(channelCount).

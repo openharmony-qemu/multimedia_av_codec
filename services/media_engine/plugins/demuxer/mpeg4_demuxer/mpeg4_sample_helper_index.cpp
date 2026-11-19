@@ -34,6 +34,9 @@ constexpr uint32_t BITS_PER_BYTE = 8;
 
 static bool CanAllocateBytes(size_t bytes)
 {
+    // Under memory overcommit this probe only reserves virtual address space and cannot
+    // prevent OOM; it exists solely to avoid std::vector::reserve() aborting with
+    // std::bad_alloc under -fno-exceptions. The real guard is MAX_DENSE_INDEX_ENTRIES.
     void* probe = ::operator new(bytes, std::nothrow);
     if (probe == nullptr) {
         return false;
@@ -55,6 +58,13 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace MPEG4 {
+// Dense sample index entry ceiling: 256 MiB / sizeof(SampleIndexEntry) ~ 11M entries, which is
+// about 2.8x MAX_TIMING_TABLE_SAMPLE_COUNT (4M). Linux overcommit makes a nothrow allocation probe
+// succeed even when physical memory is insufficient, so this entry ceiling is the primary guard
+// against a tiny file declaring up to maxTotalSampleCount samples and forcing a multi-GB dense
+// index (OOM instead of graceful sparse fallback).
+constexpr uint32_t MAX_DENSE_INDEX_ENTRIES =
+    256ULL * 1024 * 1024 / sizeof(MPEG4SampleHelper::SampleIndexEntry);
 struct MPEG4SampleHelper::SimpleEditProjectionBuildContext {
     uint32_t rawStart = 0;
     uint32_t rawEnd = 0;
@@ -1716,19 +1726,21 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
-    // Dense materialization uses the same ceiling as FFmpeg mov_build_index() (maxTotalSampleCount)
-    // and is probed with nothrow first: std::vector reserve() aborts on std::bad_alloc under
-    // -fno-exceptions, so an index too large for the device memory returns an error instead of crashing
-    // (equivalent to FFmpeg's av_reallocp_array failure). Sparse playback stays available when memory is
-    // insufficient; only dense-only paths (seek, complex edit list) are limited.
-    constexpr uint32_t maxTotalSampleCount =
-        std::numeric_limits<uint32_t>::max() / sizeof(SampleIndexEntry);
-    FALSE_RETURN_V_MSG_E(expectedSampleCount <= maxTotalSampleCount, Status::ERROR_INVALID_DATA,
-        "Sample count exceeds total sample ceiling");
+    // Dense materialization is probed with nothrow first: std::vector reserve() aborts on
+    // std::bad_alloc under -fno-exceptions, so an index too large for the device memory returns
+    // an error instead of crashing (equivalent to FFmpeg's av_reallocp_array failure). Sample count
+    // or byte ceiling violations are resource-limited failures (ERROR_NO_MEMORY) rather than data
+    // corruption, so the caller can degrade to sparse playback like FFmpeg mov_build_index() drops
+    // the index; the failed status is cached (denseAttempted_/denseStatus_) and surfaced on demand
+    // by EnsureDenseIndex() instead of failing moov parsing.
     size_t denseBytes = 0;
     FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
-        sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_INVALID_DATA, "Dense index size overflow");
-    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_INVALID_DATA,
+        sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_NO_MEMORY, "Dense index size overflow");
+    // Entry ceiling before any allocation: overcommit makes the nothrow probe below unreliable,
+    // so cap the materialized index so a small crafted file cannot force a multi-GB dense index.
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_DENSE_INDEX_ENTRIES, Status::ERROR_NO_MEMORY,
+        "Dense index exceeds entry ceiling, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
         "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
     sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
