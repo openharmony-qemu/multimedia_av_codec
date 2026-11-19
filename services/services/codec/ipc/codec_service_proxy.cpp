@@ -279,6 +279,8 @@ int32_t CodecServiceProxy::GetChannelId(int32_t &channelId)
     int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::GET_CHANNEL_ID),
                                         data, reply, option);
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "LowPowerPlayer Send request failed");
+    int32_t err = reply.ReadInt32();
+    CHECK_AND_RETURN_RET_LOG(err == AVCS_ERR_OK, err, "LowPowerPlayer GetChannelId failed");
     channelId = reply.ReadInt32();
     return AVCS_ERR_OK;
 }

@@ -750,9 +750,10 @@ int32_t CodecServiceStub::GetChannelId(MessageParcel &data, MessageParcel &reply
     AVCODEC_SYNC_TRACE;
 
     (void)data;
-    int32_t channelId;
-    (void)GetChannelId(channelId);
-    reply.WriteInt32(channelId);
+    int32_t channelId = -1;
+    int32_t ret = GetChannelId(channelId);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(reply.WriteInt32(ret), AVCS_ERR_INVALID_OPERATION, "Reply write failed");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(reply.WriteInt32(channelId), AVCS_ERR_INVALID_OPERATION, "Reply write failed");
     return AVCS_ERR_OK;
 }
 
