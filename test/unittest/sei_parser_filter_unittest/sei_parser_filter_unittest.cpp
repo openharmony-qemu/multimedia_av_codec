@@ -26,6 +26,10 @@ using namespace OHOS::Media::Pipeline;
 static const int32_t NUM_1 = 1;
 static const int32_t TRACK_NUMH = 1080;
 static const int32_t TRACK_NUMW = 1920;
+// Large dimensions whose product overflows int32_t: 65536 * 65536 = 4294967296 > INT32_MAX
+static const int32_t LARGE_TRACK_DIM = 65536;
+// Dimensions whose product * 1.5 exceeds INT32_MAX: 46340 * 46340 * 1.5 > INT32_MAX
+static const int32_t BOUNDARY_TRACK_DIM = 46340;
 
 void SeiParserFilterUnitTest::SetUpTestCase(void) {}
 
@@ -74,6 +78,160 @@ HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_001, TestSize.Level0)
     EXPECT_CALL(*inputBufferQueue, GetQueueSize()).WillOnce(Return(NUM_1));
     auto ret = seiParserFilter_->PrepareInputBufferQueue();
     EXPECT_EQ(ret, Status::ERROR_INVALID_OPERATION);
+}
+
+/**
+ * @tc.name  : Test PrepareInputBufferQueue with normal video dimensions
+ * @tc.number: PrepareInputBufferQueue_002
+ * @tc.desc  : Normal dimensions (1920x1080), capacity = 1920*1080*1.5 = 3110400,
+ *             should not overflow, returns OK and state becomes READY.
+ */
+HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_002, TestSize.Level0)
+{
+    ASSERT_NE(seiParserFilter_, nullptr);
+    seiParserFilter_->trackMeta_ = std::make_shared<Meta>();
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_HEIGHT>(TRACK_NUMH);
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_WIDTH>(TRACK_NUMW);
+    seiParserFilter_->eventReceiver_ = nullptr;
+    seiParserFilter_->state_ = Pipeline::FilterState::INITIALIZED;
+    auto mockQueue = std::make_shared<MockAVBufferQueue>();
+    ON_CALL(*mockQueue, GetQueueSize()).WillByDefault(Return(0));
+    EXPECT_CALL(*mockQueue, GetProducer()).
+        WillOnce(Return(sptr<AVBufferQueueProducer>(new MockAVBufferQueueProducer())));
+    EXPECT_CALL(*mockQueue, GetConsumer()).
+        WillOnce(Return(sptr<AVBufferQueueConsumer>(new MockAVBufferQueueConsumer())));
+    seiParserFilter_->inputBufferQueue_ = mockQueue;
+    Status ret = seiParserFilter_->PrepareState();
+    EXPECT_EQ(ret, Status::OK);
+    EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
+}
+
+/**
+ * @tc.name  : Test PrepareInputBufferQueue with large dimensions causing int32 overflow
+ * @tc.number: PrepareInputBufferQueue_003
+ * @tc.desc  : Large dimensions (65536x65536), product overflows int32_t,
+ *             should fall back to DEFAULT_BUFFER_CAPACITY, returns OK without UB.
+ */
+HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_003, TestSize.Level0)
+{
+    ASSERT_NE(seiParserFilter_, nullptr);
+    seiParserFilter_->trackMeta_ = std::make_shared<Meta>();
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_HEIGHT>(LARGE_TRACK_DIM);
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_WIDTH>(LARGE_TRACK_DIM);
+    seiParserFilter_->eventReceiver_ = nullptr;
+    seiParserFilter_->state_ = Pipeline::FilterState::INITIALIZED;
+    auto mockQueue = std::make_shared<MockAVBufferQueue>();
+    ON_CALL(*mockQueue, GetQueueSize()).WillByDefault(Return(0));
+    EXPECT_CALL(*mockQueue, GetProducer()).
+        WillOnce(Return(sptr<AVBufferQueueProducer>(new MockAVBufferQueueProducer())));
+    EXPECT_CALL(*mockQueue, GetConsumer()).
+        WillOnce(Return(sptr<AVBufferQueueConsumer>(new MockAVBufferQueueConsumer())));
+    seiParserFilter_->inputBufferQueue_ = mockQueue;
+    Status ret = seiParserFilter_->PrepareState();
+    EXPECT_EQ(ret, Status::OK);
+    EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
+}
+
+/**
+ * @tc.name  : Test PrepareInputBufferQueue with boundary dimensions
+ * @tc.number: PrepareInputBufferQueue_004
+ * @tc.desc  : Boundary dimensions (46340x46340), product * 1.5 exceeds INT32_MAX,
+ *             should fall back to DEFAULT_BUFFER_CAPACITY, returns OK.
+ */
+HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_004, TestSize.Level0)
+{
+    ASSERT_NE(seiParserFilter_, nullptr);
+    seiParserFilter_->trackMeta_ = std::make_shared<Meta>();
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_HEIGHT>(BOUNDARY_TRACK_DIM);
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_WIDTH>(BOUNDARY_TRACK_DIM);
+    seiParserFilter_->eventReceiver_ = nullptr;
+    seiParserFilter_->state_ = Pipeline::FilterState::INITIALIZED;
+    auto mockQueue = std::make_shared<MockAVBufferQueue>();
+    ON_CALL(*mockQueue, GetQueueSize()).WillByDefault(Return(0));
+    EXPECT_CALL(*mockQueue, GetProducer()).
+        WillOnce(Return(sptr<AVBufferQueueProducer>(new MockAVBufferQueueProducer())));
+    EXPECT_CALL(*mockQueue, GetConsumer()).
+        WillOnce(Return(sptr<AVBufferQueueConsumer>(new MockAVBufferQueueConsumer())));
+    seiParserFilter_->inputBufferQueue_ = mockQueue;
+    Status ret = seiParserFilter_->PrepareState();
+    EXPECT_EQ(ret, Status::OK);
+    EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
+}
+
+/**
+ * @tc.name  : Test PrepareInputBufferQueue with zero dimension
+ * @tc.number: PrepareInputBufferQueue_005
+ * @tc.desc  : Zero width (0x1080), calcCapacity = 0,
+ *             should fall back to DEFAULT_BUFFER_CAPACITY, returns OK.
+ */
+HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_005, TestSize.Level0)
+{
+    ASSERT_NE(seiParserFilter_, nullptr);
+    seiParserFilter_->trackMeta_ = std::make_shared<Meta>();
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_HEIGHT>(TRACK_NUMH);
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_WIDTH>(0);
+    seiParserFilter_->eventReceiver_ = nullptr;
+    seiParserFilter_->state_ = Pipeline::FilterState::INITIALIZED;
+    auto mockQueue = std::make_shared<MockAVBufferQueue>();
+    ON_CALL(*mockQueue, GetQueueSize()).WillByDefault(Return(0));
+    EXPECT_CALL(*mockQueue, GetProducer()).
+        WillOnce(Return(sptr<AVBufferQueueProducer>(new MockAVBufferQueueProducer())));
+    EXPECT_CALL(*mockQueue, GetConsumer()).
+        WillOnce(Return(sptr<AVBufferQueueConsumer>(new MockAVBufferQueueConsumer())));
+    seiParserFilter_->inputBufferQueue_ = mockQueue;
+    Status ret = seiParserFilter_->PrepareState();
+    EXPECT_EQ(ret, Status::OK);
+    EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
+}
+
+/**
+ * @tc.name  : Test PrepareInputBufferQueue with negative dimension
+ * @tc.number: PrepareInputBufferQueue_006
+ * @tc.desc  : Negative width (-1920x1080), calcCapacity < 0,
+ *             should fall back to DEFAULT_BUFFER_CAPACITY, returns OK.
+ */
+HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_006, TestSize.Level0)
+{
+    ASSERT_NE(seiParserFilter_, nullptr);
+    seiParserFilter_->trackMeta_ = std::make_shared<Meta>();
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_HEIGHT>(TRACK_NUMH);
+    seiParserFilter_->trackMeta_->Set<Tag::VIDEO_WIDTH>(static_cast<int32_t>(-TRACK_NUMW));
+    seiParserFilter_->eventReceiver_ = nullptr;
+    seiParserFilter_->state_ = Pipeline::FilterState::INITIALIZED;
+    auto mockQueue = std::make_shared<MockAVBufferQueue>();
+    ON_CALL(*mockQueue, GetQueueSize()).WillByDefault(Return(0));
+    EXPECT_CALL(*mockQueue, GetProducer()).
+        WillOnce(Return(sptr<AVBufferQueueProducer>(new MockAVBufferQueueProducer())));
+    EXPECT_CALL(*mockQueue, GetConsumer()).
+        WillOnce(Return(sptr<AVBufferQueueConsumer>(new MockAVBufferQueueConsumer())));
+    seiParserFilter_->inputBufferQueue_ = mockQueue;
+    Status ret = seiParserFilter_->PrepareState();
+    EXPECT_EQ(ret, Status::OK);
+    EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
+}
+
+/**
+ * @tc.name  : Test PrepareInputBufferQueue without video metadata
+ * @tc.number: PrepareInputBufferQueue_007
+ * @tc.desc  : trackMeta_ has no VIDEO_HEIGHT/VIDEO_WIDTH, metaRes = false,
+ *             should use DEFAULT_BUFFER_CAPACITY, returns OK.
+ */
+HWTEST_F(SeiParserFilterUnitTest, PrepareInputBufferQueue_007, TestSize.Level0)
+{
+    ASSERT_NE(seiParserFilter_, nullptr);
+    seiParserFilter_->trackMeta_ = std::make_shared<Meta>();
+    seiParserFilter_->eventReceiver_ = nullptr;
+    seiParserFilter_->state_ = Pipeline::FilterState::INITIALIZED;
+    auto mockQueue = std::make_shared<MockAVBufferQueue>();
+    ON_CALL(*mockQueue, GetQueueSize()).WillByDefault(Return(0));
+    EXPECT_CALL(*mockQueue, GetProducer()).
+        WillOnce(Return(sptr<AVBufferQueueProducer>(new MockAVBufferQueueProducer())));
+    EXPECT_CALL(*mockQueue, GetConsumer()).
+        WillOnce(Return(sptr<AVBufferQueueConsumer>(new MockAVBufferQueueConsumer())));
+    seiParserFilter_->inputBufferQueue_ = mockQueue;
+    Status ret = seiParserFilter_->PrepareState();
+    EXPECT_EQ(ret, Status::OK);
+    EXPECT_EQ(seiParserFilter_->state_, Pipeline::FilterState::READY);
 }
 
 /**
