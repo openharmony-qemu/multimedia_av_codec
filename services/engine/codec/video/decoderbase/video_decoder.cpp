@@ -996,6 +996,7 @@ int32_t VideoDecoder::QueueInputBuffer(uint32_t index)
 
 int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameBuffer)
 {
+    pendingWrittenFrame_ = {};
     VideoPixelFormat targetPixelFmt = outputPixelFmt_;
     AVPixelFormat ffmpegFormat;
     if (bitDepth_ == BITS_PER_PIXEL_COMPONENT_10) {
@@ -1035,6 +1036,9 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
     if (sInfo_.surface) {
         surfaceInfo.surfaceFence = frameBuffer->sMemory->GetFence();
         ret = WriteSurfaceData(bufferMemory, surfaceInfo, bufferFormat);
+        if (ret == AVCS_ERR_OK && bufferMemory->GetSize() > 0) {
+            pendingWrittenFrame_ = {surfaceBuffer, cachedFrame_->pts};
+        }
     } else {
         ret = WriteBufferData(bufferMemory, scaleData_, scaleLineSize_, bufferFormat);
     }
@@ -1050,6 +1054,8 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
 
 void VideoDecoder::FramePostProcess(const std::shared_ptr<CodecBuffer> &frameBuffer, uint32_t index, int32_t status)
 {
+    const auto writtenFrame = pendingWrittenFrame_;
+    pendingWrittenFrame_ = {};
     if (status == AVCS_ERR_OK) {
         codecAvailQue_->Pop();
         frameBuffer->owner_ = Owner::OWNED_BY_USER;
@@ -1057,14 +1063,11 @@ void VideoDecoder::FramePostProcess(const std::shared_ptr<CodecBuffer> &frameBuf
             outAVBuffer4Surface_[index]->pts_ = frameBuffer->avBuffer->pts_;
             outAVBuffer4Surface_[index]->flag_ = frameBuffer->avBuffer->flag_;
             outAVBuffer4Surface_[index]->memory_.reset();
-            // Derived decoders emit a separate EOS using a slot whose old size may be nonzero.
-            if ((frameBuffer->avBuffer->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0 &&
-                frameBuffer->avBuffer->memory_ != nullptr && frameBuffer->avBuffer->memory_->GetSize() > 0 &&
-                frameBuffer->sMemory != nullptr) {
-                auto surface = frameBuffer->sMemory->PeekSurfaceBuffer();
-                // AVMemory's factory is private; AVBuffer is its public construction path.
-                auto wrapper = surface != nullptr ? AVBuffer::CreateAVBuffer(surface) : nullptr;
-                outAVBuffer4Surface_[index]->memory_ = wrapper != nullptr ? wrapper->memory_ : nullptr;
+            if ((outAVBuffer4Surface_[index]->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0 &&
+                writtenFrame.surface != nullptr) {
+                outAVBuffer4Surface_[index]->pts_ = writtenFrame.pts;
+                auto wrapper = AVBuffer::CreateAVBuffer(writtenFrame.surface);
+                outAVBuffer4Surface_[index]->memory_ = wrapper != nullptr : wrapper->memory_ : nullptr;
             }
         }
         callback_->OnOutputBufferAvailable(index, sInfo_.surface ?
