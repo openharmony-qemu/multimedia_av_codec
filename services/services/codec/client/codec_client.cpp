@@ -723,6 +723,9 @@ void CodecClient::OnOutputBufferUnbinded()
 
 void CodecClient::OnReclaim()
 {
+    if (circular_.IsSyncMode()) {
+        circular_.OnError(AVCODEC_ERROR_INTERNAL, AVCS_ERR_RECLAIM);
+    }
     std::shared_ptr<std::function<void()>> listener = std::atomic_load(&reclaimListener_);
     if (listener != nullptr && *listener != nullptr) {
         (*listener)();

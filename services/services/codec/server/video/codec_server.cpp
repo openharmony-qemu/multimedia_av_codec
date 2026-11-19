@@ -563,6 +563,7 @@ int32_t CodecServer::Stop()
     }
     inflightInputBuffers_.store(0);
     inflightOutputBuffers_.store(0);
+    AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, 0);
     StatusChanged(CONFIGURED);
     OnInstanceMemoryResetEvent();
     OnInstanceEncodeEndEvent();
@@ -684,6 +685,7 @@ int32_t CodecServer::Reset()
     if (ret == AVCS_ERR_OK) {
         inflightInputBuffers_.store(0);
         inflightOutputBuffers_.store(0);
+        AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, 0);
     }
     CodecStatus newStatus = (ret == AVCS_ERR_OK ? INITIALIZED : ERROR);
     StatusChanged(newStatus);
