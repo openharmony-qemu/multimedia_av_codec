@@ -63,11 +63,15 @@ constexpr int64_t NANOS_IN_SECOND = 1000000000L;
 constexpr int64_t NANOS_IN_MICRO = 1000L;
 constexpr uint32_t FRAME_INTERVAL = 1;
 constexpr uint8_t H265_NALU_TYPE = 0x7e;
+constexpr uint8_t H264_NALU_TYPE = 0x1f;
 constexpr uint32_t START_CODE_SIZE = 4;
 constexpr uint8_t START_CODE[START_CODE_SIZE] = {0, 0, 0, 1};
 constexpr uint8_t VPS = 32;
 constexpr uint8_t SPS = 33;
 constexpr uint8_t PPS = 34;
+// H.264 parameter-set NAL type ids (no VPS in AVC).
+constexpr uint8_t H264_SPS = 7;
+constexpr uint8_t H264_PPS = 8;
 constexpr uint32_t TAKEOVER_INPUT_BUFFER_COUNT = 4;
 constexpr int32_t TAKEOVER_INPUT_BUFFER_CAPACITY = 1920 * 1080 * 3 / 2;
 constexpr int64_t TAKEOVER_PTS_INTERVAL_US = 33333; // 30 fps
@@ -94,6 +98,23 @@ uint32_t ReadNalSizeBigEndian(const char ch[START_CODE_SIZE])
 uint8_t ReadH265NalUnitType(const uint8_t ch)
 {
     return (ch & H265_NALU_TYPE) >> 1;
+}
+
+uint8_t ReadH264NalUnitType(const uint8_t ch)
+{
+    return ch & H264_NALU_TYPE;
+}
+
+// Returns true if the NAL unit is a parameter set (SPS/PPS for H.264, VPS/SPS/PPS for H.265),
+// so the caller can tag the takeover buffer with AVCODEC_BUFFER_FLAG_CODEC_DATA.
+bool IsParameterSetNal(const uint8_t ch, bool useH264Nal)
+{
+    if (useH264Nal) {
+        uint8_t t = ReadH264NalUnitType(ch);
+        return t == H264_SPS || t == H264_PPS;
+    }
+    uint8_t t = ReadH265NalUnitType(ch);
+    return t == VPS || t == SPS || t == PPS;
 }
 
 } // namespace
@@ -948,6 +969,28 @@ int32_t VDecNdkInnerSample::CreateHevcDecoderByNameAndInit(const std::string &co
     return AVCS_ERR_OK;
 }
 
+int32_t VDecNdkInnerSample::CreateDecoderByNameAndInit(const std::string &codeName)
+{
+    // AVC routes to the FFmpeg-based FCodec; HEVC routes to the HevcDecoder library.
+    if (codeName == "OH.Media.Codec.Decoder.Video.AVC") {
+        Codec::CreateFCodecByName(codeName, vdec_);
+    } else {
+        CreateHevcDecoderByName(codeName, vdec_);
+    }
+    if (vdec_ == nullptr) {
+        cout << "Takeover: create video decoder failed: " << codeName << endl;
+        return AVCS_ERR_INVALID_OPERATION;
+    }
+    Media::Meta codecInfo;
+    int32_t ret = vdec_->Init(codecInfo);
+    if (ret != AVCS_ERR_OK) {
+        cout << "Takeover: init video decoder failed, ret = " << ret << endl;
+        Release();
+        return ret;
+    }
+    return AVCS_ERR_OK;
+}
+
 int32_t VDecNdkInnerSample::ConfigureDecoder()
 {
     if (vdec_ == nullptr) {
@@ -1026,8 +1069,7 @@ int32_t VDecNdkInnerSample::BuildTakeoverInputPool()
             return AVCS_ERR_UNKNOWN;
         }
 
-        uint8_t nalUnitType = ReadH265NalUnitType(addr[START_CODE_SIZE]);
-        avBuffer->flag_ = (nalUnitType == VPS || nalUnitType == SPS || nalUnitType == PPS) ?
+        avBuffer->flag_ = IsParameterSetNal(addr[START_CODE_SIZE], useH264Nal_) ?
             AVCODEC_BUFFER_FLAG_CODEC_DATA : AVCODEC_BUFFER_FLAG_NONE;
         avBuffer->pts_ = static_cast<int64_t>(i) * TAKEOVER_PTS_INTERVAL_US;
         avBuffer->memory_->SetOffset(0);
@@ -1164,8 +1206,7 @@ int32_t VDecNdkInnerSample::FeedTakeoverBuffer(std::shared_ptr<AVBuffer> buffer,
         return AVCS_ERR_UNKNOWN;
     }
 
-    uint8_t nalUnitType = ReadH265NalUnitType(addr[START_CODE_SIZE]);
-    buffer->flag_ = (nalUnitType == VPS || nalUnitType == SPS || nalUnitType == PPS) ?
+    buffer->flag_ = IsParameterSetNal(addr[START_CODE_SIZE], useH264Nal_) ?
         AVCODEC_BUFFER_FLAG_CODEC_DATA : AVCODEC_BUFFER_FLAG_NONE;
     buffer->pts_ = GetSystemTimeUs();
     buffer->memory_->SetOffset(0);

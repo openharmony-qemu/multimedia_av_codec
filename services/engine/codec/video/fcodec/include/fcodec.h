@@ -65,6 +65,7 @@ public:
     int32_t SetCallback(const std::shared_ptr<MediaCodecCallback> &callback) override;
     int32_t SetOutputSurface(sptr<Surface> surface) override;
     int32_t RenderOutputBuffer(uint32_t index) override;
+    int32_t SetInputBuffers(const std::map<uint32_t, std::shared_ptr<AVBuffer>> &buffers) override;
     // for memory recycle
     int32_t NotifyMemoryRecycle() override;
     int32_t NotifyMemoryWriteBack() override;
@@ -128,7 +129,7 @@ private:
 #endif
     // for send task thread
     void PrepareSendPacket(const std::shared_ptr<AVBuffer> &inputAVBuffer);
-    void HandleSendSuccess(uint32_t index, const std::shared_ptr<FBuffer> &inputBuffer,
+    void HandleSendSuccess(uint32_t slot, const std::shared_ptr<FBuffer> &inputBuffer,
                            const std::shared_ptr<AVBuffer> &inputAVBuffer);
     void HandleSendEAGAIN();
     void HandleSendError(int ret);
@@ -148,6 +149,8 @@ private:
     double GetAvCodecContextFrameRate();
 
     int32_t AllocateInputBuffer(int32_t inBufferSize);
+    // Hard-to-software switch: reuse the externally-supplied input buffer pool instead of allocating new memory.
+    int32_t TakeoverInputBuffer();
     int32_t AllocateSurfaceBuffer(sptr<SurfaceBuffer> &surfacebuffer);
     int32_t AllocateOutputBuffer();
     int32_t ClearSurfaceAndSetQueueSize();
@@ -258,6 +261,15 @@ private:
     std::shared_ptr<std::ofstream> dumpInFile_ = nullptr;
     std::shared_ptr<std::ofstream> dumpOutFile_ = nullptr;
 #endif // BUILD_ENG_VERSION
+    // Hard-to-software switch adapt external input index and internal buffer slot.
+    uint32_t GetExternalInputIndex(uint32_t slot) const;
+    bool GetInternalInputSlot(uint32_t index, uint32_t &slot) const;
+    // Input pool taken over by hard-to-software switch. Keeps the same index/buffer/memory-addr binding until Release
+    std::map<uint32_t, std::shared_ptr<AVBuffer>> externalInputBuffers_;
+    bool hasPendingTakeover_ = false;
+    // slotToIndex_[slot] = external business index. slot is contiguous 0..n-1 (O(1) by index);
+    // index->slot is a linear scan (n <= DEFAULT_MAX_BUFFER_CNT, negligible). Single source, no consistency burden.
+    std::vector<uint32_t> slotToIndex_;
 };
 } // namespace Codec
 } // namespace MediaAVCodec

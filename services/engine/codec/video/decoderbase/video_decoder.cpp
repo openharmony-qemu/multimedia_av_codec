@@ -340,7 +340,7 @@ void VideoDecoder::InitBuffers()
         requestSurfaceBufferQue_->SetActive(true);
     }
     CHECK_AND_RETURN_LOG(buffers_[INDEX_INPUT].size() > 0, "Input buffers is null!");
-    if (!externalInputBuffers_.empty() && hasPendingTakeover_) {
+    if (hasPendingTakeover_) {
         // 接管首 Start：业务侧已持有硬解回调的输入 buffer （含首块 XPS 数据），软解不再重复上报;
         // 业务 QueueInputBuffer 入队后才进入解码， SendFrame 解码完成后按原 index/buffer 归还。
         hasPendingTakeover_ = false;
@@ -568,6 +568,7 @@ int32_t VideoDecoder::AllocateInputBuffer(int32_t bufferCnt, int32_t inBufferSiz
                 "%{public}d", index, slot, avBuffer->memory_->GetAddr(), avBuffer->memory_->GetCapacity());
             slot++;
         }
+        externalInputBuffers_.clear();
         return AVCS_ERR_OK;
     }
 

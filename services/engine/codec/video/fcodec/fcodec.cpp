@@ -524,11 +524,18 @@ void FCodec::InitBuffers()
     inputAvailQue_->SetActive(true);
     codecAvailQue_->SetActive(true);
     CHECK_AND_RETURN_LOG(buffers_[INDEX_INPUT].size() > 0, "Input buffers is null!");
-    for (uint32_t i = 0u; i < buffers_[INDEX_INPUT].size(); i++) {
-        buffers_[INDEX_INPUT][i]->owner_ = Owner::OWNED_BY_USER;
-        callback_->OnInputBufferAvailable(i, buffers_[INDEX_INPUT][i]->avBuffer_);
-        AVCODEC_LOGI("%{public}s OnInputBufferAvailable frame index = %{public}u, owner = %{public}d",
-                     decName_.c_str(), i, buffers_[INDEX_INPUT][i]->owner_.load());
+    if (hasPendingTakeover_) {
+        hasPendingTakeover_ = false;
+        AVCODEC_LOGI("%{public}s takeover mode: %{public}zu input buffers kept by user, skip re-delivery",
+            decName_.c_str(), buffers_[INDEX_INPUT].size());
+    } else {
+        for (uint32_t i = 0u; i < buffers_[INDEX_INPUT].size(); i++) {
+            uint32_t externalIndex = GetExternalInputIndex(i);
+            buffers_[INDEX_INPUT][i]->owner_ = Owner::OWNED_BY_USER;
+            callback_->OnInputBufferAvailable(externalIndex, buffers_[INDEX_INPUT][i]->avBuffer_);
+            AVCODEC_LOGI("%{public}s OnInputBufferAvailable frame index = %{public}u, owner = %{public}d",
+                         decName_.c_str(), externalIndex, buffers_[INDEX_INPUT][i]->owner_.load());
+        }
     }
     std::lock_guard<std::mutex> oLock(outputMutex_);
     CHECK_AND_RETURN_LOG(buffers_[INDEX_OUTPUT].size() > 0, "Output buffers is null!");
@@ -758,28 +765,6 @@ void FCodec::CalculateBufferSize()
     AVCODEC_LOGI("width = %{public}d, height = %{public}d, stride = %{public}d, Input buffer size = %{public}d, output "
                  "buffer size = %{public}d",
                  width_, height_, static_cast<int32_t>(stride), inputBufferSize_, outputBufferSize_);
-}
-
-int32_t FCodec::AllocateInputBuffer(int32_t inBufferSize)
-{
-    int32_t valBufferCnt = 0;
-    for (uint32_t i = 0u; i < inputBufferCnt_; i++) {
-        std::shared_ptr<FBuffer> buf = std::make_shared<FBuffer>();
-        std::shared_ptr<AVAllocator> allocator =
-            AVAllocatorFactory::CreateSharedAllocator(MemoryFlag::MEMORY_READ_WRITE);
-        CHECK_AND_CONTINUE_LOG(allocator != nullptr, "input buffer %{public}u allocator is nullptr", i);
-        buf->avBuffer_ = AVBuffer::CreateAVBuffer(allocator, inBufferSize);
-        CHECK_AND_CONTINUE_LOG(buf->avBuffer_ != nullptr && buf->avBuffer_->memory_ != nullptr,
-                               "Allocate input buffer failed, index=%{public}u", i);
-        AVCODEC_LOGI("Allocate input buffer success: index=%{public}u, size=%{public}d",
-                     i, buf->avBuffer_->memory_->GetCapacity());
-        buffers_[INDEX_INPUT].emplace_back(buf);
-        valBufferCnt++;
-    }
-    CHECK_AND_RETURN_RET_LOGD(valBufferCnt < DEFAULT_MIN_BUFFER_CNT, AVCS_ERR_OK, "Allocate input buffers successful");
-    AVCODEC_LOGE("Allocate input buffer failed: only %{public}d buffer is allocated, no memory", valBufferCnt);
-    buffers_[INDEX_INPUT].clear();
-    return AVCS_ERR_NO_MEMORY;
 }
 
 int32_t FCodec::SetSurfaceCfg()
@@ -1254,6 +1239,9 @@ int32_t FCodec::CheckFormatChange(uint32_t index, bool &isChanged)
 void FCodec::ReleaseBuffers()
 {
     converter_.reset();
+    slotToIndex_.clear();
+    externalInputBuffers_.clear();
+    hasPendingTakeover_ = false;
     if (!isBufferAllocated_) {
         return;
     }
@@ -1292,10 +1280,11 @@ int32_t FCodec::QueueInputBuffer(uint32_t index)
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(state_ == State::RUNNING, AVCS_ERR_INVALID_STATE,
                              "Queue input buffer failed: not in Running state");
-    CHECK_AND_RETURN_RET_LOG(index < buffers_[INDEX_INPUT].size(), AVCS_ERR_INVALID_VAL,
-                             "Queue input buffer failed with bad index, index=%{public}u, buffer_size=%{public}zu",
-                             index, buffers_[INDEX_INPUT].size());
-    std::shared_ptr<FBuffer> inputBuffer = buffers_[INDEX_INPUT][index];
+    uint32_t slot = 0;
+    CHECK_AND_RETURN_RET_LOG(GetInternalInputSlot(index, slot) && slot < buffers_[INDEX_INPUT].size(),
+        AVCS_ERR_INVALID_VAL, "Queue input buffer failed with bad index, index=%{public}u, buffer_size=%{public}zu",
+        index, buffers_[INDEX_INPUT].size());
+    std::shared_ptr<FBuffer> inputBuffer = buffers_[INDEX_INPUT][slot];
     CHECK_AND_RETURN_RET_LOG(inputBuffer->owner_ == Owner::OWNED_BY_USER, AVCS_ERR_INVALID_OPERATION,
                              "Queue input buffer failed: buffer with index=%{public}u is not available", index);
 
@@ -1330,9 +1319,9 @@ int32_t FCodec::QueueInputBuffer(uint32_t index)
     } else {
         if ((inputAVBuffer->flag_ == AVCODEC_BUFFER_FLAG_CODEC_DATA) ||
             (inputAVBuffer->flag_ == AVCODEC_BUFFER_FLAG_PARTIAL_FRAME)) {
-            synIndex_ = index;
+            synIndex_ = slot;
         } else {
-            inputAvailQue_->Push(index);
+            inputAvailQue_->Push(slot);
         }
     }
 
@@ -1356,7 +1345,7 @@ void FCodec::PrepareSendPacket(const std::shared_ptr<AVBuffer> &inputAVBuffer)
     }
 }
 
-void FCodec::HandleSendSuccess(uint32_t index, const std::shared_ptr<FBuffer> &inputBuffer,
+void FCodec::HandleSendSuccess(uint32_t slot, const std::shared_ptr<FBuffer> &inputBuffer,
                                const std::shared_ptr<AVBuffer> &inputAVBuffer)
 {
     std::unique_lock<std::mutex> recvLock(recvMutex_);
@@ -1364,7 +1353,7 @@ void FCodec::HandleSendSuccess(uint32_t index, const std::shared_ptr<FBuffer> &i
     recvLock.unlock();
     inputAvailQue_->Pop();
     inputBuffer->owner_ = Owner::OWNED_BY_USER;
-    callback_->OnInputBufferAvailable(index, inputAVBuffer);
+    callback_->OnInputBufferAvailable(GetExternalInputIndex(slot), inputAVBuffer);
     sendCount_ = 0;
     forceDrainSet_.store(false);
 }
@@ -1403,8 +1392,8 @@ void FCodec::SendFrame()
         std::this_thread::sleep_for(std::chrono::milliseconds(DEFAULT_TRY_DECODE_TIME));
         return;
     }
-    uint32_t index = inputAvailQue_->Front();
-    std::shared_ptr<FBuffer> &inputBuffer = buffers_[INDEX_INPUT][index];
+    uint32_t slot = inputAvailQue_->Front();
+    std::shared_ptr<FBuffer> &inputBuffer = buffers_[INDEX_INPUT][slot];
     std::shared_ptr<AVBuffer> &inputAVBuffer = inputBuffer->avBuffer_;
     PrepareSendPacket(inputAVBuffer);
     std::unique_lock<std::mutex> sLock(syncMutex_);
@@ -1417,7 +1406,7 @@ void FCodec::SendFrame()
                                static_cast<int32_t>(inputAVBuffer->memory_->GetSize()));
         }
 #endif // BUILD_ENG_VERSION
-        HandleSendSuccess(index, inputBuffer, inputAVBuffer);
+        HandleSendSuccess(slot, inputBuffer, inputAVBuffer);
     } else if (ret == AVERROR(EAGAIN)) {
         HandleSendEAGAIN();
     } else {

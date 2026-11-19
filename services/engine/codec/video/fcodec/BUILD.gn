@@ -38,6 +38,7 @@ ohos_shared_library("fcodec") {
 
   sources = [
     "$av_codec_root_dir/services/engine/codec/video/fcodec/fcodec.cpp",
+    "$av_codec_root_dir/services/engine/codec/video/fcodec/fcodec_input_takeover.cpp",
     "$av_codec_root_dir/services/engine/codec/video/fcodec/fcodec_api.cpp",
     "$av_codec_root_dir/services/engine/codec/video/fcodec/fcodec_capability_register.cpp",
     "$av_codec_root_dir/services/engine/codec/video/fcodec/fcodec_frame_converter.cpp",
