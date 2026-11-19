@@ -255,6 +255,7 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSample(
         Status::ERROR_INVALID_PARAMETER, "Invalid sample index");
 
     uint32_t oldIndex = track->currentSampleIndex;
+    int32_t oldPos = track->currentSamplePos;
     track->currentSampleIndex = sampleIndex;
     track->currentSamplePos = 0;
     auto sample = std::make_shared<Sample>();
@@ -262,18 +263,23 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSample(
     {
         std::unique_lock<std::mutex> sLock(syncMutex_);
         SampleReadInfo sampleInfo {track->trackIndex, sampleIndex, {}, false};
-        FALSE_RETURN_V_MSG_E(track->sampleHelper->GetSampleIndexView(sampleIndex, sampleInfo.view) == Status::OK,
-            Status::ERROR_INVALID_DATA, "Get sample view failed");
+        if (track->sampleHelper->GetSampleIndexView(sampleIndex, sampleInfo.view) != Status::OK) {
+            track->currentSampleIndex = oldIndex;
+            track->currentSamplePos = oldPos;
+            return Status::ERROR_INVALID_DATA;
+        }
         sampleInfo.found = true;
         Status ret = ReadSampleData(sample, sampleInfo);
         if (ret != Status::OK) {
             track->currentSampleIndex = oldIndex;
+            track->currentSamplePos = oldPos;
             return ret;
         }
     }
     Status ret = AddSampleToCacheQueue(sample, track->trackIndex, sampleIndex);
     if (ret != Status::OK) {
         track->currentSampleIndex = oldIndex;
+        track->currentSamplePos = oldPos;
         return ret;
     }
     track->currentSampleIndex = std::min<uint32_t>(sampleIndex + 1,

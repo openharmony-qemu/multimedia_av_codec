@@ -43,12 +43,23 @@ ReferenceParserManager::~ReferenceParserManager()
 bool ReferenceParserManager::Init()
 {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (!handler_) {
-        if (!CheckSymbol(LoadPluginFile(REFERENCE_LIB_PATH))) {
-            MEDIA_LOG_E("Load reference parser failed");
-            return false;
-        }
+    if (handler_ != nullptr && createFunc_ != nullptr && destroyFunc_ != nullptr) {
+        return true;
     }
+    if (handler_ != nullptr) {
+        ::dlclose(handler_);
+        handler_ = nullptr;
+    }
+    createFunc_ = nullptr;
+    destroyFunc_ = nullptr;
+    void *handler = LoadPluginFile(REFERENCE_LIB_PATH);
+    FALSE_RETURN_V_MSG_E(handler != nullptr, false, "Load plugin failed");
+    if (!CheckSymbol(handler)) {
+        MEDIA_LOG_E("Load reference parser failed");
+        ::dlclose(handler);
+        return false;
+    }
+    handler_ = handler;
     return true;
 }
 
@@ -56,7 +67,7 @@ std::shared_ptr<ReferenceParserManager> ReferenceParserManager::Create(CodecType
                                                                        std::vector<uint32_t> &IFramePos)
 {
     std::shared_ptr<ReferenceParserManager> loader = std::make_shared<ReferenceParserManager>();
-    if (!loader->Init()) {
+    if (loader == nullptr || !loader->Init()) {
         return nullptr;
     }
     loader->referenceParser_ = loader->createFunc_(codecType, IFramePos);
@@ -110,7 +121,6 @@ void *ReferenceParserManager::LoadPluginFile(const std::string &path)
     if (ptr == nullptr) {
         MEDIA_LOG_E("Dlopen failed due to %{public}s", ::dlerror());
     }
-    handler_ = ptr;
     return ptr;
 }
 

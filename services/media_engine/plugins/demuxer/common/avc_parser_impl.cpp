@@ -124,7 +124,11 @@ bool SkipH264ScalingList(RbspContext& reader, uint32_t sizeOfScalingList)
         if (nextScale != 0) {
             int32_t deltaScale = 0;
             FALSE_RETURN_V(reader.RbspReadSE(deltaScale), false);
-            nextScale = (lastScale + deltaScale + H264_SCALING_LIST_MOD) % H264_SCALING_LIST_MOD;
+            const int64_t scaleSum = static_cast<int64_t>(lastScale) + deltaScale + H264_SCALING_LIST_MOD;
+            // % 的符号与被除数一致：deltaScale 由 RbspReadSE 读出可为负，scaleSum 可能为负，
+            // 需取非负余数（与 FFmpeg 的 (x + 256) & 255 等价），避免 nextScale 为负值破坏后续解析。
+            nextScale = static_cast<int32_t>(
+                (scaleSum % H264_SCALING_LIST_MOD + H264_SCALING_LIST_MOD) % H264_SCALING_LIST_MOD);
         }
         lastScale = (nextScale == 0) ? lastScale : nextScale;
     }
@@ -328,24 +332,20 @@ bool ReadH264GeometrySyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& inf
     info.frameCropTopOffset = frameCropTopOffset;
 
     uint32_t frameMbsFactor = frameMbsOnlyFlag ? 1u : 2u;
-    uint32_t width = (picWidthInMbsMinus1 + 1u) * H264_MB_SIZE;
-    uint32_t height = (picHeightInMapUnitsMinus1 + 1u) * H264_MB_SIZE * frameMbsFactor;
-    uint32_t subWidthC = 1u;
-    uint32_t subHeightC = 1u;
-    if (info.chromaFormatIdc == 1u) {
-        subWidthC = 2u;
-        subHeightC = 2u;
-    } else if (info.chromaFormatIdc == 2u) {
-        subWidthC = 2u;
-    }
+    uint64_t width = (static_cast<uint64_t>(picWidthInMbsMinus1) + 1u) * H264_MB_SIZE;
+    uint64_t height = (static_cast<uint64_t>(picHeightInMapUnitsMinus1) + 1u) * H264_MB_SIZE * frameMbsFactor;
+    uint32_t subWidthC = (info.chromaFormatIdc == 1u || info.chromaFormatIdc == 2u) ? 2u : 1u;
+    uint32_t subHeightC = (info.chromaFormatIdc == 1u) ? 2u : 1u;
     uint32_t cropUnitX = (info.chromaFormatIdc == 0u || info.separateColourPlaneFlag) ? 1u : subWidthC;
     uint32_t cropUnitY = (info.chromaFormatIdc == 0u || info.separateColourPlaneFlag) ?
         frameMbsFactor : subHeightC * frameMbsFactor;
-    uint32_t cropX = (frameCropLeftOffset + frameCropRightOffset) * cropUnitX;
-    uint32_t cropY = (frameCropTopOffset + frameCropBottomOffset) * cropUnitY;
-    if (width > cropX && height > cropY) {
-        info.width = width - cropX;
-        info.height = height - cropY;
+    uint64_t cropX = (static_cast<uint64_t>(frameCropLeftOffset) + frameCropRightOffset) * cropUnitX;
+    uint64_t cropY = (static_cast<uint64_t>(frameCropTopOffset) + frameCropBottomOffset) * cropUnitY;
+    if (width > cropX && height > cropY &&
+        width - cropX <= std::numeric_limits<uint32_t>::max() &&
+        height - cropY <= std::numeric_limits<uint32_t>::max()) {
+        info.width = static_cast<uint32_t>(width - cropX);
+        info.height = static_cast<uint32_t>(height - cropY);
     }
     return true;
 }

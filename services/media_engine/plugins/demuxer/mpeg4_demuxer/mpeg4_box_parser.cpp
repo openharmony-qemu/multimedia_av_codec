@@ -134,7 +134,7 @@ constexpr uint64_t MIN_TRADITIONAL_METADATA_SIZE = 4;
 constexpr uint64_t MIN_LOCI_SIZE = 20;
 constexpr uint64_t MIN_CLLI_SIZE = 4;
 constexpr uint64_t MIN_MDCV_SIZE = 24;
-constexpr uint64_t MIN_TENC_SIZE = 20;
+constexpr uint64_t MIN_TENC_SIZE = 24;
 constexpr uint64_t MIN_PSSH_SIZE = 20;
 constexpr uint64_t MIN_SENC_SIZE = 8;
 constexpr uint64_t MIN_SAIZ_SIZE = 8;
@@ -1161,6 +1161,7 @@ void MultiplyDisplayMatrix(const int32_t a[3][3], const int32_t b[3][3], int32_t
     // 执行矩阵乘法：result = a * b
     for (uint16_t i = 0; i < DISPLAY_MATRIX_ROWS; ++i) {
         for (uint16_t j = 0; j < DISPLAY_MATRIX_COLS; ++j) {
+            int64_t acc = 0;
             for (uint16_t k = 0; k < DISPLAY_MATRIX_COLS; ++k) {
                 // 使用64位避免中间计算溢出。除法向零取整，因此负数有余数时需要减一，
                 // 以保持原算术右移的向下取整语义。位移操作只作用于无符号整数。
@@ -1168,8 +1169,9 @@ void MultiplyDisplayMatrix(const int32_t a[3][3], const int32_t b[3][3], int32_t
                 const int64_t scale = static_cast<int64_t>(uint64_t{1} << shift[k]);
                 const int64_t quotient = product / scale;
                 const int64_t remainder = product % scale;
-                result[i][j] += static_cast<int32_t>(quotient - (product < 0 && remainder != 0));
+                acc += quotient - (product < 0 && remainder != 0);
             }
+            result[i][j] = static_cast<int32_t>(std::clamp<int64_t>(acc, INT32_MIN, INT32_MAX));
         }
     }
 }
@@ -1624,9 +1626,12 @@ void MPEG4AtomParser::SetMvhdMediaInfo(const MvhdInfo& mvhdInfo)
     movieTimeScale_ = static_cast<int32_t>(mvhdInfo.timeScale);
     std::string creationTimeStr;
     if (mvhdInfo.creationTime) {
-        uint64_t creationTime = mvhdInfo.creationTime - QUICKTIME_EPOCH_OFFSET;
-        creationTimeStr = FormatTimestamp(creationTime * CREATION_TIME_SCALE);
-        mediaInfo_.general.Set<Tag::MEDIA_CREATION_TIME>(creationTimeStr);
+        if (mvhdInfo.creationTime >= QUICKTIME_EPOCH_OFFSET &&
+            mvhdInfo.creationTime - QUICKTIME_EPOCH_OFFSET <= UINT64_MAX / CREATION_TIME_SCALE) {
+            uint64_t creationTime = mvhdInfo.creationTime - QUICKTIME_EPOCH_OFFSET;
+            creationTimeStr = FormatTimestamp(creationTime * CREATION_TIME_SCALE);
+            mediaInfo_.general.Set<Tag::MEDIA_CREATION_TIME>(creationTimeStr);
+        }
     }
 
     int64_t durationUs = 0;
@@ -5649,7 +5654,7 @@ Status MPEG4AtomParser::ReadSaioOffsetEntries(int64_t dataOffset, uint8_t versio
                 static_cast<int64_t>(GetU64Value(offsetData, sizeof(offsetData))) + baseOffset);
         }
         currentTrack_->drmInfo.auxiliaryOffsets[i] = newAuxiliaryOffsets;
-        if (__builtin_sub_overflow(dataOffset, static_cast<int64_t>(offsetSize), &newDataOffset)) {
+        if (__builtin_add_overflow(dataOffset, static_cast<int64_t>(offsetSize), &newDataOffset)) {
             MEDIA_LOG_E("ReadSaioOffsetEntries dataOffset overflow");
             continue;
         }
@@ -5776,8 +5781,7 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
                 channelSets = 0;
                 break;
             }
-            uint64_t tempChannelSets = static_cast<uint64_t>(channelSets);
-            channelSets = static_cast<int64_t>(tempChannelSets | tempChannelSets);
+            channelSets = channelSets | channelSet;
         }
     }
     channelLayoutMask = layoutTag == 0 ? (channelSets ? channelSets : 0) : GetChannelLayoutByBitmap(layoutTag, bitmap);
@@ -7370,7 +7374,10 @@ int64_t MPEG4AtomParser::GetSidxSampleEndTime(const std::shared_ptr<Track>& trac
     FALSE_RETURN_V_MSG_E(!(__builtin_mul_overflow(sampleDtsEnd, S_TO_US, &durationUs)), 0,
         "Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", sampleDtsEnd, S_TO_US);
     int64_t safeTimeScale = static_cast<int64_t>(timeScale);
-    return (durationUs + safeTimeScale - 1) / safeTimeScale;
+    int64_t endTimeUs = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(durationUs, safeTimeScale - 1, &endTimeUs), 0,
+        "Add overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", durationUs, safeTimeScale);
+    return endTimeUs / safeTimeScale;
 }
 
 int64_t MPEG4AtomParser::FindMaxTrackDuration(int64_t& maxDuration, uint32_t& maxDurationTrackIndex)
@@ -7447,12 +7454,15 @@ double MPEG4AtomParser::CalculateDuration(std::shared_ptr<Track> track, bool isR
     // The edit-list empty duration is still exposed as start_time, but must not be added again to duration.
     int64_t totalDuration = baseDuration;
     if (!hasSidxBox_ || track->sidxDuration <= 0) {
-        totalDuration += track->elstInitEmptyEdit;
+        int64_t totalDurationWithEmptyEdit = 0;
+        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(totalDuration, track->elstInitEmptyEdit,
+            &totalDurationWithEmptyEdit), 0.0, "Add overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]",
+            totalDuration, track->elstInitEmptyEdit);
+        totalDuration = totalDurationWithEmptyEdit;
     }
     int64_t durationUs = 0;
-    if (__builtin_mul_overflow(totalDuration, S_TO_US, &durationUs)) {
-        MEDIA_LOG_E("Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", totalDuration, S_TO_US);
-    }
+    FALSE_RETURN_V_MSG_E(!(__builtin_mul_overflow(totalDuration, S_TO_US, &durationUs)), 0.0,
+        "Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", totalDuration, S_TO_US);
     double duration = static_cast<double>(durationUs) / timeScale;
     duration = (hasMoofBox_ && ctsTail > 0) ? std::floor(duration) : std::round(duration);
     if (!isRawFile && !hasMoofBox_) {
@@ -7575,7 +7585,7 @@ void MPEG4AtomParser::SetHEVCDefaultValue()
     MatrixCoefficient colorMatrix = MatrixCoefficient::UNSPECIFIED;
     ChromaLocation chromaLocation = ChromaLocation::UNSPECIFIED;
     for (auto track = firstTrack_; track; track = track->next) {
-        if (track->sampleHelper->mimeType_ == MimeType::VIDEO_HEVC) {
+        if (track->sampleHelper != nullptr && track->sampleHelper->mimeType_ == MimeType::VIDEO_HEVC) {
             if (!mediaInfo_.tracks[track->trackIndex].Get<Tag::VIDEO_COLOR_PRIMARIES>(colorPrimaries)) {
                 mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_COLOR_RANGE>(false);
                 mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_COLOR_PRIMARIES>(ColorPrimary::UNSPECIFIED);

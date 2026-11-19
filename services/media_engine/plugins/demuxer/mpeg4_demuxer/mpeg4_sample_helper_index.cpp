@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
 
 #include "common/log.h"
 #include "mpeg4_format_checker.h"
@@ -30,6 +31,16 @@ constexpr uint32_t MAX_TIMING_TABLE_SAMPLE_COUNT = 4 * 1024 * 1024;
 constexpr size_t MAX_SIMPLE_EDIT_ENTRY_COUNT = 2;
 constexpr size_t SKIP_SAMPLES_INFO_SIZE = 10;
 constexpr uint32_t BITS_PER_BYTE = 8;
+
+static bool CanAllocateBytes(size_t bytes)
+{
+    void* probe = ::operator new(bytes, std::nothrow);
+    if (probe == nullptr) {
+        return false;
+    }
+    ::operator delete(probe);
+    return true;
+}
 
 static bool AssignSampleIndex(int64_t currentIndex, uint32_t& sampleIndex)
 {
@@ -621,6 +632,7 @@ Status MPEG4SampleHelper::CalculateSampleTableSummary()
     sampleTableSummary_ = SampleTableSummary {};
     sampleTableSummary_.maxDtsEnd = INT64_MIN;
     sampleTableSummary_.maxPtsEnd = INT64_MIN;
+    FALSE_RETURN_V_NOLOG(rawCount <= UINT32_MAX, Status::ERROR_INVALID_DATA);
     sampleTableSummary_.rawSampleCount = static_cast<uint32_t>(rawCount);
     sampleTableSummary_.logicalSampleCount = CalculateLogicalSampleCount(sampleTableSummary_.rawSampleCount);
     FALSE_RETURN_V_NOLOG(sampleTableSummary_.logicalSampleCount > 0, Status::ERROR_INVALID_DATA);
@@ -1260,6 +1272,12 @@ void MPEG4SampleHelper::BuildSampleDescriptionPositions()
                 sampleDescriptionPositions_.clear();
                 return;
             }
+            // One position entry is stored per sample; keep the vector bounded to the pre-existing
+            // sample-table envelope (4M) so a long stream cannot allocate gigabytes here.
+            if (sampleDescriptionPositions_.size() >= MAX_TIMING_TABLE_SAMPLE_COUNT) {
+                sampleDescriptionPositions_.clear();
+                return;
+            }
             sampleDescriptionPositions_.push_back({samplePosition, entry.id});
             if (__builtin_add_overflow(samplePosition, static_cast<int64_t>(sampleSizes_[sizeIndex]),
                 &samplePosition)) {
@@ -1439,7 +1457,7 @@ void MPEG4SampleHelper::CalculateDtsShift()
     dtsShift_ = 0;
     for (const auto& entry : cttsEntry_) {
         if (entry.delta < 0) {
-            dtsShift_ = std::max(dtsShift_, static_cast<int64_t>(-entry.delta));
+            dtsShift_ = std::max(dtsShift_, -static_cast<int64_t>(entry.delta));
         }
     }
 }
@@ -1698,6 +1716,21 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
+    // Dense materialization uses the same ceiling as FFmpeg mov_build_index() (maxTotalSampleCount)
+    // and is probed with nothrow first: std::vector reserve() aborts on std::bad_alloc under
+    // -fno-exceptions, so an index too large for the device memory returns an error instead of crashing
+    // (equivalent to FFmpeg's av_reallocp_array failure). Sparse playback stays available when memory is
+    // insufficient; only dense-only paths (seek, complex edit list) are limited.
+    constexpr uint32_t maxTotalSampleCount =
+        std::numeric_limits<uint32_t>::max() / sizeof(SampleIndexEntry);
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= maxTotalSampleCount, Status::ERROR_INVALID_DATA,
+        "Sample count exceeds total sample ceiling");
+    size_t denseBytes = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
+        sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_INVALID_DATA, "Dense index size overflow");
+    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_INVALID_DATA,
+        "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
         FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,
