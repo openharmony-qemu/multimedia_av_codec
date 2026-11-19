@@ -5987,6 +5987,90 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_Dca3ConfigValidation_001
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_TencConstantIvOutOfBox_001
+ * @tc.desc: Verify tenc default_constant_IV crossing the box boundary is skipped without failing moov.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TencConstantIvOutOfBox_001, TestSize.Level1)
+{
+    auto buildTencV1 = [](uint8_t ivSize, uint8_t ivLen) {
+        // v1: version/flags(4) + patternByte(1) + isProtected(1) + perSampleIvSize(1) + KID(16)
+        std::vector<uint8_t> data = {1, 0, 0, 0, 0, 1, 0};
+        data.insert(data.end(), 16, 0xAB);
+        if (ivSize != 0) {
+            data.push_back(ivSize);
+            data.insert(data.end(), ivLen, 0x11);
+        }
+        return data;
+    };
+    auto runTenc = [](const std::vector<uint8_t>& data,
+        std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track>& trackOut) {
+        Plugins::MPEG4::MPEG4AtomParser parser;
+        if (parser.InitCurrentTrackForTrak() != Status::OK) {
+            return Status::ERROR_INVALID_DATA;
+        }
+        parser.dataReader_ = CreateReaderForBytes(data);
+        Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+        atom.type = Plugins::MPEG4::FourccType("tenc");
+        atom.dataSize = data.size();
+        atom.size = data.size() + 8;
+        Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+        Status ret = parser.ParseTenc(atom, 0, &ctx);
+        trackOut = parser.lastTrack_;
+        return ret;
+    };
+
+    std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> track;
+    ASSERT_EQ(runTenc(buildTencV1(0, 0), track), Status::OK); // KID 结束即 box 末尾，IV_size 越界
+    EXPECT_TRUE(track->drmInfo.isEncrypted);
+    EXPECT_EQ(track->drmInfo.defaultCencInfo.ivLen, 0);
+    ASSERT_EQ(runTenc(buildTencV1(8, 0), track), Status::OK); // 只有 IV_size 无 IV 数据，IV 越界
+    EXPECT_EQ(track->drmInfo.defaultCencInfo.ivLen, 0);
+    ASSERT_EQ(runTenc(buildTencV1(16, 16), track), Status::OK); // 完整 IV 正常读取
+    EXPECT_EQ(track->drmInfo.defaultCencInfo.ivLen, 16);
+    std::vector<uint8_t> expectedIv(16, 0x11);
+    EXPECT_EQ(std::memcmp(track->drmInfo.defaultCencInfo.iv, expectedIv.data(), 16), 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParseChanDescriptionOffset_001
+ * @tc.desc: Verify chan channel descriptions start at offset 16 (FFmpeg ff_mov_read_chan layout).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseChanDescriptionOffset_001, TestSize.Level1)
+{
+    auto buildChan = []() {
+        // version/flags(4) + layoutTag(4)=0 + bitmap(4)=0 + numDescr(4)=2 + descriptions from offset 16
+        std::vector<uint8_t> data(16, 0);
+        data[15] = 2; // numDescr big-endian
+        auto appendDesc = [&data](uint32_t label) {
+            data.push_back(static_cast<uint8_t>((label >> 24) & 0xFF));
+            data.push_back(static_cast<uint8_t>((label >> 16) & 0xFF));
+            data.push_back(static_cast<uint8_t>((label >> 8) & 0xFF));
+            data.push_back(static_cast<uint8_t>(label & 0xFF));
+            data.insert(data.end(), 16, 0); // flags(4) + coordinates(12)
+        };
+        appendDesc(1); // Left
+        appendDesc(2); // Right
+        return data;
+    };
+
+    auto chanData = buildChan();
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_EQ(parser.InitCurrentTrackForTrak(), Status::OK);
+    parser.dataReader_ = CreateReaderForBytes(chanData);
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("chan");
+    atom.dataSize = chanData.size();
+    atom.size = chanData.size() + 8;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ASSERT_EQ(parser.ParseChan(atom, 0, &ctx), Status::OK);
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    EXPECT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_FastInitReadSample_001
  * @tc.desc: Verify FAST_INIT keeps decoder metadata and sample reading available
  * @tc.type: FUNC
