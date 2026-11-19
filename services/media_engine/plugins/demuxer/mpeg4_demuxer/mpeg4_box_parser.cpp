@@ -2152,35 +2152,37 @@ void MPEG4AtomParser::UpdateParsedTrackVideoInfo()
 
 Status MPEG4AtomParser::FinalizeParsedTrackSampleTables()
 {
-    if (lastTrack_->sampleHelper) {
-        int32_t movieTimeScale = 0;
-        int32_t trackTimeScale = 0;
-        if (!lastTrack_->editListEntries.empty()) {
-            movieTimeScale = movieTimeScale_;
-            trackTimeScale = lastTrack_->timeScale;
-            lastTrack_->sampleHelper->SetEditListParams(
-                lastTrack_->editListEntries, movieTimeScale, trackTimeScale);
-        }
-        Status finalizeRet = lastTrack_->sampleHelper->FinalizeSampleTables();
-        if (finalizeRet != Status::OK) {
-            MEDIA_LOG_E("Finalize sample tables failed");
-            return finalizeRet;
-        }
-        if (lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
-            Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
-            if (denseRet != Status::OK) {
-                // Aligned with FFmpeg mov_build_index(): any failed index build (allocation
-                // failure or sample count over the ceiling) drops the dense index instead of
-                // failing moov parsing.
-                // Non-fragmented tracks keep sequential playback via the sparse index;
-                // dense-only paths (seek, complex edit list) remain limited and report on demand.
-                if (denseRet == Status::ERROR_NO_MEMORY) {
-                    MEDIA_LOG_E("Build dense sample index failed, out of memory, degrade, ret="
-                        PUBLIC_LOG_D32, denseRet);
-                } else {
-                    MEDIA_LOG_W("Build dense sample index failed, degrade, ret=" PUBLIC_LOG_D32, denseRet);
-                }
-            }
+    if (!lastTrack_->sampleHelper) {
+        return Status::OK;
+    }
+    int32_t movieTimeScale = 0;
+    int32_t trackTimeScale = 0;
+    if (!lastTrack_->editListEntries.empty()) {
+        movieTimeScale = movieTimeScale_;
+        trackTimeScale = lastTrack_->timeScale;
+        lastTrack_->sampleHelper->SetEditListParams(
+            lastTrack_->editListEntries, movieTimeScale, trackTimeScale);
+    }
+    Status finalizeRet = lastTrack_->sampleHelper->FinalizeSampleTables();
+    if (finalizeRet != Status::OK) {
+        MEDIA_LOG_E("Finalize sample tables failed");
+        return finalizeRet;
+    }
+    if (!lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
+        return Status::OK;
+    }
+    Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
+    if (denseRet != Status::OK) {
+        // Aligned with FFmpeg mov_build_index(): any failed index build (allocation
+        // failure or sample count over the ceiling) drops the dense index instead of
+        // failing moov parsing.
+        // Non-fragmented tracks keep sequential playback via the sparse index;
+        // dense-only paths (seek, complex edit list) remain limited and report on demand.
+        if (denseRet == Status::ERROR_NO_MEMORY) {
+            MEDIA_LOG_E("Build dense sample index failed, out of memory, degrade, ret="
+                PUBLIC_LOG_D32, denseRet);
+        } else {
+            MEDIA_LOG_W("Build dense sample index failed, degrade, ret=" PUBLIC_LOG_D32, denseRet);
         }
     }
     return Status::OK;
