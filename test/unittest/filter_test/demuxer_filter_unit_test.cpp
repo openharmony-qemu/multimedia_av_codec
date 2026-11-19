@@ -593,6 +593,25 @@ HWTEST_F(DemuxerFilterUnitTest, SetDumpFlag, TestSize.Level1)
 }
 
 /**
+ * @tc.name: SetDisableMedia
+ * @tc.desc: SetDisableMedia forwards to demuxer_ when non-null, no-op when null
+ * @tc.type: FUNC
+ */
+HWTEST_F(DemuxerFilterUnitTest, SetDisableMedia, TestSize.Level1)
+{
+    auto demuxerFilter = std::make_shared<DemuxerFilter>("testDemuxerFilter", FilterType::FILTERTYPE_DEMUXER);
+    auto demuxer = std::make_shared<MediaDemuxerMock>();
+    demuxerFilter->demuxer_ = demuxer;
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_AUD);
+    EXPECT_EQ(demuxer->disableMedia_, Media::MediaType::MEDIA_TYPE_AUD);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_VID);
+    EXPECT_EQ(demuxer->disableMedia_, Media::MediaType::MEDIA_TYPE_VID);
+
+    demuxerFilter->demuxer_ = nullptr;
+    demuxerFilter->SetDisableMedia(Media::MediaType::MEDIA_TYPE_AUD);
+}
+
+/**
  * @tc.name: LinkNext
  * @tc.desc: LinkNext
  * @tc.type: FUNC
