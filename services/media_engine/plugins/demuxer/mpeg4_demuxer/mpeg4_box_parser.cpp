@@ -5375,7 +5375,8 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     }
     // OHOS_DRM: read default_constant_IV when perSampleIvSize == 0 and isProtected
     // Skip constant IV read when per_sample_iv_size was invalid to avoid reading garbage data
-    ret = ReadTencDefaultConstantIV(ctx, kidOffset, defaultIsProtected, defaultPerSampleIvSize, ivSizeInvalid);
+    ret = ReadTencDefaultConstantIV(ctx, kidOffset, defaultIsProtected, defaultPerSampleIvSize, ivSizeInvalid,
+        currentAtom.dataSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tenc default constant IV failed");
     lastTrack_->drmInfo.defaultCencInfo.mode = 0; // AV_DRM_CENC_INFO_KEY_IV_SUBSAMPLES_SET
     ctx->offset += static_cast<int64_t>(currentAtom.size);
@@ -5383,13 +5384,20 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
 }
 
 Status MPEG4AtomParser::ReadTencDefaultConstantIV(ParseContext* ctx, uint32_t kidOffset,
-    uint8_t defaultIsProtected, uint8_t defaultPerSampleIvSize, bool ivSizeInvalid)
+    uint8_t defaultIsProtected, uint8_t defaultPerSampleIvSize, bool ivSizeInvalid, uint64_t boxSize)
 {
     // OHOS_DRM: read default_constant_IV when perSampleIvSize == 0 and isProtected
     // tenc v0: KID ends at dataOffset + 24; tenc v1: KID ends at dataOffset + 23
     // Skip constant IV read when per_sample_iv_size was invalid to avoid reading garbage data
     if (defaultIsProtected && defaultPerSampleIvSize == 0 && !ivSizeInvalid) {
         uint32_t ivSizeOffset = kidOffset + PSSH_UUID_SIZE;
+        uint32_t ivDataOffset = ivSizeOffset + 1;
+        // default_constant_IV_size must be inside the tenc box; otherwise the IV
+        // read below would cross the box boundary into neighbouring atoms.
+        if (ivDataOffset > boxSize) {
+            MEDIA_LOG_W("tenc default_constant_IV_size out of box, skip constant IV");
+            return Status::OK;
+        }
         uint8_t ivSizeData[1];
         Status ret = dataReader_->ReadUintData(ctx->dataOffset + ivSizeOffset, ivSizeData, sizeof(ivSizeData));
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tenc default IV size failed");
@@ -5399,7 +5407,13 @@ Status MPEG4AtomParser::ReadTencDefaultConstantIV(ParseContext* ctx, uint32_t ki
             defaultIvSize = 0;
         }
         if (defaultIvSize > 0) {
-            ret = dataReader_->ReadUintData(ctx->dataOffset + ivSizeOffset + 1,
+            // default_constant_IV must be fully inside the box as well
+            if (defaultIvSize > boxSize || ivDataOffset > boxSize - defaultIvSize) {
+                MEDIA_LOG_W("tenc default_constant_IV out of box, skip constant IV, size=" PUBLIC_LOG_D32,
+                    defaultIvSize);
+                return Status::OK;
+            }
+            ret = dataReader_->ReadUintData(ctx->dataOffset + ivDataOffset,
                 lastTrack_->drmInfo.defaultCencInfo.iv, defaultIvSize);
             FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tenc default IV failed");
             lastTrack_->drmInfo.defaultCencInfo.ivLen = defaultIvSize;
@@ -5784,7 +5798,9 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, chanData.get(), currentAtom.dataSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read chan data failed");
 
-    const uint32_t entryOffset = 12;
+    // chan layout: version/flags(4) + layoutTag(4) + bitmap/numDescr(4) + descriptions from offset 16,
+    // each description is 20 bytes, aligned with FFmpeg ff_mov_read_chan()
+    const uint32_t entryOffset = 16;
     uint32_t layoutTag = GetU32Value(&chanData[4]);
     uint32_t bitmap = GetU32Value(&chanData[8]);
     uint32_t entryNum = GetU32Value(&chanData[12]);
