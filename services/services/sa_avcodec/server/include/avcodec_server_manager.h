@@ -73,7 +73,7 @@ public:
                                 AVCodecType codecType, const std::string &codecName, VideoCodecType videoCodecType);
     std::vector<pid_t> GetActiveSecureDecoderPids();
 
-    int32_t SetReclaimSubscribed(int32_t instanceId);
+    int32_t SetReclaimSubscribed(int32_t instanceId, bool isSubscribed);
     void UpdateInstanceDmaUsage(int32_t instanceId, uint32_t dmaUsage);
     uint32_t CountTotalHwDec();
     void UpdateExternalHwDecoderInstances(const ExternalHDecInstances &instances);

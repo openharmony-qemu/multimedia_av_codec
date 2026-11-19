@@ -67,6 +67,7 @@ public:
     int32_t Flush() override;
     int32_t Reset() override;
     int32_t SetReclaimCallback(const std::function<void()> &onReclaim) override;
+    bool IsReclaimRegistered();
     int32_t Release() override;
     int32_t GetChannelId(int32_t &channelId) override;
     int32_t NotifyEos() override;

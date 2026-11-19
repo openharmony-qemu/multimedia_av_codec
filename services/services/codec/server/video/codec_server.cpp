@@ -659,6 +659,12 @@ int32_t CodecServer::SetReclaimCallback(const std::function<void()> &onReclaim)
     return AVCS_ERR_OK;
 }
 
+bool CodecServer::IsReclaimRegistered()
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return reclaimRegistered_;
+}
+
 bool CodecServer::HasUserHeldBuffers() const
 {
     return inflightInputBuffers_.load() > 0 || inflightOutputBuffers_.load() > 0;
@@ -700,6 +706,7 @@ int32_t CodecServer::Reset()
         isModeConfirmed_ = false;
         pushBlankBufferOnShutdown_ = false;
         reclaimRegistered_ = false;
+        (void)AVCodecServerManager::GetInstance().SetReclaimSubscribed(instanceId_, false);
     }
     OnInstanceMemoryResetEvent();
     OnInstanceEncodeEndEvent();

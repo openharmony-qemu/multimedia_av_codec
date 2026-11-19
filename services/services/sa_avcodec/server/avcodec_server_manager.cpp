@@ -265,19 +265,19 @@ void AVCodecServerManager::DestroyStubObjectForPid(pid_t pid)
     }
 }
 
-int32_t AVCodecServerManager::SetReclaimSubscribed(int32_t instanceId)
+int32_t AVCodecServerManager::SetReclaimSubscribed(int32_t instanceId, bool isSubscribed)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
     for (auto &item : codecStubMap_) {
         if (item.second.second.instanceId != instanceId) {
             continue;
         }
-        item.second.second.isReclaimSubscribed = true;
-        AVCODEC_LOGI("Reclaim registered, instance %{public}d, caller pid %{public}d",
-                     instanceId, item.second.second.caller.pid);
+        item.second.second.isReclaimSubscribed = isSubscribed;
+        AVCODEC_LOGI("Reclaim subscribed:%{public}d, instance %{public}d, caller pid %{public}d",
+                     static_cast<int32_t>(isSubscribed), instanceId, item.second.second.caller.pid);
         return AVCS_ERR_OK;
     }
-    AVCODEC_LOGW("Reclaim register instance not found, id %{public}d", instanceId);
+    AVCODEC_LOGW("Reclaim subscribe instance not found, id %{public}d", instanceId);
     return AVCS_ERR_INVALID_OPERATION;
 }
 

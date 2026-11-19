@@ -230,6 +230,11 @@ bool CodecServiceStub::ReclaimInstance()
             AVCODEC_LOGI_WITH_TAG("Reclaim skip notify: owner destroyed first");
             return false;
         }
+        if (!cs->IsReclaimRegistered()) {
+            isReclaimed_.store(false);
+            AVCODEC_LOGI_WITH_TAG("Reclaim skip: instance not subscribed, instanceId:%{public}d", instanceId_);
+            return false;
+        }
         listener = listener_;
         callerInfo = cs->GetCallerInfo();
     }
@@ -947,7 +952,7 @@ int32_t CodecServiceStub::SetReclaimCallback()
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     int32_t ret = codecServer_->SetReclaimCallback(nullptr);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Reclaim register rejected");
-    ret = AVCodecServerManager::GetInstance().SetReclaimSubscribed(instanceId_);
+    ret = AVCodecServerManager::GetInstance().SetReclaimSubscribed(instanceId_, true);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Reclaim register state update failed");
     ReclaimManager::GetInstance().ReportReclaimEvent(
         ReclaimManager::Trigger::NONE, ReclaimManager::Operation::RECLAIM_REGISTER, true,
