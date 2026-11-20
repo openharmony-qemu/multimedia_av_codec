@@ -576,8 +576,7 @@ int32_t CodecServer::Stop()
         return (retCodec == AVCS_ERR_OK) ? retPostProcessing : retCodec;
     }
     if (isSurfaceMode_ && codecType_ == AVCODEC_TYPE_VIDEO_DECODER && pushBlankBufferOnShutdown_) {
-        SurfaceTools::GetInstance().CleanCache(instanceId_,
-            SurfaceUtils::GetInstance()->GetSurface(surfaceId_), true);
+        SurfaceTools::GetInstance().CleanCache(instanceId_, SurfaceUtils::GetInstance()->GetSurface(surfaceId_), true);
     }
     inflightInputBuffers_.store(0);
     inflightOutputBuffers_.store(0);
