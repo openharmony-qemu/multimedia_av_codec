@@ -30,6 +30,7 @@ constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "
 constexpr uint32_t EVAL_GATE_WAIT_TIMEOUT_MS = 1000; // 1000ms
 constexpr double HW_DEC_HIGH_WATERMARK = 0.9; // 0.9 上水线90%
 constexpr double HW_DEC_RECLAIM_TARGET = 0.8; // 0.8 下水线80%
+constexpr int32_t MAX_PENDING_EVALS = 4; // 最多同时4个异步评估请求在排队或执行
 } // namespace
 
 namespace OHOS {
@@ -143,6 +144,11 @@ std::shared_ptr<EvalTicket> ReclaimManager::TryEvaluateAsync(Trigger trigger, co
         AVCODEC_LOGI("Skip async evaluate, below create watermark");
         return nullptr;
     }
+    if (pendingEvalCnt_.fetch_add(1) >= MAX_PENDING_EVALS) {
+        pendingEvalCnt_.fetch_sub(1);
+        AVCODEC_LOGW("Reject async evaluate, pending cnt reaches limit:%{public}d", MAX_PENDING_EVALS);
+        return nullptr;
+    }
     auto ticket = std::make_shared<EvalTicket>();
     auto onFinish = [ticket] {
         {
@@ -153,10 +159,12 @@ std::shared_ptr<EvalTicket> ReclaimManager::TryEvaluateAsync(Trigger trigger, co
     };
     int ret = ThreadUtils::StartDetachedTask([this, trigger, ctx, triggerInstanceId, onFinish] {
         (void)Evaluate(trigger, ctx, triggerInstanceId);
+        pendingEvalCnt_.fetch_sub(1);
         onFinish();
     });
     if (ret != 0) {
         AVCODEC_LOGE("Create async evaluate thread failed, error: %{public}d", ret);
+        pendingEvalCnt_.fetch_sub(1);
         onFinish();
         return nullptr;
     }

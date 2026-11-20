@@ -75,6 +75,7 @@ private:
     std::mutex evalGateMutex_;
     std::condition_variable evalGateCv_;
     bool evalBusy_ = false;
+    std::atomic<int32_t> pendingEvalCnt_{0};
     std::unordered_set<int32_t> victimReservations_;
 
     bool Evaluate(Trigger trigger, const EvaluateContext &ctx, int32_t triggerInstanceId = -1);
