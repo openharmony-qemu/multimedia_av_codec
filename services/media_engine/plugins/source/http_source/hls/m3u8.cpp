@@ -44,6 +44,7 @@ constexpr uint32_t DEFAULT_MAX_SIZE = 100 * 1024 * 1024;
 constexpr uint32_t MAX_PSSH_BASE64_LEN = 2730;
 constexpr size_t MAX_FRAGMENT_COUNT = 1000000;  // max segments in a single m3u8 playlist
 constexpr double SECOND_TO_NANOSECOND = static_cast<double>(S_2_NS);
+constexpr uint64_t HALF_SECOND_NS = S_2_NS / 2;  // rounding offset for EXTINF second precision
 constexpr uint64_t MAX_UINT64_NUM = std::numeric_limits<uint64_t>::max();
 // Upper bound for EXT-X-START TIME-OFFSET (seconds). Prevents double→int64 overflow
 // when converting to nanoseconds: INT64_MAX / S_2_NS ≈ 9.22e9 seconds.
@@ -836,14 +837,19 @@ void M3U8::ParseExtInfDuration(const std::shared_ptr<ValuesListTag>& item, uint6
     if (!SafeDoubleToUint64(durSec * SECOND_TO_NANOSECOND, dur)) {
         return;
     }
-    // RFC 8216: EXTINF duration MUST be <= EXT-X-TARGETDURATION.
-    // Exceeding target duration → invalid segment (duration stays 0).
-    if (targetDuration_ == 0 || dur <= targetDuration_) {
-        duration = dur;
-    } else {
-        MEDIA_LOG_W("EXTINF duration " PUBLIC_LOG_U64 " exceeds targetDuration " PUBLIC_LOG_U64
-            ", mark segment invalid", dur, targetDuration_);
+    // RFC 8216: EXTINF duration, rounded to the nearest integer second, SHOULD be <= EXT-X-TARGETDURATION.
+    // Tolerate violations: keep the parsed duration and only warn, since a 0-duration segment would
+    // corrupt the timeline.
+    uint64_t durRounded = dur;
+    uint64_t roundedWithHalf = 0;
+    if (SafeAdd(dur, HALF_SECOND_NS, roundedWithHalf)) {
+        durRounded = roundedWithHalf / S_2_NS * S_2_NS;
     }
+    if (targetDuration_ != 0 && durRounded > targetDuration_) {
+        MEDIA_LOG_W("EXTINF duration " PUBLIC_LOG_U64 " exceeds targetDuration " PUBLIC_LOG_U64
+            ", keep duration", dur, targetDuration_);
+    }
+    duration = dur;
 }
 
 uint64_t M3U8::GetDuration() const

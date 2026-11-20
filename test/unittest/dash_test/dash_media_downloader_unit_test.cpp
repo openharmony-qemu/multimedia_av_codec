@@ -951,6 +951,85 @@ HWTEST_F(DashMediaDownloaderUnitTest, TEST_DASH_MEDIA_DOWNLOADER_OPEN_INIT_SEGME
     EXPECT_GE(duration, 0);
     mediaDownloader->Close(false);
 }
+
+/**
+ * @tc.name  : Test FindNextDownloadableSegment with a not-cached segment
+ * @tc.number: FIND_NEXT_DOWNLOADABLE_SEGMENT_001
+ * @tc.desc  : A NOT_CACHED segment is returned as downloadable (returns true, segment unchanged).
+ */
+HWTEST_F(DashMediaDownloaderUnitTest, FIND_NEXT_DOWNLOADABLE_SEGMENT_001, TestSize.Level1)
+{
+    auto mediaDownloader = std::make_shared<DashMediaDownloader>(nullptr);
+    mediaDownloader->Init();
+    auto segmentDownloader = std::make_shared<DashSegmentDownloader>(
+        nullptr, 1, MediaAVCodec::MediaType::MEDIA_TYPE_VID, 10, nullptr);
+    segmentDownloader->segmentList_.clear();
+
+    auto segment = std::make_shared<DashSegment>();
+    segment->streamId_ = 1;
+    segment->numberSeq_ = 5;
+    DashMpdGetRet ret = DASH_MPD_GET_UNDONE;
+
+    bool result = mediaDownloader->FindNextDownloadableSegment(segmentDownloader, 1, segment, ret);
+    EXPECT_TRUE(result);
+    ASSERT_NE(segment, nullptr);
+    EXPECT_EQ(segment->streamId_, 1);
+    EXPECT_EQ(segment->numberSeq_, 5);
+    EXPECT_EQ(ret, DASH_MPD_GET_UNDONE);
+}
+
+/**
+ * @tc.name  : Test FindNextDownloadableSegment with an in-flight segment
+ * @tc.number: FIND_NEXT_DOWNLOADABLE_SEGMENT_002
+ * @tc.desc  : A DOWNLOADING segment is not re-opened; the chain is left to its own done-callback.
+ */
+HWTEST_F(DashMediaDownloaderUnitTest, FIND_NEXT_DOWNLOADABLE_SEGMENT_002, TestSize.Level1)
+{
+    auto mediaDownloader = std::make_shared<DashMediaDownloader>(nullptr);
+    mediaDownloader->Init();
+    auto segmentDownloader = std::make_shared<DashSegmentDownloader>(
+        nullptr, 1, MediaAVCodec::MediaType::MEDIA_TYPE_VID, 10, nullptr);
+    auto cachedSegment = std::make_shared<DashBufferSegment>();
+    cachedSegment->streamId_ = 1;
+    cachedSegment->numberSeq_ = 5;
+    cachedSegment->isEos_ = false;
+    cachedSegment->isDownloading_ = true;
+    segmentDownloader->segmentList_.clear();
+    segmentDownloader->segmentList_.emplace_back(cachedSegment);
+
+    auto segment = std::make_shared<DashSegment>();
+    segment->streamId_ = 1;
+    segment->numberSeq_ = 5;
+    DashMpdGetRet ret = DASH_MPD_GET_UNDONE;
+
+    bool result = mediaDownloader->FindNextDownloadableSegment(segmentDownloader, 1, segment, ret);
+    EXPECT_FALSE(result);
+    // A DOWNLOADING segment must leave both out-params untouched: ret keeps its value and
+    // segment is neither replaced nor reset, so its own done-callback can drive the chain.
+    EXPECT_EQ(ret, DASH_MPD_GET_UNDONE);
+    EXPECT_NE(segment, nullptr);
+    EXPECT_EQ(segment->streamId_, 1);
+    EXPECT_EQ(segment->numberSeq_, 5);
+}
+
+/**
+ * @tc.name  : Test FindNextDownloadableSegment with a null segment
+ * @tc.number: FIND_NEXT_DOWNLOADABLE_SEGMENT_003
+ * @tc.desc  : A null segment short-circuits to false without touching collaborators.
+ */
+HWTEST_F(DashMediaDownloaderUnitTest, FIND_NEXT_DOWNLOADABLE_SEGMENT_003, TestSize.Level1)
+{
+    auto mediaDownloader = std::make_shared<DashMediaDownloader>(nullptr);
+    mediaDownloader->Init();
+    auto segmentDownloader = std::make_shared<DashSegmentDownloader>(
+        nullptr, 1, MediaAVCodec::MediaType::MEDIA_TYPE_VID, 10, nullptr);
+    std::shared_ptr<DashSegment> segment = nullptr;
+    DashMpdGetRet ret = DASH_MPD_GET_UNDONE;
+
+    bool result = mediaDownloader->FindNextDownloadableSegment(segmentDownloader, 1, segment, ret);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(ret, DASH_MPD_GET_UNDONE);
+}
 }
 }
 }

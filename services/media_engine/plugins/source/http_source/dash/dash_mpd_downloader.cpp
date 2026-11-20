@@ -50,6 +50,7 @@ constexpr uint32_t MAX_PSSH_BASE64_LEN = 2730;
 constexpr size_t MAX_TIMELINE_ENTRIES = 1000000;  // max timeline entries per representation
 constexpr size_t MAX_SIDX_ENTRIES = 65536;       // sidx referenceCount is unsigned short (max 65535)
 constexpr int64_t MAX_SEG_COUNT_PER_S = 1000000;
+constexpr size_t MAX_DURATION_LIST_SIZE = 1000000;  // max total expanded durations per SegmentList
 
 namespace {
 void CollectPeriodRanges(const DashMpdInfo *mpdInfo, uint64_t fallbackDurationNs,
@@ -502,7 +503,12 @@ static void MakeAbsoluteWithBaseUrlLazy(std::shared_ptr<DashStreamDescription> s
             break;
         case DASH_LAZY_MODE_SEGLIST:
             for (auto& entry : streamDesc->segListEntries_) {
-                AppendBaseUrlIfRelative(baseUrl, entry.mediaUrl);
+                if (entry.mediaUrl.empty()) {
+                    // SegmentURL@media omitted: the media segment is addressed by range against the BaseURL.
+                    entry.mediaUrl = baseUrl;
+                } else {
+                    AppendBaseUrlIfRelative(baseUrl, entry.mediaUrl);
+                }
             }
             break;
         default:
@@ -2339,6 +2345,10 @@ bool DashMpdDownloader::ProcessTimelineEntry(std::list<DashSegTimeline*>::iterat
     const std::list<DashSegTimeline*>& timelineList, uint64_t timeScale,
     std::shared_ptr<DashStreamDescription> desc, TimelineIterState &state)
 {
+    // S@t, when present, is the authoritative start time of this element.
+    if ((*it)->t_ > state.startTime) {
+        state.startTime = (*it)->t_;
+    }
     int64_t segCount = GetSegCountFromTimeline(it, timelineList.end(), desc->duration_, timeScale, state.startTime);
     if (segCount < 0) {
         MEDIA_LOG_W("get segment count error in SegmentTemplate.SegmentTimeline");
@@ -2496,12 +2506,6 @@ DashSegmentInitValue DashMpdDownloader::GetSegmentsWithSegList(DashSegListInfo *
         streamDesc->segListEntries_.push_back(std::move(entry));
         segmentCount++;
     }
-
-    // Release parser-side segmentUrl_ immediately to avoid dual-copy residency.
-    // segListEntries_ now holds the only copy; segmentUrl_ won't be read again
-    // (segsState_ == DASH_SEGS_STATE_FINISH guards re-entry into GetSegmentsInMpd).
-    segListInfo->segmentUrl_.clear();
-
     return DASH_SEGMENT_INIT_SUCCESS;
 }
 
@@ -2541,12 +2545,20 @@ void DashMpdDownloader::GetSegDurationFromTimeline(uint64_t periodDuration, unsi
         if (*it == nullptr) {
             continue;
         }
+        // S@t, when present, is the authoritative start time of this element.
+        if ((*it)->t_ > startTime) {
+            startTime = (*it)->t_;
+        }
         int64_t segCount = GetSegCountFromTimeline(it, timelineList.end(), periodDuration, timeScale, startTime);
         if (segCount < 0) {
             MEDIA_LOG_W("get segment count error in SegmentList.SegmentTimeline");
             continue;
         }
         ExpandSegDuration(*it, segCount, timeScale, startTime, durationList);
+        if (durationList.size() >= MAX_DURATION_LIST_SIZE) {
+            MEDIA_LOG_W("durationList reaches max, stop parsing SegmentList.SegmentTimeline");
+            break;
+        }
     }
 }
 
@@ -2570,6 +2582,11 @@ void DashMpdDownloader::ExpandSegDuration(const DashSegTimeline *timeline, int64
     }
     uint64_t segDuration = mulRes / timeScale;
     for (int64_t repeat = 0; repeat <= segCount; repeat++) {
+        if (durationList.size() >= MAX_DURATION_LIST_SIZE) {
+            MEDIA_LOG_W("durationList size " PUBLIC_LOG_ZU " exceeds max " PUBLIC_LOG_ZU
+                ", stop expanding", durationList.size(), MAX_DURATION_LIST_SIZE);
+            break;
+        }
         durationList.push_back(segDuration);
         uint64_t newStartTime = 0;
         if (!SafeAdd(startTime, timeline->d_, newStartTime)) {

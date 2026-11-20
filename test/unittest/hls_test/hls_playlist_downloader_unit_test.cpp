@@ -842,13 +842,17 @@ HWTEST_F(HlsPlayListDownloaderUnitTest, UPDATE_SEEK_RANGES_002, TestSize.Level0)
     downloader->Open(testUrl, httpHeader);
     OSAL::SleepFor(100);
     std::vector<M3U8Segment> files;
-    auto frag = M3U8Segment("test1.m3u8", 10000000, 1, false);  // 10 sec in microseconds
+    auto frag = M3U8Segment("test1.m3u8", 10000000, 1, false);  // duration in ns (10 ms)
     files.push_back(frag);
     downloader->UpdateSeekRanges(files);
     std::lock_guard<std::mutex> lock(downloader->seekRangeMutex_);
     EXPECT_EQ(downloader->seekRanges_.size(), 1);
-    EXPECT_EQ(downloader->seekRanges_[0].start, 0);
-    EXPECT_EQ(downloader->seekRanges_[0].end, 10000000LL); // 10s in microseconds (duration_ unit)
+    // The live playlist's first fragment is EXTINF:11.333333 which is kept even though it exceeds
+    // TARGETDURATION:10 (M3U8::ParseExtInfDuration only warns). Rolling in the synthetic seq=1
+    // fragment drops that fragment, so the seek range starts at its accumulated duration.
+    constexpr int64_t LIVE_FIRST_FRAG_DUR_NS = 11333333000LL; // 11.333333s in ns
+    EXPECT_EQ(downloader->seekRanges_[0].start, LIVE_FIRST_FRAG_DUR_NS);
+    EXPECT_EQ(downloader->seekRanges_[0].end, LIVE_FIRST_FRAG_DUR_NS + 10000000LL);
 }
 
 HWTEST_F(HlsPlayListDownloaderUnitTest, UPDATE_SEEK_RANGES_003, TestSize.Level0)

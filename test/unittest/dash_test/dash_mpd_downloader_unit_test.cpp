@@ -2414,6 +2414,130 @@ HWTEST_F(DashMpdDownloaderUnitTest, UpdateCurrentNumberSeqByTime_Sidx_001, TestS
     mpdDownloader_->UpdateCurrentNumberSeqByTime(stream, 2500000000);
     EXPECT_EQ(stream->currentNumberSeq_, 2);
 }
+
+/*
+ * @tc.name  : Test GetSegmentsWithSegList backfills empty mediaUrl from BaseURL
+ * @tc.number: GetSegmentsWithSegList_EmptyMediaBackfill_001
+ * @tc.desc  : SegmentURL@media omitted -> entry.mediaUrl is backfilled with the BaseURL,
+ *             while an explicit media attribute is resolved as before.
+ */
+HWTEST_F(DashMpdDownloaderUnitTest, GetSegmentsWithSegList_EmptyMediaBackfill_001, TestSize.Level0)
+{
+    EXPECT_NE(mpdDownloader_, nullptr);
+    auto mpdInfo = std::make_unique<DashMpdInfo>();
+    mpdInfo->type_ = DashType::DASH_TYPE_STATIC;
+    auto period = std::make_unique<DashPeriodInfo>();
+    auto adptSet = std::make_unique<DashAdptSetInfo>();
+    auto segList = std::make_unique<DashSegListInfo>();
+    segList->multSegBaseInfo_.duration_ = 1000;
+    segList->multSegBaseInfo_.segBaseInfo_.timeScale_ = 1000;
+
+    // First entry omits media (range-addressed against BaseURL); second has an explicit media.
+    DashSegUrlEntry emptyMedia;
+    emptyMedia.media_ = "";
+    emptyMedia.mediaRange_ = "0-100";
+    segList->segmentUrl_.push_back(emptyMedia);
+    DashSegUrlEntry explicitMedia;
+    explicitMedia.media_ = "seg-2.m4s";
+    explicitMedia.mediaRange_ = "101-200";
+    segList->segmentUrl_.push_back(explicitMedia);
+
+    adptSet->adptSetSegList_ = segList.get();
+    period->adptSetList_.push_back(adptSet.get());
+    mpdInfo->periodInfoList_.push_back(period.get());
+    mpdDownloader_->mpdInfo_ = mpdInfo.get();
+    mpdDownloader_->url_ = MPD_SEGMENT_BASE;
+
+    auto streamDesc = std::make_shared<DashStreamDescription>();
+    streamDesc->periodIndex_ = 0;
+    streamDesc->type_ = MediaAVCodec::MediaType::MEDIA_TYPE_VID;
+    streamDesc->adptSetIndex_ = 0;
+    streamDesc->representationIndex_ = 0;
+    streamDesc->bandwidth_ = 1000000;
+    streamDesc->duration_ = 10000;
+    streamDesc->startNumberSeq_ = 1;
+
+    auto ret = mpdDownloader_->GetSegmentsInMpd(streamDesc);
+    EXPECT_EQ(ret, DASH_SEGMENT_INIT_SUCCESS);
+    EXPECT_EQ(streamDesc->lazyMode_, DASH_LAZY_MODE_SEGLIST);
+    ASSERT_EQ(streamDesc->segListEntries_.size(), 2u);
+
+    // Base URL is the directory of the MPD opened in SetUp.
+    const std::string expectedBase = MPD_SEGMENT_BASE.substr(0, MPD_SEGMENT_BASE.rfind('/') + 1);
+    auto it = streamDesc->segListEntries_.begin();
+    EXPECT_EQ(it->mediaUrl, expectedBase);
+    EXPECT_EQ(it->mediaRange, "0-100");
+    ++it;
+    EXPECT_EQ(it->mediaUrl, expectedBase + "seg-2.m4s");
+    EXPECT_EQ(it->mediaRange, "101-200");
+
+    mpdDownloader_->mpdInfo_ = nullptr;
+}
+
+/**
+ * @tc.name  : Test GetSegDurationFromTimeline honors explicit S@t
+ * @tc.number: GetSegDurationFromTimeline_ExplicitStartTime_001
+ * @tc.desc  : A later S@t jumps the cursor forward; the negative-repeat segment count is
+ *             computed from that explicit start time (6 durations instead of 10).
+ */
+HWTEST_F(DashMpdDownloaderUnitTest, GetSegDurationFromTimeline_ExplicitStartTime_001, TestSize.Level0)
+{
+    EXPECT_NE(mpdDownloader_, nullptr);
+    constexpr unsigned int timeScale = 1000;
+    constexpr uint64_t periodDuration = 10ULL * S_2_NS; // 10s
+    DashMultSegBaseInfo* multSegBaseInfo = new DashMultSegBaseInfo();
+    multSegBaseInfo->duration_ = 0;
+
+    DashSegTimeline* first = new DashSegTimeline();
+    first->t_ = 0;
+    first->d_ = 1000;
+    first->r_ = 0; // one segment, cursor advances to 1000
+    multSegBaseInfo->segTimeline_.push_back(first);
+
+    DashSegTimeline* second = new DashSegTimeline();
+    second->t_ = 5000; // explicit start time, 5s
+    second->d_ = 1000;
+    second->r_ = -1; // repeat until end of period
+    multSegBaseInfo->segTimeline_.push_back(second);
+
+    DashMpdInfo* mpdInfo = new DashMpdInfo();
+    mpdInfo->type_ = DashType::DASH_TYPE_STATIC;
+    mpdDownloader_->mpdInfo_ = mpdInfo;
+
+    DashList<uint64_t> durationList;
+    mpdDownloader_->GetSegDurationFromTimeline(periodDuration, timeScale, multSegBaseInfo, durationList);
+    // first entry 1 seg + second entry (10000-5000)/1000 - 1 + 1 = 5 segs => 6 total.
+    EXPECT_EQ(durationList.size(), 6u);
+
+    delete first;
+    delete second;
+    delete multSegBaseInfo;
+    delete mpdInfo;
+    mpdDownloader_->mpdInfo_ = nullptr;
+}
+
+/**
+ * @tc.name  : Test ExpandSegDuration stops at MAX_DURATION_LIST_SIZE
+ * @tc.number: ExpandSegDuration_MaxSize_001
+ * @tc.desc  : When the duration list already reached the cap, no further durations are appended.
+ */
+HWTEST_F(DashMpdDownloaderUnitTest, ExpandSegDuration_MaxSize_001, TestSize.Level0)
+{
+    EXPECT_NE(mpdDownloader_, nullptr);
+    constexpr size_t kMaxDurationListSize = 1000000;
+    DashSegTimeline* timeline = new DashSegTimeline();
+    timeline->d_ = 1000;
+    timeline->r_ = 0;
+    DashList<uint64_t> durationList;
+    durationList.resize(kMaxDurationListSize, 0);
+    uint64_t startTime = 0;
+
+    mpdDownloader_->ExpandSegDuration(timeline, 5, 1000, startTime, durationList);
+    EXPECT_EQ(durationList.size(), kMaxDurationListSize);
+    EXPECT_EQ(startTime, 0u);
+
+    delete timeline;
+}
 } // namespace HttpPlugin
 } // namespace Plugins
 } // namespace Media

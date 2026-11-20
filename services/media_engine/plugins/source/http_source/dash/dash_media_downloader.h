@@ -94,6 +94,8 @@ private:
     void ReceiveMpdParseOkEvent();
     void VideoSegmentDownloadFinished(int streamId);
     void GetSegmentToDownload(int downloadStreamId, bool streamSwitchFlag);
+    bool FindNextDownloadableSegment(const std::shared_ptr<DashSegmentDownloader> &segmentDownloader,
+        int32_t downloadStreamId, std::shared_ptr<DashSegment> &segment, DashMpdGetRet &ret);
     void CleanVideoSegmentBuffer(bool &bufferCleanFlag, int64_t &remainLastNumberSeq);
     bool SelectBitrateInternal(bool bufferCleanFlag, int64_t remainLastNumberSeq);
     bool CheckAutoSelectBitrate(int streamId);

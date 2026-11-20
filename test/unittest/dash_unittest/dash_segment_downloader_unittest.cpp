@@ -787,6 +787,127 @@ HWTEST_F(DashSegmentDownloaderUnitTest, SetCurrentBitRate_001, TestSize.Level1)
     EXPECT_EQ(segmentDownloader_->realTimeBitRate_.load(), -1);
 }
 
+/**
+ * @tc.name  : Test GetSegmentCacheState
+ * @tc.number: GetSegmentCacheState_001
+ * @tc.desc  : Empty segmentList_ means the segment is not cached.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, GetSegmentCacheState_001, TestSize.Level1)
+{
+    segmentDownloader_->segmentList_.clear();
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(1, 5), DASH_SEGMENT_NOT_CACHED);
+}
+
+/**
+ * @tc.name  : Test GetSegmentCacheState
+ * @tc.number: GetSegmentCacheState_002
+ * @tc.desc  : Segment is EOS and buffer holds data -> CACHED.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, GetSegmentCacheState_002, TestSize.Level1)
+{
+    auto segment = std::make_shared<DashBufferSegment>();
+    segment->streamId_ = 1;
+    segment->numberSeq_ = 5;
+    segment->isEos_ = true;
+    segment->bufferPosHead_ = 0;
+    segment->bufferPosTail_ = 100;
+    segment->isDownloading_ = false;
+    segmentDownloader_->segmentList_.clear();
+    segmentDownloader_->segmentList_.emplace_back(segment);
+
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(1, 5), DASH_SEGMENT_CACHED);
+}
+
+/**
+ * @tc.name  : Test GetSegmentCacheState
+ * @tc.number: GetSegmentCacheState_003
+ * @tc.desc  : Segment has an outstanding request -> DOWNLOADING.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, GetSegmentCacheState_003, TestSize.Level1)
+{
+    auto segment = std::make_shared<DashBufferSegment>();
+    segment->streamId_ = 2;
+    segment->numberSeq_ = 7;
+    segment->isEos_ = false;
+    segment->isDownloading_ = true;
+    segmentDownloader_->segmentList_.clear();
+    segmentDownloader_->segmentList_.emplace_back(segment);
+
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(2, 7), DASH_SEGMENT_DOWNLOADING);
+}
+
+/**
+ * @name  : Test GetSegmentCacheState
+ * @tc.number: GetSegmentCacheState_004
+ * @tc.desc  : Stale entry (not EOS, not downloading) is treated as NOT_CACHED so it can be re-opened.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, GetSegmentCacheState_004, TestSize.Level1)
+{
+    auto segment = std::make_shared<DashBufferSegment>();
+    segment->streamId_ = 3;
+    segment->numberSeq_ = 9;
+    segment->isEos_ = false;
+    segment->isDownloading_ = false;
+    segmentDownloader_->segmentList_.clear();
+    segmentDownloader_->segmentList_.emplace_back(segment);
+
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(3, 9), DASH_SEGMENT_NOT_CACHED);
+}
+
+/**
+ * @name  : Test GetSegmentCacheState
+ * @tc.number: GetSegmentCacheState_005
+ * @tc.desc  : EOS but empty buffer (tail == head) is NOT_CACHED.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, GetSegmentCacheState_005, TestSize.Level1)
+{
+    auto segment = std::make_shared<DashBufferSegment>();
+    segment->streamId_ = 1;
+    segment->numberSeq_ = 6;
+    segment->isEos_ = true;
+    segment->bufferPosHead_ = 50;
+    segment->bufferPosTail_ = 50;
+    segment->isDownloading_ = false;
+    segmentDownloader_->segmentList_.clear();
+    segmentDownloader_->segmentList_.emplace_back(segment);
+
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(1, 6), DASH_SEGMENT_NOT_CACHED);
+}
+
+/**
+ * @name  : Test GetSegmentCacheState
+ * @tc.number: GetSegmentCacheState_006
+ * @tc.desc  : Lookup is keyed by streamId + numberSeq; mismatched keys must not match.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, GetSegmentCacheState_006, TestSize.Level1)
+{
+    auto segment = std::make_shared<DashBufferSegment>();
+    segment->streamId_ = 1;
+    segment->numberSeq_ = 5;
+    segment->isEos_ = true;
+    segment->bufferPosHead_ = 0;
+    segment->bufferPosTail_ = 100;
+    segmentDownloader_->segmentList_.clear();
+    segmentDownloader_->segmentList_.emplace_back(segment);
+
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(2, 5), DASH_SEGMENT_NOT_CACHED);
+    EXPECT_EQ(segmentDownloader_->GetSegmentCacheState(1, 6), DASH_SEGMENT_NOT_CACHED);
+}
+
+/**
+ * @name  : Test DashBufferSegment default state
+ * @tc.number: DashBufferSegmentConstructorAndCopy_001
+ * @tc.desc  : A freshly built DashBufferSegment is not downloading and not cached.
+ */
+HWTEST_F(DashSegmentDownloaderUnitTest, DashBufferSegmentConstructorAndCopy_001, TestSize.Level1)
+{
+    DashBufferSegment segment;
+    EXPECT_FALSE(segment.isDownloading_);
+    EXPECT_FALSE(segment.isEos_);
+    DashBufferSegment copied(segment);
+    EXPECT_FALSE(copied.isDownloading_);
+}
+
 } // namespace HttpPlugin
 } // namespace Plugins
 } // namespace Media

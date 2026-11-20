@@ -3114,4 +3114,64 @@ HWTEST_F(M3u8UnitTest, ParseStart_Master_PreciseNo_001, TestSize.Level0)
     EXPECT_FALSE(playlist.precise_);
     ASSERT_TRUE(playlist.isStart_);
 }
+
+/**
+ * @tc.name  : Test ParseExtInfDuration keeps duration when EXTINF exceeds target duration
+ * @tc.number: UpdateExtInf_ExceedsTarget_KeepsDuration_001
+ * @tc.desc  : 6s EXTINF with 5s target: old behavior zeroed the duration, new behavior keeps 6s.
+ */
+HWTEST_F(M3u8UnitTest, UpdateExtInf_ExceedsTarget_KeepsDuration_001, TestSize.Level0)
+{
+    M3U8 m3u8("http://example.com/test.m3u8", "");
+    m3u8.targetDuration_ = 5ULL * S_2_NS;
+    std::shared_ptr<Tag> tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "6.0,");
+    M3U8Info info;
+    m3u8.UpdateExtInf(tag, info);
+    EXPECT_EQ(info.duration, 6ULL * S_2_NS);
+}
+
+/**
+ * @tc.name  : Test ParseExtInfDuration keeps duration when rounding still exceeds target
+ * @tc.number: UpdateExtInf_RoundingExceedsTarget_KeepsDuration_001
+ * @tc.desc  : 5.6s rounds to 6s > 5s target; a WARN is emitted but the parsed duration is retained.
+ */
+HWTEST_F(M3u8UnitTest, UpdateExtInf_RoundingExceedsTarget_KeepsDuration_001, TestSize.Level0)
+{
+    M3U8 m3u8("http://example.com/test.m3u8", "");
+    m3u8.targetDuration_ = 5ULL * S_2_NS;
+    std::shared_ptr<Tag> tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "5.6,");
+    M3U8Info info;
+    m3u8.UpdateExtInf(tag, info);
+    EXPECT_EQ(info.duration, 5ULL * S_2_NS + 600ULL * MS_2_NS);
+}
+
+/**
+ * @tc.name  : Test ParseExtInfDuration tolerates rounding down to target
+ * @tc.number: UpdateExtInf_RoundingWithinTarget_001
+ * @tc.desc  : 5.4s rounds to 5s, not greater than 5s target; duration is kept unchanged.
+ */
+HWTEST_F(M3u8UnitTest, UpdateExtInf_RoundingWithinTarget_001, TestSize.Level0)
+{
+    M3U8 m3u8("http://example.com/test.m3u8", "");
+    m3u8.targetDuration_ = 5ULL * S_2_NS;
+    std::shared_ptr<Tag> tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "5.4,");
+    M3U8Info info;
+    m3u8.UpdateExtInf(tag, info);
+    EXPECT_EQ(info.duration, 5ULL * S_2_NS + 400ULL * MS_2_NS);
+}
+
+/**
+ * @tc.name  : Test ParseExtInfDuration with target duration unset
+ * @tc.number: UpdateExtInf_TargetUnset_KeepsDuration_001
+ * @tc.desc  : When targetDuration_ is 0 no validation is applied and the parsed duration is kept.
+ */
+HWTEST_F(M3u8UnitTest, UpdateExtInf_TargetUnset_KeepsDuration_001, TestSize.Level0)
+{
+    M3U8 m3u8("http://example.com/test.m3u8", "");
+    m3u8.targetDuration_ = 0;
+    std::shared_ptr<Tag> tag = std::make_shared<ValuesListTag>(HlsTag::EXTINF, "100.0,");
+    M3U8Info info;
+    m3u8.UpdateExtInf(tag, info);
+    EXPECT_EQ(info.duration, 100ULL * S_2_NS);
+}
 }
