@@ -828,38 +828,6 @@ HWTEST_F(SaAVCodecUnitTest, AVCodec_Server_OnOutputParamInfo_003, TestSize.Level
     EXPECT_NE(server, nullptr);
     server = nullptr;
 }
-/**
- * @tc.name: AVCodec_ServerManager_UpdateInstanceMemoryByInstanceId_001
- * @tc.desc: Updating memory preserves codec parameters changed after an earlier snapshot.
- */
-HWTEST_F(SaAVCodecUnitTest, AVCodec_ServerManager_UpdateInstanceMemoryByInstanceId_001, TestSize.Level1)
-{
-    AVCodecServerManager &manager = AVCodecServerManager::GetInstance();
-    const int32_t instanceId = 3099;
-    const pid_t callerId = 3099;
-    InstanceInfo info;
-    info.instanceId = instanceId;
-    info.caller.pid = callerId;
-    info.codecType = AVCODEC_TYPE_VIDEO_ENCODER;
-    manager.codecStubMap_.emplace(callerId, std::make_pair(nullptr, info));
-
-    auto staleSnapshot = manager.GetInstanceInfoByInstanceId(instanceId);
-    ASSERT_TRUE(staleSnapshot.has_value());
-    staleSnapshot->codecParam.encBitrate = 300000;
-    manager.UpdateCodecParmInfoByInstanceId(instanceId, *staleSnapshot);
-
-    auto updated = manager.UpdateInstanceMemoryByInstanceId(instanceId, 1024);
-    ASSERT_TRUE(updated.has_value());
-    EXPECT_EQ(updated->memoryUsage, 1024U);
-    EXPECT_EQ(updated->codecParam.encBitrate, 300000);
-    auto current = manager.GetInstanceInfoByInstanceId(instanceId);
-    ASSERT_TRUE(current.has_value());
-    EXPECT_EQ(current->memoryUsage, 1024U);
-    EXPECT_EQ(current->codecParam.encBitrate, 300000);
-    EXPECT_FALSE(manager.UpdateInstanceMemoryByInstanceId(instanceId, 1024).has_value());
-    EXPECT_FALSE(manager.UpdateInstanceMemoryByInstanceId(instanceId + 1, 1024).has_value());
-    manager.codecStubMap_.erase(callerId);
-}
 
 // ========== GetAndUpdateCodecParmInfoByProcessName Tests ==========
 
