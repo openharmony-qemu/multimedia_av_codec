@@ -750,6 +750,7 @@ int32_t CodecServer::Release()
     if (ret == AVCS_ERR_OK) {
         isSurfaceMode_ = false;
         isModeConfirmed_ = false;
+        AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, 0);
     }
     if (framerateCalculator_) {
         framerateCalculator_->OnStopped();
