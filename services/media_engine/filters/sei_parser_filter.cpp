@@ -24,7 +24,6 @@
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = { LOG_CORE, LOG_DOMAIN_SYSTEM_PLAYER, "SeiParserFilter" };
-constexpr float VIDEO_CAPACITY_RATE = 1.5F;
 constexpr int32_t DEFAULT_BUFFER_CAPACITY = 1024 * 1024;
 }
 
@@ -115,9 +114,19 @@ Status SeiParserFilter::PrepareInputBufferQueue()
     int32_t videoHeight = 0;
     int32_t videoWidth = 0;
     auto metaRes = trackMeta_->Get<Tag::VIDEO_HEIGHT>(videoHeight) && trackMeta_->Get<Tag::VIDEO_WIDTH>(videoWidth);
-    int32_t capacity = metaRes ? videoWidth * videoHeight * VIDEO_CAPACITY_RATE : DEFAULT_BUFFER_CAPACITY;
-    if (capacity <= 0 || capacity > INT32_MAX) {
-        capacity = DEFAULT_BUFFER_CAPACITY;
+    int32_t capacity = DEFAULT_BUFFER_CAPACITY;
+    if (metaRes) {
+        int64_t pixelCount = static_cast<int64_t>(videoWidth) * static_cast<int64_t>(videoHeight);
+        int64_t calcCapacity = pixelCount + pixelCount / 2;
+        if (calcCapacity > 0 && calcCapacity <= INT32_MAX) {
+            capacity = static_cast<int32_t>(calcCapacity);
+        } else {
+            MEDIA_LOG_W("invalid video size %{public}d x %{public}d, calcCapacity=%{public}lld"
+                ", fallback to default capacity", videoWidth, videoHeight,
+                static_cast<long long>(calcCapacity));
+        }
+    } else {
+        MEDIA_LOG_W("get video meta failed, fallback to default capacity");
     }
     MemoryType memoryType = MemoryType::VIRTUAL_MEMORY;
 

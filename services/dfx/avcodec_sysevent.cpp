@@ -16,7 +16,11 @@
 #include <avcodec_sysevent.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <map>
+#include <vector>
+#include <chrono>
 #include <mutex>
+#include <atomic>
 #include <cstring>
 #include "avcodec_log.h"
 #include "avcodec_errors.h"
@@ -35,6 +39,7 @@ const std::unordered_map<OHOS::MediaAVCodec::FaultType, std::string> FAULT_TYPE_
     {OHOS::MediaAVCodec::FaultType::FAULT_TYPE_INNER_ERROR,     "Inner error"},
 };
 constexpr static int32_t SOURCE_STATISTICS_REPORT_HOURS = 4;
+constexpr static int32_t SOURCE_STATISTICS_SIZE_MAX = 100;
 } // namespace
 
 namespace OHOS {
@@ -154,16 +159,16 @@ void FaultRecordAudioEventWrite(AudioSourceFaultInfo& audioSourceFaultInfo)
                     "ERROR_MESG",        audioSourceFaultInfo.errMsg);
 }
 
-void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
-{
-    static std::list<std::string> reportInfoList;
-    static std::chrono::system_clock::time_point lastUpdateTime = std::chrono::system_clock::now();
-    static std::mutex sourceMutex;
+namespace {
+struct SourceStatisticsInfo {
+    std::vector<std::string> eventJsonList_;
+};
 
-    std::lock_guard<std::mutex> lock(sourceMutex);
+std::string BuildSourceReportJson(const SourceStatisticsReportInfo& sourceReportInfo)
+{
     Json json;
     uint8_t hash[EVP_MAX_MD_SIZE];
-    uint32_t hashLen;
+    uint32_t hashLen = 0;
     EVP_Digest(sourceReportInfo.ca_.c_str(), sourceReportInfo.ca_.size(), hash, &hashLen, EVP_sha256(), NULL);
     json["APP_NAME"] = sourceReportInfo.appName_;
     json["MEDIA_EVENTS"]["SOURCE_TYPE"] = sourceReportInfo.sourceType_;
@@ -177,20 +182,58 @@ void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
     json["MEDIA_EVENTS"]["SUBTITLE_STREAM_CNT"] = sourceReportInfo.subtitleCnt_;
     json["MEDIA_EVENTS"]["CERT_ISSUER_NAMES"] = sourceReportInfo.ca_;
     json["MEDIA_EVENTS"]["CERT_HASH"] = hash;
-    std::string jsonString = json.dump();
-    reportInfoList.push_back(jsonString);
-    auto currentTime = std::chrono::system_clock::now();
-    auto diff = currentTime - lastUpdateTime;
-    auto hour = std::chrono::duration_cast<std::chrono::hours>(diff).count();
-    if (hour >= SOURCE_STATISTICS_REPORT_HOURS) {
-        for (auto& report : reportInfoList) {
-            HiSysEventWrite(OHOS::HiviewDFX::HiSysEvent::Domain::MULTI_MEDIA,
-                "SOURCE_STATISTICS",
-                OHOS::HiviewDFX::HiSysEvent::EventType::STATISTIC,
-                "EVENTS", report);
+    return json.dump();
+}
+
+void PushReportInfoToMap(std::map<std::string, SourceStatisticsInfo>& reportMap,
+    const SourceStatisticsReportInfo& sourceReportInfo)
+{
+    reportMap[sourceReportInfo.appName_].eventJsonList_.push_back(BuildSourceReportJson(sourceReportInfo));
+}
+
+std::string SourceStatisticsReportInfoMapToString(
+    const std::map<std::string, SourceStatisticsInfo>& reportMap)
+{
+    Json json;
+    for (const auto& item : reportMap) {
+        for (const auto& eventJson : item.second.eventJsonList_) {
+            json["EVENTS"].push_back(Json::parse(eventJson));
         }
-        reportInfoList.clear();
-        lastUpdateTime = currentTime;
+    }
+    return json.dump();
+}
+} // namespace
+
+void SourceStatisticsEventWrite(SourceStatisticsReportInfo& sourceReportInfo)
+{
+    // 使用泄漏式存储避免进程退出期分离线程访问已析构的函数级 static（heap-use-after-free）。
+    // static 初始化仅执行一次：首次分配失败后本进程不再上报 SOURCE_STATISTICS（DFX 统计尽力而为）。
+    // 本模块以 -fno-exceptions 编译（禁用 try/catch），统计与上报逻辑中 map 节点/Json
+    // 序列化若遇内存耗尽将按 fno-exceptions 语义直接 terminate，与全仓其他分配路径行为一致；
+    // 常规 OOM 场景由进程级内存治理兜底，DFX 上报路径不做单独防御。
+    static auto* lastUpdateTime =
+        new (std::nothrow) std::chrono::system_clock::time_point(std::chrono::system_clock::now());
+    static auto* reportMap = new (std::nothrow) std::map<std::string, SourceStatisticsInfo>();
+    static auto* sourceMutex = new (std::nothrow) std::mutex();
+    if (lastUpdateTime == nullptr || reportMap == nullptr || sourceMutex == nullptr) {
+        static std::atomic<bool> allocFailedLogged {false};
+        if (!allocFailedLogged.exchange(true)) {
+            AVCODEC_LOGW("SourceStatistics storage alloc failed, statistics disabled in this process");
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> lock(*sourceMutex);
+    PushReportInfoToMap(*reportMap, sourceReportInfo);
+    auto currentTime = std::chrono::system_clock::now();
+    auto diff = currentTime - *lastUpdateTime;
+    auto hour = std::chrono::duration_cast<std::chrono::hours>(diff).count();
+    if (hour >= SOURCE_STATISTICS_REPORT_HOURS || reportMap->size() >= SOURCE_STATISTICS_SIZE_MAX) {
+        HiSysEventWrite(OHOS::HiviewDFX::HiSysEvent::Domain::MULTI_MEDIA,
+            "SOURCE_STATISTICS",
+            OHOS::HiviewDFX::HiSysEvent::EventType::STATISTIC,
+            "EVENTS", SourceStatisticsReportInfoMapToString(*reportMap));
+        *lastUpdateTime = currentTime;
+        reportMap->clear();
     }
 }
 } // namespace MediaAVCodec

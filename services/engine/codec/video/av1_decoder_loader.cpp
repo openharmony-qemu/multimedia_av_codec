@@ -14,9 +14,9 @@
  */
 #include "av1_decoder_loader.h"
 #include <dlfcn.h>
+#include "av1decoder.h"
 #include "avcodec_errors.h"
 #include "avcodec_log.h"
-#include "av1decoder.h"
 
 namespace OHOS {
 namespace MediaAVCodec {
@@ -34,15 +34,15 @@ std::shared_ptr<CodecBase> Av1DecoderLoader::CreateByName(const std::string &nam
 
     CodecBase *noDeleterPtr = nullptr;
     {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
         CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, nullptr, "Create codec by name failed: init error");
         noDeleterPtr = loader.Create(name).get();
         CHECK_AND_RETURN_RET_LOG(noDeleterPtr != nullptr, nullptr, "Create av1decoder by name failed");
         ++(loader.av1DecoderCount_);
     }
     auto deleter = [&loader](CodecBase *ptr) {
-        std::lock_guard<std::mutex> lock(loader.mutex_);
-        Av1Decoder *codec = static_cast<Av1Decoder*>(ptr);
+        std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
+        Av1Decoder *codec = static_cast<Av1Decoder *>(ptr);
         codec->DecStrongRef(codec);
         --(loader.av1DecoderCount_);
         loader.CloseLibrary();
@@ -53,15 +53,17 @@ std::shared_ptr<CodecBase> Av1DecoderLoader::CreateByName(const std::string &nam
 int32_t Av1DecoderLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
 {
     Av1DecoderLoader &loader = GetInstance();
-    std::lock_guard<std::mutex> lock(loader.mutex_);
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "Get capability failed: init error");
     int32_t ret = loader.GetCaps(caps);
     loader.CloseLibrary();
     return ret;
 }
 
-Av1DecoderLoader::Av1DecoderLoader() : VideoCodecLoader(AV1_DECODER_LIB_PATH,
-    AV1_DECODER_CREATE_FUNC_NAME, AV1_DECODER_GETCAPS_FUNC_NAME) {}
+Av1DecoderLoader::Av1DecoderLoader()
+    : VideoCodecLoader(AV1_DECODER_LIB_PATH, AV1_DECODER_CREATE_FUNC_NAME, AV1_DECODER_GETCAPS_FUNC_NAME)
+{
+}
 
 void Av1DecoderLoader::CloseLibrary()
 {

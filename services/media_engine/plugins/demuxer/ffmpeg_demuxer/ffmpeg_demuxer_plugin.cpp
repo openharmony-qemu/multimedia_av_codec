@@ -1625,7 +1625,7 @@ std::shared_ptr<AVFormatContext> FFmpegDemuxerPlugin::InitAVFormatContext(IOCont
             static_cast<uint32_t>(formatContext->flags) | static_cast<uint32_t>(AVFMT_FLAG_FAST_SEEK);
     }
     AVDictionary *options = nullptr;
-    if (ioContext_.dataSource->IsDash()) {
+    if (ioContext_.dataSource != nullptr && ioContext_.dataSource->IsDash()) {
         av_dict_set(&options, "use_tfdt", "true", 0);
     }
     if (demuxerMode_ == Plugins::DemuxerMode::FAST_INIT) {
@@ -2645,8 +2645,40 @@ Status FFmpegDemuxerPlugin::ParseVideoFirstFrames()
             MEDIA_LOG_I("Use limited pre-read, fileSize: " PUBLIC_LOG_U64, fileSize);
         }
     }
-    return useLimitedProbe ? ParseVideoFirstFramesLimited()
-                           : ParseVideoFirstFramesFull();
+    return useLimitedProbe ? ParseVideoFirstFramesLimited() : ParseVideoFirstFramesFull();
+}
+
+Status FFmpegDemuxerPlugin::ProcessFullPacketFirstFrame(AVPacketWrapperPtr& pktWrapper,
+    int32_t ffmpegRet, bool extraType)
+{
+    Status ret = Status::OK;
+    int32_t trackId = pktWrapper->GetStreamIndex();
+    auto stream = formatContext_->streams[trackId];
+    FALSE_RETURN_V_MSG_E(stream != nullptr && stream->codecpar != nullptr,
+        Status::ERROR_NULL_POINTER, "Stream " PUBLIC_LOG_D32 " is invalid", trackId);
+    Status accumulateStatus = Status::OK;
+    auto action = ProcessAccumulateXpsPkt(pktWrapper, ffmpegRet, accumulateStatus);
+    FALSE_RETURN_V_MSG_E(accumulateStatus == Status::OK, accumulateStatus, "PsAccumulateXpsPkt failed");
+    ++initReadFrameCount_;
+    if (action == AccumulateAction::ACCUMULATE_NOT_COMPLETED) {
+        return Status::OK;
+    }
+    InitMinTsPacketInfo(pktWrapper->GetAVPacket());
+    RecordTrackMinTs(pktWrapper->GetAVPacket());
+    ret = AddPacketToCacheQueue(pktWrapper);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Add to cache failed");
+    bool isVvc = (stream->codecpar->codec_id == AV_CODEC_ID_VVC);
+    if (!isVvc && (TrackIsChecked(trackId) || !IsSyncFrame(stream, pktWrapper->GetAVPacket()))) {
+        return Status::OK;
+    }
+    checkedTrackIds_.push_back(trackId);
+    if (streamParsers_->ParserIsCreated(trackId) && !streamParsers_->ParserIsInited(trackId)) {
+        ret = SetVideoFirstFrame(pktWrapper);
+    } else if (extraType && FFmpegFormatHelper::IsVideoType(*stream)) {
+        ret = SetVideoFirstFrame(pktWrapper, false);
+    }
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Set first frame failed" PUBLIC_LOG_D32, trackId);
+    return Status::OK;
 }
 
 Status FFmpegDemuxerPlugin::ParseVideoFirstFramesFull()
@@ -2655,11 +2687,18 @@ Status FFmpegDemuxerPlugin::ParseVideoFirstFramesFull()
     Status ret = Status::OK;
     bool extraType = (fileType_ == FileType::MPEGTS || fileType_ == FileType::RM ||
         fileType_ == FileType::FLV || FFmpegFormatHelper::IsMpeg4File(fileType_));
-    while ((extraType && !AllSupportTrackFramesReady()) ||
-           (!extraType && !AllVideoFirstFramesReady() &&
+    uint32_t trackCount = CalculateRelevantTrackCount();
+    uint32_t hardLimit = CalculateHardLimit(trackCount);
+    initReadFrameCount_ = 0;
+    while ((extraType && !AllSupportTrackFramesReady()) || (!extraType && !AllVideoFirstFramesReady() &&
             !streamParsers_->AllParserInited())) {
-        FALSE_RETURN_V_MSG_E(!isInterruptNeeded_.load(), Status::ERROR_WRONG_STATE,
-            "ParseVideoFirstFrames interrupt");
+        FALSE_RETURN_V_MSG_E(!isInterruptNeeded_.load(), Status::ERROR_WRONG_STATE, "ParseVideoFirstFrames interrupt");
+        if (initReadFrameCount_ > hardLimit) {
+            MEDIA_LOG_W("ParseVideoFirstFramesFull hard limit reached " PUBLIC_LOG_U32
+                ", mark pending for first frame supplement", initReadFrameCount_);
+            MarkPendingTracksForFirstFrame();
+            break;
+        }
         if (pktWrapper == nullptr) {
             pktWrapper = std::make_shared<AVPacketWrapper>();
             FALSE_RETURN_V_MSG_E(pktWrapper != nullptr && pktWrapper->GetAVPacket() != nullptr,
@@ -2667,35 +2706,8 @@ Status FFmpegDemuxerPlugin::ParseVideoFirstFramesFull()
         }
         int32_t ffmpegRet = AVReadFrameLimit(pktWrapper->GetAVPacket());
         FALSE_RETURN_V_MSG_E(ffmpegRet >= 0, ret, "Call av_read_frame failed, ret:" PUBLIC_LOG_D32, ffmpegRet);
-        int32_t trackId = pktWrapper->GetStreamIndex();
-        auto stream = formatContext_->streams[trackId];
-        FALSE_RETURN_V_MSG_E(stream != nullptr && stream->codecpar != nullptr,
-            Status::ERROR_NULL_POINTER, "Stream " PUBLIC_LOG_D32 " is invalid", trackId);
-        Status accumulateStatus = Status::OK;
-        auto action = ProcessAccumulateXpsPkt(pktWrapper, ffmpegRet, accumulateStatus);
-        FALSE_RETURN_V_MSG_E(accumulateStatus == Status::OK, accumulateStatus, "PsAccumulateXpsPkt failed");
-        if (action == AccumulateAction::ACCUMULATE_NOT_COMPLETED) {
-            pktWrapper = nullptr;
-            continue;
-        }
-        InitMinTsPacketInfo(pktWrapper->GetAVPacket());
-        RecordTrackMinTs(pktWrapper->GetAVPacket());
-        ret = AddPacketToCacheQueue(pktWrapper);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Add to cache failed");
-        bool isVvc = (stream->codecpar->codec_id == AV_CODEC_ID_VVC);
-        if (!isVvc && (TrackIsChecked(trackId) ||
-            !IsSyncFrame(stream, pktWrapper->GetAVPacket()))) {
-            pktWrapper = nullptr;
-            continue;
-        }
-        checkedTrackIds_.push_back(trackId);
-        if (streamParsers_->ParserIsCreated(trackId) &&
-            !streamParsers_->ParserIsInited(trackId)) {
-            ret = SetVideoFirstFrame(pktWrapper);
-        } else if (extraType && FFmpegFormatHelper::IsVideoType(*stream)) {
-            ret = SetVideoFirstFrame(pktWrapper, false);
-        }
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Set first frame failed" PUBLIC_LOG_D32, trackId);
+        ret = ProcessFullPacketFirstFrame(pktWrapper, ffmpegRet, extraType);
+        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Process full packet first frame failed");
         pktWrapper = nullptr;
     }
     return ret;
@@ -3669,8 +3681,8 @@ Status FFmpegDemuxerPlugin::GetIndexByRelativePresentationTimeUs(const uint32_t 
     if (relativePTSToIndexLeftDiff_ == 0 || relativePTSToIndexRightDiff_ == 0) {
         index = relativePTSToIndexPosition_;
     } else {
-        index = relativePTSToIndexLeftDiff_ < relativePTSToIndexRightDiff_ ?
-        relativePTSToIndexPosition_ - 1 : relativePTSToIndexPosition_;
+        index = (relativePTSToIndexLeftDiff_ < relativePTSToIndexRightDiff_ &&
+            relativePTSToIndexPosition_ > 0) ? relativePTSToIndexPosition_ - 1 : relativePTSToIndexPosition_;
     }
     return Status::OK;
 }
@@ -3706,7 +3718,11 @@ Status FFmpegDemuxerPlugin::GetRelativePresentationTimeUsByIndex(const uint32_t 
         return Status::ERROR_INVALID_DATA;
     }
 
-    int64_t relativepts = indexToRelativePTSMaxHeap_.top() - absolutePTSIndexZero_;
+    FALSE_RETURN_V_MSG_E(!indexToRelativePTSMaxHeap_.empty(), Status::ERROR_INVALID_DATA,
+        "Index to relative pts conversion is empty");
+    int64_t relativepts = 0;
+    FALSE_RETURN_V_MSG_E(SignedIntSafeSub(indexToRelativePTSMaxHeap_.top(), absolutePTSIndexZero_, relativepts),
+        Status::ERROR_INVALID_DATA, "Relative pts difference overflow");
     FALSE_RETURN_V_MSG_E(relativepts >= 0, Status::ERROR_INVALID_DATA, "Existence of calculation results less than 0");
     relativePresentationTimeUs = static_cast<uint64_t>(relativepts);
 
@@ -3879,11 +3895,12 @@ void FFmpegDemuxerPlugin::RelativePTSToIndexProcess(int64_t pts, int64_t absolut
     if (relativePTSToIndexPTSMax_ < pts) {
         relativePTSToIndexPTSMax_ = pts;
     }
-    uint64_t tempDiff = (pts >= absolutePTS) ?
-        static_cast<uint64_t>(pts) - static_cast<uint64_t>(absolutePTS) :
-        static_cast<uint64_t>(absolutePTS) - static_cast<uint64_t>(pts);
-    relativePTSToIndexTempDiff_ = (tempDiff > static_cast<uint64_t>(INT64_MAX)) ?
-        INT64_MAX : static_cast<int64_t>(tempDiff);
+    int64_t diff = 0;
+    if (!SignedIntSafeSub(pts, absolutePTS, diff)) {
+        relativePTSToIndexTempDiff_ = INT64_MAX;
+    } else {
+        relativePTSToIndexTempDiff_ = (diff == INT64_MIN) ? INT64_MAX : ((diff > 0) ? diff : -diff);
+    }
     if (pts < absolutePTS && relativePTSToIndexTempDiff_ < relativePTSToIndexLeftDiff_) {
         relativePTSToIndexLeftDiff_ = relativePTSToIndexTempDiff_;
     }

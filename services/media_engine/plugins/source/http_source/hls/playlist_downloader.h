@@ -112,6 +112,14 @@ public:
     virtual void PreParseManifest(const std::string& location) = 0;
     virtual bool IsParseAndNotifyFinished() = 0;
     virtual bool IsParseFinished() = 0;
+    // 等待 IsParseAndNotifyFinished() 成立或超时/中断，替代 PrepareToSeek 的 sleep 轮询。
+    // 默认实现：调用方自行处理回退（保持原 sleep 轮询语义）。
+    // 返回 true 表示条件成立，false 表示超时或被中断。
+    virtual bool WaitForParseAndNotifyFinished(int64_t timeoutMs)
+    {
+        (void)timeoutMs;
+        return IsParseAndNotifyFinished();
+    }
     virtual bool IsFragmentInCurrentPlayList(const std::string& url, const std::string& rangeUrl,
         int64_t offset, int64_t length)
     {

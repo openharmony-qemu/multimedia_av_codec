@@ -295,7 +295,12 @@ void AvcEncoder::GetBufferFromSurface()
     freeList_.pop_front();
     listLock.unlock();
 
-    std::shared_ptr<FBuffer> &inputBuffer = buffers_[INDEX_INPUT][index];
+    std::shared_ptr<FBuffer> inputBuffer;
+    {
+        std::lock_guard<std::mutex> iLock(inputMutex_);
+        CHECK_AND_RETURN_LOG(index < buffers_[INDEX_INPUT].size(), "invalid index");
+        inputBuffer = buffers_[INDEX_INPUT][index];
+    }
     CHECK_AND_RETURN_LOG(inputBuffer != nullptr, "input buffer is null");
     CHECK_AND_RETURN_LOG(inputBuffer->avBuffer_ != nullptr, "Allocate input buffer failed!");
 
@@ -1208,10 +1213,14 @@ int32_t AvcEncoder::QueueInputBuffer(uint32_t index)
 
     CHECK_AND_RETURN_RET_LOG(state_ == State::RUNNING, AVCS_ERR_INVALID_STATE,
                              "Queue input buffer failed: not in Running state");
-    CHECK_AND_RETURN_RET_LOG(index < buffers_[INDEX_INPUT].size(), AVCS_ERR_INVALID_VAL,
-                             "Queue input buffer failed with bad index, index=%{public}u, buffer_size=%{public}zu",
-                             index, buffers_[INDEX_INPUT].size());
-    std::shared_ptr<FBuffer> inputBuffer = buffers_[INDEX_INPUT][index];
+    std::shared_ptr<FBuffer> inputBuffer;
+    {
+        std::lock_guard<std::mutex> iLock(inputMutex_);
+        CHECK_AND_RETURN_RET_LOG(index < buffers_[INDEX_INPUT].size(), AVCS_ERR_INVALID_VAL,
+                                 "Queue input buffer failed with bad index, index=%{public}u, buffer_size=%{public}zu",
+                                 index, buffers_[INDEX_INPUT].size());
+        inputBuffer = buffers_[INDEX_INPUT][index];
+    }
     CHECK_AND_RETURN_RET_LOG(inputBuffer->owner_ == FBuffer::Owner::OWNED_BY_USER, AVCS_ERR_INVALID_OPERATION,
                              "Queue input buffer failed: buffer with index=%{public}u is not available", index);
 
@@ -1272,7 +1281,15 @@ int32_t AvcEncoder::NotifyEos()
     freeList_.pop_front();
     listLock.unlock();
 
-    std::shared_ptr<FBuffer> &inputBuffer = buffers_[INDEX_INPUT][index];
+    std::shared_ptr<FBuffer> inputBuffer;
+    {
+        std::lock_guard<std::mutex> iLock(inputMutex_);
+        CHECK_AND_RETURN_RET_LOG(index < buffers_[INDEX_INPUT].size(), AVCS_ERR_INVALID_VAL,
+            "Notify eos failed with bad index, index=%{public}u, buffer_size=%{public}zu",
+            index, buffers_[INDEX_INPUT].size());
+        inputBuffer = buffers_[INDEX_INPUT][index];
+    }
+    CHECK_AND_RETURN_RET_LOG(inputBuffer != nullptr, AVCS_ERR_INVALID_VAL, "input buffer is null");
     if (inputSurface_ != nullptr) {
         inputBuffer->avBuffer_ = AVBuffer::CreateAVBuffer();
         CHECK_AND_RETURN_RET_LOG(inputBuffer->avBuffer_ != nullptr, AVCS_ERR_INVALID_VAL,
@@ -1748,11 +1765,14 @@ void AvcEncoder::SendFrame()
         return;
     }
 
-    int32_t ret = AVCS_ERR_OK;
     uint32_t index = inputAvailQue_->Front();
     CHECK_AND_RETURN_LOG(state_ == State::RUNNING, "Not in running state");
-    CHECK_AND_RETURN_LOG(index < buffers_[INDEX_INPUT].size(), "invalid index");
-    std::shared_ptr<FBuffer> &inputBuffer = buffers_[INDEX_INPUT][index];
+    std::shared_ptr<FBuffer> inputBuffer;
+    {
+        std::lock_guard<std::mutex> iLock(inputMutex_);
+        CHECK_AND_RETURN_LOG(index < buffers_[INDEX_INPUT].size(), "invalid index");
+        inputBuffer = buffers_[INDEX_INPUT][index];
+    }
     CHECK_AND_RETURN_LOG(inputBuffer != nullptr, "input buffer nullptr");
     std::shared_ptr<AVBuffer> inputAVBuffer = GetAvBuffer(inputBuffer);
     CHECK_AND_RETURN_LOG(inputAVBuffer != nullptr, "input avbuffer nullptr");
@@ -1766,9 +1786,15 @@ void AvcEncoder::SendFrame()
         return;
     }
 
+    EncodeOneFrame(index, inputBuffer, inputAVBuffer);
+}
+
+void AvcEncoder::EncodeOneFrame(uint32_t index, std::shared_ptr<FBuffer> &inputBuffer,
+    std::shared_ptr<AVBuffer> &inputAVBuffer)
+{
     WaitForFence(inputBuffer);
     CHECK_AND_RETURN_LOG(inputAVBuffer->memory_ != nullptr, "input buffer memory nullptr");
-    ret = FillAvcEncoderInArgs(inputAVBuffer, avcEncInputArgs_);
+    int32_t ret = FillAvcEncoderInArgs(inputAVBuffer, avcEncInputArgs_);
     if (ret != AVCS_ERR_OK) {
         AVCODEC_LOGE("convert buffer to encodec error: %{public}d", ret);
         callback_->OnError(AVCodecErrorType::AVCODEC_ERROR_INTERNAL, AVCodecServiceErrCode::AVCS_ERR_UNKNOWN);

@@ -30,6 +30,8 @@ public:
 
     void SetAuxInfoCallback(OnStreamAuxInfoParsed callback) override;
     bool IsNonReferenceFrame(const std::shared_ptr<AVBuffer>& inputBuffer) override;
+    bool ShouldDropFrame(const std::shared_ptr<AVBuffer>& inputBuffer) override;
+    bool IsShouldDropSupported() const override;
     bool IsValid() const;
 
 private:
@@ -46,12 +48,15 @@ private:
     using DestroyAnalyzerFunc = void (*)(NaluAnalyzerHandle analyzer);
     using SetCallbackFunc = void (*)(NaluAnalyzerHandle analyzer, NaluStreamAuxInfoCallback cb, void* userData);
     using IsNonReferenceFunc = bool (*)(NaluAnalyzerHandle analyzer, const uint8_t* bufferAddr, uint32_t bufferSize);
+    using ShouldDropFunc = bool (*)(NaluAnalyzerHandle analyzer, const uint8_t* bufferAddr, uint32_t bufferSize);
 
     NaluAnalyzerHandle soAnalyzer_{nullptr};
     CreateNaluAnalyzerFunc createFunc_{nullptr};
     DestroyAnalyzerFunc destroyFunc_{nullptr};
     SetCallbackFunc setCallbackFunc_{nullptr};
     IsNonReferenceFunc isNonReferenceFunc_{nullptr};
+    // Optional symbol: absent in libraries built before the I-frame-only feature.
+    ShouldDropFunc shouldDropFunc_{nullptr};
 };
 } // namespace SFD
 } // namespace MediaAVCodec

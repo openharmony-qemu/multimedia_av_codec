@@ -15,9 +15,10 @@
 
 #ifndef AVC_ENCODER_LOADER_H
 #define AVC_ENCODER_LOADER_H
-#include "video_codec_loader.h"
 #include "codecbase.h"
 #include "codeclistbase.h"
+#include "video_codec_loader.h"
+
 namespace OHOS {
 namespace MediaAVCodec {
 class AvcEncoderLoader : public VideoCodecLoader {
@@ -30,8 +31,6 @@ private:
     ~AvcEncoderLoader() = default;
     void CloseLibrary();
     static AvcEncoderLoader &GetInstance();
-
-    std::mutex mutex_;
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

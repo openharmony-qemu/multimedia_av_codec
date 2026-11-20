@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
 
 #include "common/log.h"
 #include "mpeg4_format_checker.h"
@@ -31,6 +32,19 @@ constexpr size_t MAX_SIMPLE_EDIT_ENTRY_COUNT = 2;
 constexpr size_t SKIP_SAMPLES_INFO_SIZE = 10;
 constexpr uint32_t BITS_PER_BYTE = 8;
 
+static bool CanAllocateBytes(size_t bytes)
+{
+    // Under memory overcommit this probe only reserves virtual address space and cannot
+    // prevent OOM; it exists solely to avoid std::vector::reserve() aborting with
+    // std::bad_alloc under -fno-exceptions. The real guard is MAX_DENSE_INDEX_ENTRIES.
+    void* probe = ::operator new(bytes, std::nothrow);
+    if (probe == nullptr) {
+        return false;
+    }
+    ::operator delete(probe);
+    return true;
+}
+
 static bool AssignSampleIndex(int64_t currentIndex, uint32_t& sampleIndex)
 {
     FALSE_RETURN_V_NOLOG(currentIndex >= 0 &&
@@ -44,6 +58,13 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace MPEG4 {
+// Dense sample index entry ceiling: 256 MiB / sizeof(SampleIndexEntry) ~ 11M entries, which is
+// about 2.8x MAX_TIMING_TABLE_SAMPLE_COUNT (4M). Linux overcommit makes a nothrow allocation probe
+// succeed even when physical memory is insufficient, so this entry ceiling is the primary guard
+// against a tiny file declaring up to maxTotalSampleCount samples and forcing a multi-GB dense
+// index (OOM instead of graceful sparse fallback).
+constexpr uint32_t MAX_DENSE_INDEX_ENTRIES =
+    256ULL * 1024 * 1024 / sizeof(MPEG4SampleHelper::SampleIndexEntry);
 struct MPEG4SampleHelper::SimpleEditProjectionBuildContext {
     uint32_t rawStart = 0;
     uint32_t rawEnd = 0;
@@ -621,6 +642,7 @@ Status MPEG4SampleHelper::CalculateSampleTableSummary()
     sampleTableSummary_ = SampleTableSummary {};
     sampleTableSummary_.maxDtsEnd = INT64_MIN;
     sampleTableSummary_.maxPtsEnd = INT64_MIN;
+    FALSE_RETURN_V_NOLOG(rawCount <= UINT32_MAX, Status::ERROR_INVALID_DATA);
     sampleTableSummary_.rawSampleCount = static_cast<uint32_t>(rawCount);
     sampleTableSummary_.logicalSampleCount = CalculateLogicalSampleCount(sampleTableSummary_.rawSampleCount);
     FALSE_RETURN_V_NOLOG(sampleTableSummary_.logicalSampleCount > 0, Status::ERROR_INVALID_DATA);
@@ -1260,6 +1282,12 @@ void MPEG4SampleHelper::BuildSampleDescriptionPositions()
                 sampleDescriptionPositions_.clear();
                 return;
             }
+            // One position entry is stored per sample; keep the vector bounded to the pre-existing
+            // sample-table envelope (4M) so a long stream cannot allocate gigabytes here.
+            if (sampleDescriptionPositions_.size() >= MAX_TIMING_TABLE_SAMPLE_COUNT) {
+                sampleDescriptionPositions_.clear();
+                return;
+            }
             sampleDescriptionPositions_.push_back({samplePosition, entry.id});
             if (__builtin_add_overflow(samplePosition, static_cast<int64_t>(sampleSizes_[sizeIndex]),
                 &samplePosition)) {
@@ -1439,7 +1467,7 @@ void MPEG4SampleHelper::CalculateDtsShift()
     dtsShift_ = 0;
     for (const auto& entry : cttsEntry_) {
         if (entry.delta < 0) {
-            dtsShift_ = std::max(dtsShift_, static_cast<int64_t>(-entry.delta));
+            dtsShift_ = std::max(dtsShift_, -static_cast<int64_t>(entry.delta));
         }
     }
 }
@@ -1698,6 +1726,23 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
+    // Dense materialization is probed with nothrow first: std::vector reserve() aborts on
+    // std::bad_alloc under -fno-exceptions, so an index too large for the device memory returns
+    // an error instead of crashing (equivalent to FFmpeg's av_reallocp_array failure). Sample count
+    // or byte ceiling violations are resource-limited failures (ERROR_NO_MEMORY) rather than data
+    // corruption, so the caller can degrade to sparse playback like FFmpeg mov_build_index() drops
+    // the index; the failed status is cached (denseAttempted_/denseStatus_) and surfaced on demand
+    // by EnsureDenseIndex() instead of failing moov parsing.
+    size_t denseBytes = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
+        sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_NO_MEMORY, "Dense index size overflow");
+    // Entry ceiling before any allocation: overcommit makes the nothrow probe below unreliable,
+    // so cap the materialized index so a small crafted file cannot force a multi-GB dense index.
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_DENSE_INDEX_ENTRIES, Status::ERROR_NO_MEMORY,
+        "Dense index exceeds entry ceiling, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
+        "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
         FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,

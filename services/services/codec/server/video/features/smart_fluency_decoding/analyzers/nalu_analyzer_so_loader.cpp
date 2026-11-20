@@ -64,6 +64,13 @@ bool NaluAnalyzerSoLoader::LoadLibrary()
         UnloadLibrary();
         return false;
     }
+    // Optional symbol: an older library may not export it. Missing symbol only disables
+    // the I-frame-only sub-feature and must not fail the whole loader. The warning is
+    // emitted later, and only when I-frame-only is actually requested.
+    shouldDropFunc_ = reinterpret_cast<ShouldDropFunc>(dlsym(handle_, "ShouldDropFrame"));
+    if (shouldDropFunc_ == nullptr) {
+        AVCODEC_LOGI("%{public}s has no ShouldDropFrame symbol, I-frame-only mode is unavailable", LIB_NAME);
+    }
     AVCODEC_LOGI("Successfully loaded %{public}s and resolved all symbols", LIB_NAME);
     return true;
 }
@@ -79,6 +86,7 @@ void NaluAnalyzerSoLoader::UnloadLibrary()
     destroyFunc_ = nullptr;
     setCallbackFunc_ = nullptr;
     isNonReferenceFunc_ = nullptr;
+    shouldDropFunc_ = nullptr;
 }
 
 void NaluAnalyzerSoLoader::StaticAuxInfoCallback(const StreamAuxInfo* info, void* userData)
@@ -110,6 +118,23 @@ bool NaluAnalyzerSoLoader::IsNonReferenceFrame(const std::shared_ptr<AVBuffer>& 
     const uint8_t* bufferAddr = inputBuffer->memory_->GetAddr();
     uint32_t bufferSize = static_cast<uint32_t>(inputBuffer->memory_->GetSize());
     return isNonReferenceFunc_(soAnalyzer_, bufferAddr, bufferSize);
+}
+
+bool NaluAnalyzerSoLoader::ShouldDropFrame(const std::shared_ptr<AVBuffer>& inputBuffer)
+{
+    std::lock_guard<std::mutex> lock(apiMutex_);
+    if (!soAnalyzer_ || !shouldDropFunc_ || !inputBuffer || !inputBuffer->memory_) {
+        return false;
+    }
+    const uint8_t* bufferAddr = inputBuffer->memory_->GetAddr();
+    uint32_t bufferSize = static_cast<uint32_t>(inputBuffer->memory_->GetSize());
+    return shouldDropFunc_(soAnalyzer_, bufferAddr, bufferSize);
+}
+
+bool NaluAnalyzerSoLoader::IsShouldDropSupported() const
+{
+    // Resolved once in LoadLibrary; immutable afterwards, so no lock is needed.
+    return shouldDropFunc_ != nullptr;
 }
 
 bool NaluAnalyzerSoLoader::IsValid() const

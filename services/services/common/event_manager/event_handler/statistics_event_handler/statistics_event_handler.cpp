@@ -719,7 +719,12 @@ private:
         uint64_t memoryUsage = 0;
         const auto instances = AVCodecServerManager::GetInstance().GetAllInstanceInfo();
         for (const auto &instance : instances) {
-            memoryUsage += instance.second.memoryUsage;
+            const uint64_t instanceMemory = instance.second.memoryUsage;
+            if (instanceMemory > std::numeric_limits<uint64_t>::max() - memoryUsage) {
+                memoryUsage = std::numeric_limits<uint64_t>::max();
+                break;
+            }
+            memoryUsage += instanceMemory;
         }
         const uint64_t instanceCount = instances.size();
 

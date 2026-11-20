@@ -794,6 +794,19 @@ void AVCodecServerManager::UpdateInstanceInitInfo(int32_t instanceId, const Call
     }
 }
 
+std::optional<InstanceInfo> AVCodecServerManager::UpdateInstanceMemoryByInstanceId(int32_t instanceId, uint32_t memory)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    for (auto iter = codecStubMap_.begin(); iter != codecStubMap_.end(); iter++) {
+        auto &info = iter->second.second;
+        if (info.instanceId == instanceId && info.memoryUsage != memory) {
+            info.memoryUsage = memory;
+            return info;
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<pid_t> AVCodecServerManager::GetActiveSecureDecoderPids()
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);

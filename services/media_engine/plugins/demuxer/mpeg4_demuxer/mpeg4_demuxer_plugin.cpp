@@ -963,7 +963,7 @@ bool GetPacketDurationUs(const ReadSamplePacketContext& context, int64_t& durati
         // For normal packets, duration follows the distance to the next decode timestamp.
         MPEG4SampleHelper::SampleIndexView nextSample;
         FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex + 1, nextSample), false);
-        duration = nextSample.dts - currentSample.dts;
+        FALSE_RETURN_V_NOLOG(SafeSubInt64(nextSample.dts, currentSample.dts, duration), false);
         if (duration <= 0) {
             // FFmpeg mov_finalize_packet keeps the packet duration only when the next index
             // timestamp is strictly ahead; otherwise (broken edit list / zeroed timeline) the
@@ -989,7 +989,7 @@ bool GetPacketDurationUs(const ReadSamplePacketContext& context, int64_t& durati
             durationUs = 0;
             return true;
         }
-        duration = streamDuration - currentSample.dts;
+        FALSE_RETURN_V_NOLOG(SafeSubInt64(streamDuration, currentSample.dts, duration), false);
     }
     if (duration > 0) {
         return RescaleTrackTimeToUsRoundNearest(duration, trackTimeScale, durationUs) == Status::OK;
@@ -1278,7 +1278,8 @@ bool GetTrailingZeroEditedAudioDurationUs(const ReadSampleEntryContext& context,
     // end is at or before this dts; the backfill itself is gated by whether the probe reached the
     // track (AUDIO_SAMPLE_PER_FRAME kept by NormalizeAudioAttributes), see UpdatePacketDurationUs.
     int64_t streamDuration = GetEffectiveStreamDurationTicks(track, packet.trackTimeScale, packet.movieTimeScale);
-    int64_t tailDuration = streamDuration - currentSample.dts;
+    int64_t tailDuration = 0;
+    FALSE_RETURN_V_NOLOG(SafeSubInt64(streamDuration, currentSample.dts, tailDuration), false);
     if (tailDuration <= 0) {
         return false;
     }
@@ -1298,9 +1299,11 @@ bool GetSkipInfoEditedAudioDurationUs(
     }
     MPEG4SampleHelper::SampleIndexView previousSample;
     FALSE_RETURN_V_NOLOG(GetSampleView(track, sampleIndex - 1, previousSample), false);
-    int64_t previousDuration = currentSample.dts - previousSample.dts;
+    int64_t previousDuration = 0;
+    FALSE_RETURN_V_NOLOG(SafeSubInt64(currentSample.dts, previousSample.dts, previousDuration), false);
     FALSE_RETURN_V_NOLOG(previousDuration > 0, false);
-    int64_t duration = currentSample.duration + previousDuration;
+    int64_t duration = 0;
+    FALSE_RETURN_V_NOLOG(SafeAddInt64(currentSample.duration, previousDuration, duration), false);
     return RescaleTrackTimeToUsRoundNearest(duration, context.packet.trackTimeScale, durationUs) == Status::OK;
 }
 
@@ -1326,7 +1329,8 @@ bool GetEditedAudioTailDurationUs(const ReadSamplePacketContext& context, int64_
     FALSE_RETURN_V_NOLOG(!(GetTrailingZeroEditedAudioDurationUs(entryContext, durationUs)), true);
     FALSE_RETURN_V_NOLOG(currentSample.duration > 0, false);
     int64_t rawTotalDuration = track->sampleHelper->GetRawTotalDuration();
-    int64_t rawTailDuration = rawTotalDuration - currentSample.dts;
+    int64_t rawTailDuration = 0;
+    FALSE_RETURN_V_NOLOG(SafeSubInt64(rawTotalDuration, currentSample.dts, rawTailDuration), false);
     FALSE_RETURN_V_NOLOG(!(GetSkipInfoEditedAudioDurationUs(entryContext, rawTailDuration, durationUs)), true);
     // FFmpeg mov_finalize_packet closes the last packet against the stream duration (native
     // duration = st->duration - dts when positive, otherwise 0), and compute_pkt_fields only
@@ -1410,8 +1414,9 @@ bool GetVideoTailDurationUs(const ReadSamplePacketContext& context, int64_t& dur
     if (streamDuration > currentSample.dts) {
         // FFmpeg mov_finalize_packet closes the last packet against the stream end: native
         // duration = st->duration - dts.
-        return RescaleTrackTimeToUsRoundNearest(streamDuration - currentSample.dts,
-            context.trackTimeScale, durationUs) == Status::OK;
+        int64_t tailDuration = 0;
+        FALSE_RETURN_V_NOLOG(SafeSubInt64(streamDuration, currentSample.dts, tailDuration), false);
+        return RescaleTrackTimeToUsRoundNearest(tailDuration, context.trackTimeScale, durationUs) == Status::OK;
     }
     // Tail at/past the stream end: FFmpeg's native duration is 0 and compute_frame_duration
     // backfills it from r_frame_rate / SPS codec framerate. An implausible SPS rate (e.g.
@@ -2307,6 +2312,7 @@ void MPEG4DemuxerPlugin::ResetParam()
     streamParsers_.reset();
     streamParserInited_ = false;
     dataSource_.reset();
+    readCache_->Invalidate();
     dataReader_.reset();
     userformat_.reset();
     firstFrameMap_.clear();
@@ -2361,6 +2367,7 @@ Status MPEG4DemuxerPlugin::Flush()
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
     MEDIA_LOG_I("In");
     ReleaseReadLoop();
+    readCache_->Invalidate();
     {
         std::lock_guard<std::mutex> configLock(readConfigMutex_);
         InvalidateTrackCachesLocked(false, false);
@@ -2441,6 +2448,7 @@ Status MPEG4DemuxerPlugin::SetDataSource(const std::shared_ptr<DataSource>& sour
 
     seekable_ = source->IsDash() ? Seekable::UNSEEKABLE : source->GetSeekable();
     dataSource_ = source;
+    readCache_->SetDataSource(source);
     demuxerMode_ = Plugins::DemuxerMode::FULL_PARSE;
     if (configs != nullptr && configs->Get<Tag::MEDIA_DEMUXER_MODE>(demuxerMode_)) {
         MEDIA_LOG_I("DemuxerMode: " PUBLIC_LOG_U32, static_cast<uint32_t>(demuxerMode_));
@@ -2454,9 +2462,9 @@ Status MPEG4DemuxerPlugin::SetDataSource(const std::shared_ptr<DataSource>& sour
         ret = atomParser->MPEG4ParseHeader(
             source, seekable_, readTimeoutMs_.load(std::memory_order_acquire), demuxerMode_);
         atomParser->NotifyInitializationCompleted();
+        HiviewDFX::XCollie::GetInstance().CancelTimer(id);
         FALSE_RETURN_V_MSG_E(ret != Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT, ret, "MPEG4Demuxer unsupport type");
         FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN, "MPEG4ParseHeader failed");
-        HiviewDFX::XCollie::GetInstance().CancelTimer(id);
     }
 
     InitBaseInfoByAtomParser(atomParser);
@@ -3801,40 +3809,45 @@ Status MPEG4DemuxerPlugin::DynamicBaseTrackSelect(int64_t seekTime, int64_t &max
         int32_t trackTimeBase = track->timeScale;
         FALSE_RETURN_V_NOLOG(trackTimeBase > 0, Status::ERROR_INVALID_PARAMETER);
         bool editListApplied = track->sampleHelper->HasAppliedEditList();
-        int64_t timeDelay = editListApplied ? 0 : track->elstInitEmptyEdit - minElstInitEmptyEdit_;
+        int64_t timeDelay = 0;
+        FALSE_RETURN_V_MSG_E(editListApplied ||
+            !__builtin_sub_overflow(track->elstInitEmptyEdit, minElstInitEmptyEdit_, &timeDelay),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
         int64_t timeDelayToPts = 0;
         FALSE_RETURN_V_MSG_E(ConvertTimeScale(timeDelay, static_cast<int64_t>(trackTimeBase), 1000LL,
             &timeDelayToPts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
         int64_t seekTimeWithStart = seekTime;
-        if (editListApplied) {
-            FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(seekTime, track->elstInitEmptyEdit, &seekTimeWithStart),
-                Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
-        }
+        FALSE_RETURN_V_MSG_E(!editListApplied ||
+            !__builtin_add_overflow(seekTime, track->elstInitEmptyEdit, &seekTimeWithStart),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
+        FALSE_RETURN_V_MSG_E(!__builtin_sub_overflow(seekTimeWithStart, timeDelay, &seekTimeWithStart),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
         int64_t seekTimeToPts;
-        FALSE_RETURN_V_MSG_E(ConvertTimeScale(seekTimeWithStart - timeDelay, static_cast<int64_t>(trackTimeBase),
+        FALSE_RETURN_V_MSG_E(ConvertTimeScale(seekTimeWithStart, static_cast<int64_t>(trackTimeBase),
             1000LL, &seekTimeToPts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
-        if (!editListApplied) {
-            seekTimeToPts += track->elstShiftStartTime;
-        }
+        FALSE_RETURN_V_MSG_E(editListApplied ||
+            !__builtin_add_overflow(seekTimeToPts, track->elstShiftStartTime, &seekTimeToPts),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
 
         FALSE_RETURN_V_MSG_E(!track->sampleHelper->IsSampleIndexEmpty(), Status::ERROR_NULL_POINTER,
             "sampleIndexEntry_ is empty");
         int64_t firstPts = 0;
         FALSE_RETURN_V_MSG_E(track->sampleHelper->GetSamplePts(0, firstPts) == Status::OK,
             Status::ERROR_INVALID_DATA, "Get first sample pts failed");
-        int64_t lastPts = track->sampleHelper->lastPTS_;
-        if (seekTimeToPts >= firstPts && seekTimeToPts < lastPts) {
+        if (seekTimeToPts >= firstPts && seekTimeToPts < track->sampleHelper->lastPTS_) {
             DynamicBaseTrackState state {minPts, baseTrackTimeBase, baseTrackIsVideo, baseTrackIndex};
             Status ret = UpdateDynamicBaseTrack(track, currentTrackId, timeDelayToPts, state);
             FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Update dynamic base track failed");
         }
-        int64_t tempMaxPts = 0;
-        FALSE_RETURN_V_MSG_E(ConvertTimeScale(lastPts + timeDelayToPts, 1000LL, static_cast<int64_t>(trackTimeBase),
-            &tempMaxPts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
-        maxPts = std::max(maxPts, tempMaxPts);
+        int64_t lastPtsWithDelay = 0;
+        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(track->sampleHelper->lastPTS_, timeDelayToPts,
+            &lastPtsWithDelay),
+            Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
+        FALSE_RETURN_V_MSG_E(ConvertTimeScale(lastPtsWithDelay, 1000LL, static_cast<int64_t>(trackTimeBase),
+            &lastPtsWithDelay) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
+        maxPts = std::max(maxPts, lastPtsWithDelay);
     }
-    MEDIA_LOG_D("Selected track " PUBLIC_LOG_D32 " with smallest PTS:" PUBLIC_LOG_D64,
-        baseTrackIndex, minPts);
+    MEDIA_LOG_D("Selected track " PUBLIC_LOG_D32 " with smallest PTS:" PUBLIC_LOG_D64, baseTrackIndex, minPts);
     return Status::OK;
 }
 
@@ -3853,7 +3866,9 @@ Status MPEG4DemuxerPlugin::UpdateDynamicBaseTrack(const std::shared_ptr<MPEG4Ato
     int64_t firstPts = 0;
     FALSE_RETURN_V_MSG_E(track->sampleHelper->GetSamplePts(0, firstPts) == Status::OK,
         Status::ERROR_INVALID_DATA, "Get first sample pts failed");
-    int64_t trackPtsWithDelay = firstPts + timeDelayToPts;
+    int64_t trackPtsWithDelay = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(firstPts, timeDelayToPts, &trackPtsWithDelay),
+        Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
     bool shouldUpdate = isVideoTrack ? (!state.baseTrackIsVideo || trackPtsWithDelay < convertedMinPts) :
         (!state.baseTrackIsVideo && trackPtsWithDelay < convertedMinPts);
     if (shouldUpdate) {
@@ -4005,7 +4020,8 @@ Status MPEG4DemuxerPlugin::ClampSeekTimeToStreamDuration(const std::shared_ptr<M
     FALSE_RETURN_V_MSG_E(ConvertTimeScale(syncTrackTime, 1000LL, context.baseTrackTimeScale,
         &context.syncSeekTime) == Status::OK, Status::ERROR_INVALID_PARAMETER, "mul overflow");
     if (!context.editListApplied) {
-        context.syncSeekTime += track->elstInitEmptyEdit;
+        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(context.syncSeekTime, track->elstInitEmptyEdit,
+            &context.syncSeekTime), Status::ERROR_INVALID_PARAMETER, "Seek time overflow");
     }
     return Status::OK;
 }
@@ -4099,6 +4115,7 @@ Status MPEG4DemuxerPlugin::DoSeekInternal(int32_t trackIndex, int64_t seekTime, 
     if (ret == Status::OK) {
         track->currentSampleIndex = sampleContext.sampleIndex;
         track->currentSamplePos = 0;
+        readCache_->Invalidate();
     }
     return ret;
 }
@@ -4290,7 +4307,8 @@ Status MPEG4DemuxerPlugin::FindValidSample(SampleReadInfo& sampleInfo)
     const std::vector<uint32_t> trackIds = selectedTrackIds_.empty() ? avTrackIds_ : selectedTrackIds_;
     for (const auto& trackId : trackIds) {
         auto currentTrack = FindTrackById(trackId);
-        FALSE_RETURN_V_MSG_E(currentTrack != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
+        FALSE_RETURN_V_MSG_E(currentTrack != nullptr && currentTrack->sampleHelper != nullptr,
+            Status::ERROR_NULL_POINTER, "Track is nullptr");
 
         uint32_t index = currentTrack->currentSampleIndex;
         uint32_t numSamples = static_cast<uint32_t>(currentTrack->sampleHelper->GetSampleCount());
@@ -5375,7 +5393,12 @@ Status MPEG4DemuxerPlugin::ConvertSampleToAnnexb(std::shared_ptr<MPEG4Sample> ds
             std::unique_ptr<uint8_t[]> newData = std::make_unique<uint8_t[]>(srcSample->size);
             FALSE_RETURN_V_MSG_E(memcpy_s(newData.get(), srcSample->size, dataPtr, srcSample->size) == EOK,
                 Status::ERROR_UNKNOWN, "Copy annexb data failed");
+            if (srcSample->dataPooled && srcSample->data != nullptr) {
+                Mpeg4SampleBufferPool::Recycle(srcSample->data.release(), srcSample->dataCapacity);
+            }
             srcSample->data = std::move(newData);
+            srcSample->dataPooled = false;
+            srcSample->dataCapacity = 0;
         }
     }
     dstMpeg4Sample->isAnnexb = true;

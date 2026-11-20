@@ -138,6 +138,7 @@ private:
         StreamType streamType;
     };
     std::vector<PendingMetaTrack> pendingMetaTracks_;
+    static int64_t SaturatingAbsDiff(int64_t lhs, int64_t rhs);
 };
 } // namespace Pipeline
 } // namespace MEDIA

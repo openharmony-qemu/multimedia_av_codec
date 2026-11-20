@@ -136,6 +136,7 @@ private:
     int32_t ConfigureCodecScenario(Format &config, int32_t &paramCheckRet);
     void UpdateConfiguredFramerate(const Format &format);
     void UpdateCodecParamsFromFormat(const Format &format);
+    int32_t CheckOnlyIFrameConfig(const Format &config);
     void ConfigureSfdManager(Format &config);
     void ReportResolutionInfo(const Format &config);
     int32_t CodecScenarioInit(Format &config);

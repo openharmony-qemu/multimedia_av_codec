@@ -247,6 +247,9 @@ bool TesterCodecBase::ConfigureEncoder()
     }
     if (opt_.gopBMode.has_value()) {
         fmt.PutIntValue(OHOS::Media::Tag::VIDEO_ENCODE_B_FRAME_GOP_MODE, opt_.gopBMode.value());
+        if (opt_.openGopEn.has_value()) {
+            fmt.PutIntValue(OHOS::Media::Tag::VIDEO_ENCODER_ENABLE_OPEN_GOP, opt_.openGopEn.value());
+        }
     }
     if (opt_.insertXpsBeforeIdr.has_value()) {
         fmt.PutIntValue(OHOS::Media::Tag::VIDEO_ENCODER_REPEAT_HEADER_BEFORE_SYNC_FRAMES,

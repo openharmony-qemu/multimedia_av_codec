@@ -43,6 +43,7 @@ namespace {
     // Framework errors: no retry, no error report to App (internal handling)
     const std::set<int32_t> CLIENT_NOT_RETRY_ERROR_CODES = {
         992,
+        42, // CURLE_ABORTED_BY_CALLBACK: intentional abort (seek/stop), not a network error
     };
     // App errors: no retry, but must report error back to App
     const std::set<int32_t> APP_NOT_RETRY_ERROR_CODES = {
@@ -107,7 +108,12 @@ void DownloadMonitor::Init()
     };
     downloader_->SetStatusCallback(statusCallback);
     task_ = std::make_shared<Task>(std::string("OS_HttpMonitor"));
-    task_->RegisterJob([this] { return HttpMonitorLoop(); });
+    task_->RegisterJob([weakDownloader] {
+        auto shareDownloader = weakDownloader.lock();
+        FALSE_RETURN_V_MSG_E(shareDownloader != nullptr, static_cast<int64_t>(RETRY_SEG),
+            "task job, Downloader monitor already destructed.");
+        return shareDownloader->HttpMonitorLoop();
+    });
     task_->Start();
 }
 

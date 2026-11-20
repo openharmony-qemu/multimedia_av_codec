@@ -162,10 +162,7 @@ public:
     static_assert(sizeof(SampleIndexEntry) == 24, "SampleIndexEntry must remain compact");
 
     using SampleIndexView = ::OHOS::Media::Plugins::MPEG4::SampleIndexView;
-    struct CttsEntry {
-        uint32_t count;
-        int32_t delta;
-    };
+    struct CttsEntry { uint32_t count; int32_t delta; };
 
     struct SdtpEntry {
         uint32_t sdtpEntryCount = 0;

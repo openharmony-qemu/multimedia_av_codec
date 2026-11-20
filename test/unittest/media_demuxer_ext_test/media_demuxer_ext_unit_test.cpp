@@ -251,6 +251,15 @@ static std::shared_ptr<SampleQueue> PrepareConsumeWaterLoopControl(const std::sh
     int32_t trackId)
 {
     auto sampleQueue = std::make_shared<SampleQueue>();
+    // DoStopConsume inlines GetFilledBufferSize which dereferences sampleBufferQueueConsumer_.
+    // Mock Init() is a no-op MOCK_METHOD, so populate a real consumer to keep the dereference safe.
+    SampleQueue::Config config{};
+    config.queueId_ = trackId;
+    sampleQueue->sampleBufferQueue_ = AVBufferQueue::Create(config.queueSize_, MemoryType::VIRTUAL_MEMORY,
+        "ExtTestSampleQueue_" + std::to_string(trackId));
+    if (sampleQueue->sampleBufferQueue_ != nullptr) {
+        sampleQueue->sampleBufferQueueConsumer_ = sampleQueue->sampleBufferQueue_->GetConsumer();
+    }
     mediaDemuxer->sampleQueueController_ = std::make_shared<SampleQueueController>();
     mediaDemuxer->subtitleTrackId_ = trackId + NUM_1;
     mediaDemuxer->videoTrackId_ = trackId;

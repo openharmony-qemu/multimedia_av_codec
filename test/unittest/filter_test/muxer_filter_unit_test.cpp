@@ -14,6 +14,8 @@
  */
 
 #include <sys/timeb.h>
+#include <cstdint>
+#include <climits>
 #include <unordered_map>
 #include "muxer_filter_unit_test.h"
 #include "muxer_filter.h"
@@ -1761,6 +1763,128 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnLinked_NullCallback_0100, TestSize.L
         .WillOnce(testing::Return(queue));
     Status ret = muxerFilter_->OnLinked(streamType, meta, nullptr);
     EXPECT_EQ(ret, Status::ERROR_NULL_POINTER);
+}
+
+
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_PtsSaturate_0100
+ * @tc.desc: Saturating subtraction branch A: anotherBufferPts < 0 && currentBufferPts >
+ *           INT64_MAX + anotherBufferPts. ptsDiff is clamped to INT64_MAX (no signed overflow).
+ *           Observable: bufferPtsMap_[trackIndex] is updated and the buffer is returned.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_PtsSaturate_0100, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<CountingAVBufferQueueProducer> inputBufferQueue = new CountingAVBufferQueueProducer();
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(2);
+    // Pre-set true to skip the max-duration async stop thread for extreme pts values.
+    muxerFilter_->isReachMaxDuration_.store(true);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_[0] = -1; // negative other-track pts
+    }
+    inputBuffer->pts_ = INT64_MAX;
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    int64_t capturedPts = 0;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        capturedPts = muxerFilter_->bufferPtsMap_[trackIndex];
+    }
+    EXPECT_EQ(capturedPts, INT64_MAX);
+    EXPECT_EQ(inputBufferQueue->returnBufferCount_, 1);
+}
+
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_PtsSaturate_0200
+ * @tc.desc: Saturating subtraction branch B: anotherBufferPts > 0 && currentBufferPts <
+ *           INT64_MIN + anotherBufferPts. ptsDiff is clamped to INT64_MAX (no signed overflow).
+ *           Observable: bufferPtsMap_[trackIndex] is updated and the buffer is returned.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_PtsSaturate_0200, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<CountingAVBufferQueueProducer> inputBufferQueue = new CountingAVBufferQueueProducer();
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(2);
+    muxerFilter_->isReachMaxDuration_.store(true);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_[0] = 1; // positive other-track pts
+    }
+    inputBuffer->pts_ = INT64_MIN;
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    int64_t capturedPts = 0;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        capturedPts = muxerFilter_->bufferPtsMap_[trackIndex];
+    }
+    EXPECT_EQ(capturedPts, INT64_MIN);
+    EXPECT_EQ(inputBufferQueue->returnBufferCount_, 1);
+}
+
+/**
+ * @tc.name: MuxerFilter_OnBufferFilled_PtsSaturate_0300
+ * @tc.desc: Subtraction result equals INT64_MIN (currentBufferPts = INT64_MIN + 1, anotherBufferPts = 1).
+ *           Branch A/B are not taken, and the ptsDiff == INT64_MIN guard clamps to INT64_MAX so that
+ *           std::abs(ptsDiff) is well-defined (abs(INT64_MIN) is UB). Observable: map updated, buffer returned.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_PtsSaturate_0300, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
+    int32_t trackIndex = 1;
+    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
+    sptr<CountingAVBufferQueueProducer> inputBufferQueue = new CountingAVBufferQueueProducer();
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(2);
+    muxerFilter_->isReachMaxDuration_.store(true);
+    muxerFilter_->maxDuration_ = INT32_MAX;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        muxerFilter_->bufferPtsMap_[0] = 1;
+    }
+    inputBuffer->pts_ = INT64_MIN + 1;
+    muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
+    int64_t capturedPts = 0;
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
+        capturedPts = muxerFilter_->bufferPtsMap_[trackIndex];
+    }
+    EXPECT_EQ(capturedPts, INT64_MIN + 1);
+    EXPECT_EQ(inputBufferQueue->returnBufferCount_, 1);
+}
+
+/**
+ * @tc.name: MuxerFilter_SaturatingAbsDiff_0100
+ * @tc.desc: Verify the saturated |lhs - rhs| helper directly: normal values are exact, signed overflow
+ *           and abs(INT64_MIN) are saturated to INT64_MAX (no undefined behavior).
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_SaturatingAbsDiff_0100, TestSize.Level1)
+{
+    // Normal values: exact absolute difference.
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(100, 40), 60);
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(40, 100), 60);
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(0, 0), 0);
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(INT64_MAX, INT64_MAX), 0);
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(INT64_MIN, INT64_MIN), 0);
+    // Positive overflow: INT64_MAX - (-1).
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(INT64_MAX, -1), INT64_MAX);
+    // Negative overflow: INT64_MIN - 1.
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(INT64_MIN, 1), INT64_MAX);
+    // Exact diff == INT64_MIN: (INT64_MIN + 1) - 1; abs(INT64_MIN) is UB and must be saturated.
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(INT64_MIN + 1, 1), INT64_MAX);
+    // rhs == 0 with lhs == INT64_MIN: no subtraction overflow, but abs(INT64_MIN) must be saturated.
+    EXPECT_EQ(MuxerFilter::SaturatingAbsDiff(INT64_MIN, 0), INT64_MAX);
 }
 }  // namespace Pipeline
 }  // namespace Media

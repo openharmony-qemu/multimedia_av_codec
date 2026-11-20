@@ -48,6 +48,7 @@ public:
     void AddQueueSize(int32_t trackId, uint64_t size);
     bool ShouldStartConsume(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue,
         const std::unique_ptr<Task> &task, bool inPreroll);
+    bool NeedStopConsume(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue, bool isCloudFd = false);
     bool ShouldStopConsume(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue,
         const std::unique_ptr<Task> &task);
     bool ShouldStartProduce(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue,
@@ -59,6 +60,8 @@ public:
     void ConsumeSpeed(int32_t trackId);
     void SetSpeed(float speed);
     float GetSpeed();
+    void SetFastConsumeMode(bool enable);
+    bool IsFastConsumeMode() const;
     void SetBufferingDuration(std::shared_ptr<Plugins::PlayStrategy> strategy);
     uint64_t GetBufferingDuration();
     uint64_t GetPlayBufferingDuration();
@@ -68,11 +71,10 @@ public:
     uint64_t GetCacheDuration(std::shared_ptr<SampleQueue> sampleQueue);
 
     static constexpr uint64_t QUEUE_SIZE_MIN = 30;
-    static constexpr uint64_t START_CONSUME_WATER_LOOP = 5 * 1000 * 1000;
+    static constexpr uint64_t START_CONSUME_WATER_LOOP = 300 * 1000;
     static constexpr uint64_t STOP_CONSUME_WATER_LOOP = 0;
-    static constexpr uint64_t START_PRODUCE_WATER_LOOP = 5 * 1000 * 1000;
-    static constexpr uint64_t STOP_PRODUCE_WATER_LOOP = 10 * 1000 * 1000;
-    static constexpr uint64_t FIRST_START_CONSUME_WATER_LOOP = 2 * 1000 * 1000;
+    static constexpr uint64_t STOP_PRODUCE_WATER_LOOP = 5 * 1000 * 1000;
+    static constexpr uint64_t FIRST_START_CONSUME_WATER_LOOP = 300 * 1000;
     static constexpr uint32_t ADD_ONCE_MAX_SIZE = 100;
 
 private:
@@ -84,6 +86,7 @@ private:
     std::atomic<uint64_t> bufferingDuration_ {};
     std::atomic<uint64_t> firstBufferingDuration_ {};
     std::atomic<float> speed_ {1.0f};
+    std::atomic<bool> isFastConsumeMode_ {false};
     std::map<int32_t, int64_t> stopConsumeStartTime_;
 };
 } // namespace Media

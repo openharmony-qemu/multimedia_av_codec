@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cmath>
 #include <climits>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <unistd.h>
@@ -242,6 +243,26 @@ bool HlsPlayListDownloader::IsParseAndNotifyFinished()
     return isParseFinished_ && isNotifyPlayListFinished_;
 }
 
+bool HlsPlayListDownloader::WaitForParseAndNotifyFinished(int64_t timeoutMs)
+{
+    // 用条件变量替代 PrepareToSeek 的 50ms sleep 轮询：等待
+    // isParseFinished_ && isNotifyPlayListFinished_ 成立或超时/中断，立即唤醒。
+    std::unique_lock<std::mutex> lock(parseNotifyMutex_);
+    bool ok = parseNotifyCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+        [this] {
+            return (isParseFinished_.load() && isNotifyPlayListFinished_.load())
+                || isInterruptNeeded_.load();
+        });
+    // 异常路径（超时/中断）才打印；正常路径每次跨分片都会经过，保持静默。
+    if (!ok || isInterruptNeeded_) {
+        MEDIA_LOG_I("WaitForParseAndNotifyFinished failed, ok: %{public}d, isParseFinished_ %{public}d"
+            ", isNotifyPlayListFinished_ %{public}d, isInterrupt %{public}d",
+            ok, isParseFinished_.load(), isNotifyPlayListFinished_.load(), isInterruptNeeded_.load());
+        return false;
+    }
+    return isParseFinished_ && isNotifyPlayListFinished_;
+}
+
 bool HlsPlayListDownloader::IsParseFinished()
 {
     return isParseFinished_;
@@ -336,19 +357,18 @@ std::pair<int64_t, bool> HlsPlayListDownloader::GetStartInfo()
 
 Seekable HlsPlayListDownloader::GetSeekable()
 {
-    // need wait master_ not null
-    size_t times = 0;
-    auto master = GetThreadSafeMaster();
-    while (times < RETRY_TIMES && !isInterruptNeeded_) {
-        if (master && master->isSimple_ && isParseFinished_) {
-            break;
-        }
-        OSAL::SleepFor(SLEEP_TIME); // 1 ms
-        times++;
-    }
-    if (times >= RETRY_TIMES || isInterruptNeeded_) {
+    // 用条件变量替代 sleep 轮询：等待 isParseFinished_ 或 isInterruptNeeded_ 成立，立即唤醒
+    std::unique_lock<std::mutex> lock(seekableMutex_);
+    bool ok = seekableCv_.wait_for(lock, std::chrono::milliseconds(RETRY_TIMES * SLEEP_TIME), [this] {
+        auto master = GetThreadSafeMaster();
+        return (master && master->isSimple_ && isParseFinished_.load()) || isInterruptNeeded_.load();
+    });
+    MEDIA_LOG_I("GetSeekable %{public}s, isParseFinished %{public}d, isInterrupt %{public}d",
+        ok ? "OK" : "TIMEOUT/INTERRUPT", isParseFinished_.load(), isInterruptNeeded_.load());
+    if (!ok || isInterruptNeeded_) {
         return Seekable::INVALID;
     }
+    auto master = GetThreadSafeMaster();
     if (master->bLive_) {
         return IsLiveTimeShiftSeekable() ? Seekable::SEEKABLE : Seekable::UNSEEKABLE;
     }
@@ -623,7 +643,11 @@ void HlsPlayListDownloader::NotifyListChange()
     }
     callback->OnPlayListChanged(playList);
     if (isParseFinished_) {
-        isNotifyPlayListFinished_ = true;
+        {
+            std::lock_guard<std::mutex> lock(parseNotifyMutex_);
+            isNotifyPlayListFinished_ = true;
+        }
+        parseNotifyCv_.notify_one();
         StartLiveUpdateIfNeeded(master);
     }
 }
@@ -743,7 +767,13 @@ void HlsPlayListDownloader::UpdateManifestAndNotifyListChange(bool isPreParse)
         UpdateManifest();
     } else {
         // need notify , avoid delay 5s
-        isParseFinished_ = isPreParse ? false : true;
+        {
+            std::lock_guard<std::mutex> lock(seekableMutex_);
+            isParseFinished_ = !isPreParse;
+        }
+        if (!isPreParse) {
+            seekableCv_.notify_one();
+        }
         UpdateMasterInfo(isPreParse);
         NotifyListChange();
     }
@@ -888,7 +918,13 @@ void HlsPlayListDownloader::UpdateMasterInfo(bool isPreParse)
     master->hasDiscontinuity_ = m3u8->hasDiscontinuity_;
     master->isPureByteRange_.store(m3u8->isPureByteRange_.load());
     UpdateSeekRanges(m3u8->files_);
-    isParseFinished_ = isPreParse ? false : true;
+    {
+        std::lock_guard<std::mutex> seekableLock(seekableMutex_);
+        isParseFinished_ = !isPreParse;
+    }
+    if (!isPreParse) {
+        seekableCv_.notify_one();
+    }
 }
 
 void HlsPlayListDownloader::PreParseManifest(const std::string& location)
@@ -1127,6 +1163,10 @@ void HlsPlayListDownloader::InterruptM3U8Parse(bool isInterruptNeeded)
     if (currentVariant && currentVariant->m3u8_) {
         currentVariant->m3u8_->isInterruptNeeded_.store(isInterruptNeeded);
     }
+    // 唤醒可能在 GetSeekable wait_for 上等待的线程，避免等到超时
+    seekableCv_.notify_one();
+    // 唤醒可能在 WaitForParseAndNotifyFinished 上等待的线程（PrepareToSeek 路径）
+    parseNotifyCv_.notify_one();
 }
 
 bool HlsPlayListDownloader::ReadFmp4Header(uint8_t* buffer, uint32_t wantLen,

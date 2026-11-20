@@ -609,6 +609,7 @@ OH_AVErrCode OH_VideoEncoder_QueryInputBuffer(struct OH_AVCodec *codec, uint32_t
         "Synchronous mode is not supported for preprocessor encoders!");
     CHECK_AND_RETURN_RET_LOGD(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_ENCODER, AV_ERR_INVALID_VAL,
         "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOGD(index != nullptr, AV_ERR_INVALID_VAL, "Index is nullptr!");
 
     ApiMetricsReporter apiTimeReporter("AVCodecKit.OH_VideoEncoder_QueryInputBuffer.Time", TIMES);
     struct VideoEncoderObject *videoEncObj = reinterpret_cast<VideoEncoderObject *>(codec);
@@ -632,6 +633,7 @@ OH_AVErrCode OH_VideoEncoder_QueryOutputBuffer(struct OH_AVCodec *codec, uint32_
         "Synchronous mode is not supported for preprocessor encoders!");
     CHECK_AND_RETURN_RET_LOGD(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_ENCODER, AV_ERR_INVALID_VAL,
         "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOGD(index != nullptr, AV_ERR_INVALID_VAL, "Index is nullptr!");
 
     struct VideoEncoderObject *videoEncObj = reinterpret_cast<VideoEncoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOGD(videoEncObj->videoEncoder_ != nullptr, AV_ERR_INVALID_VAL, "Video encoder is nullptr!");

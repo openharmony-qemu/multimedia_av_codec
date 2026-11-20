@@ -34,6 +34,7 @@
 #include "meta/meta.h"
 #include "demuxer_data_reader.h"
 #include "mpeg4_demuxer_plugin_internal.h"
+#include "mpeg4_read_cache.h"
 
 namespace OHOS {
 namespace Media {
@@ -161,6 +162,7 @@ private:
     int64_t inFlightSampleDtsUs_ {0};
 
     std::shared_ptr<DataSource> dataSource_ {nullptr};
+    std::shared_ptr<Mpeg4ReadCache> readCache_ {std::make_shared<Mpeg4ReadCache>()};
     std::shared_ptr<DemuxerDataReader> dataReader_ {nullptr};
 
     std::shared_ptr<MultiStreamParserManager> streamParsers_ {nullptr};

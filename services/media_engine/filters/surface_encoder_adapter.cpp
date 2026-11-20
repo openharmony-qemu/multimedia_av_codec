@@ -144,8 +144,13 @@ Status SurfaceEncoderAdapter::Init(const std::string &mime, bool isEncoder)
     }
     if (!releaseBufferTask_) {
         releaseBufferTask_ = std::make_shared<Task>("SurfaceEncoder");
-        releaseBufferTask_->RegisterJob([this] {
-            ReleaseBuffer();
+        releaseBufferTask_->RegisterJob([weakSelf = weak_from_this()] {
+            auto self = weakSelf.lock();
+            if (self == nullptr) {
+                MEDIA_LOG_E("SurfaceEncoderAdapter destroyed before task execution.");
+                return 0;
+            }
+            self->ReleaseBuffer();
             return 0;
         });
     }

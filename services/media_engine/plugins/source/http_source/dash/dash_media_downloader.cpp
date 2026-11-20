@@ -106,13 +106,13 @@ void DashMediaDownloader::Resume()
 Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo)
 {
     FALSE_RETURN_V(buff != nullptr, Status::END_OF_STREAM);
+    if (downloadErrorState_) {
+        return HandleDownloadError();
+    }
+
     if (segmentDownloaders_.Empty()) {
         MEDIA_LOG_W("dash read, segmentDownloaders size is 0");
         return Status::END_OF_STREAM;
-    }
-
-    if (downloadErrorState_) {
-        return HandleDownloadError();
     }
 
     std::shared_ptr<DashSegmentDownloader> segmentDownloader = GetSegmentDownloader(readDataInfo.streamId_);
@@ -144,7 +144,11 @@ Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo
         return Status::END_OF_STREAM;
     } else if (ret == DASH_READ_AGAIN) {
         return Status::ERROR_AGAIN;
-    } else if (ret == DASH_READ_FAILED || ret == DASH_READ_INTERRUPT) {
+    } else if (ret == DASH_READ_FAILED) {
+        MEDIA_LOG_E("Read::streamId " PUBLIC_LOG_D32 " read failed, set download error state", readDataInfo.streamId_);
+        SetDownloadErrorState();
+        return Status::ERROR_UNKNOWN;
+    } else if (ret == DASH_READ_INTERRUPT) {
         return Status::END_OF_STREAM;
     }
     return Status::OK;
@@ -152,18 +156,20 @@ Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo
 
 Status DashMediaDownloader::HandleDownloadError()
 {
-    auto callback = callback_.lock();
-    if (callback) {
-        MEDIA_LOG_I("Read Client Error, OnEvent");
-        callback->OnEvent({PluginEventType::CLIENT_ERROR, {NetworkClientErrorCode::ERROR_TIME_OUT},
-            "errorMessage: Dash read error due to request failed"});
-    }
-    segmentDownloaders_.Foreach([](const std::shared_ptr<DashSegmentDownloader> &segDownloader) {
-        if (segDownloader == nullptr) {
-            return;
+    if (!downloadErrorHandled_.exchange(true)) {
+        auto callback = callback_.lock();
+        if (callback) {
+            MEDIA_LOG_I("Read Client Error, OnEvent");
+            callback->OnEvent({PluginEventType::CLIENT_ERROR, {NetworkClientErrorCode::ERROR_TIME_OUT},
+                "errorMessage: Dash read error due to request failed"});
         }
-        segDownloader->Close(false, true);
-    });
+        segmentDownloaders_.Foreach([](const std::shared_ptr<DashSegmentDownloader> &segDownloader) {
+            if (segDownloader == nullptr) {
+                return;
+            }
+            segDownloader->Close(false, true);
+        });
+    }
 
     return Status::ERROR_UNKNOWN;
 }
@@ -171,6 +177,7 @@ Status DashMediaDownloader::HandleDownloadError()
 void DashMediaDownloader::HandleParseFailed()
 {
     MEDIA_LOG_E("Dash MPD parse failed, report error");
+    downloadErrorState_ = true;
     auto callback = callback_.lock();
     if (callback) {
         callback->OnEvent({PluginEventType::CLIENT_ERROR, {NetworkClientErrorCode::ERROR_NOT_RETRY},

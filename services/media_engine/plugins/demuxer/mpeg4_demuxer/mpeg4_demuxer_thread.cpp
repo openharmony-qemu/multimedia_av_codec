@@ -255,6 +255,7 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSample(
         Status::ERROR_INVALID_PARAMETER, "Invalid sample index");
 
     uint32_t oldIndex = track->currentSampleIndex;
+    int32_t oldPos = track->currentSamplePos;
     track->currentSampleIndex = sampleIndex;
     track->currentSamplePos = 0;
     auto sample = std::make_shared<Sample>();
@@ -262,18 +263,23 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSample(
     {
         std::unique_lock<std::mutex> sLock(syncMutex_);
         SampleReadInfo sampleInfo {track->trackIndex, sampleIndex, {}, false};
-        FALSE_RETURN_V_MSG_E(track->sampleHelper->GetSampleIndexView(sampleIndex, sampleInfo.view) == Status::OK,
-            Status::ERROR_INVALID_DATA, "Get sample view failed");
+        if (track->sampleHelper->GetSampleIndexView(sampleIndex, sampleInfo.view) != Status::OK) {
+            track->currentSampleIndex = oldIndex;
+            track->currentSamplePos = oldPos;
+            return Status::ERROR_INVALID_DATA;
+        }
         sampleInfo.found = true;
         Status ret = ReadSampleData(sample, sampleInfo);
         if (ret != Status::OK) {
             track->currentSampleIndex = oldIndex;
+            track->currentSamplePos = oldPos;
             return ret;
         }
     }
     Status ret = AddSampleToCacheQueue(sample, track->trackIndex, sampleIndex);
     if (ret != Status::OK) {
         track->currentSampleIndex = oldIndex;
+        track->currentSamplePos = oldPos;
         return ret;
     }
     track->currentSampleIndex = std::min<uint32_t>(sampleIndex + 1,
@@ -307,7 +313,13 @@ Status MPEG4DemuxerPlugin::UpdateReadSampleDataTimeout(Status ret, std::shared_p
         MEDIA_LOG_E("ReadSampleData timeout, elapsed: " PUBLIC_LOG_D64 "ms, limit: " PUBLIC_LOG_D64 "ms",
             nowMs - startMs, timeoutMs);
         if (sample != nullptr) {
-            sample->data.reset();
+            if (sample->dataPooled && sample->data != nullptr) {
+                Mpeg4SampleBufferPool::Recycle(sample->data.release(), sample->dataCapacity);
+                sample->dataPooled = false;
+                sample->dataCapacity = 0;
+            } else {
+                sample->data.reset();
+            }
         }
         return Status::ERROR_UNKNOWN;
     }
@@ -322,7 +334,13 @@ Status MPEG4DemuxerPlugin::CheckReadSampleDataStopState(const std::shared_ptr<Sa
     }
     MEDIA_LOG_I("ReadSampleData stopped");
     if (sample != nullptr) {
-        sample->data.reset();
+        if (sample->dataPooled && sample->data != nullptr) {
+                Mpeg4SampleBufferPool::Recycle(sample->data.release(), sample->dataCapacity);
+                sample->dataPooled = false;
+                sample->dataCapacity = 0;
+            } else {
+                sample->data.reset();
+            }
     }
     return Status::ERROR_WRONG_STATE;
 }
@@ -357,6 +375,7 @@ Status MPEG4DemuxerPlugin::FillBufferDirectly(std::shared_ptr<AVBuffer> sample, 
     int32_t capacity = sample->memory_->GetCapacity();
     FALSE_RETURN_V_MSG_E(capacity >= size, Status::ERROR_INVALID_BUFFER_SIZE, "Buffer capacity is insufficient");
     size_t needSize = static_cast<size_t>(size);
+    readCache_->SetFallbackDataSource(dataSource_);
     Status ret = Status::ERROR_AGAIN;
     uint32_t count = 0;
     size_t totalRead = 0;
@@ -365,15 +384,10 @@ Status MPEG4DemuxerPlugin::FillBufferDirectly(std::shared_ptr<AVBuffer> sample, 
         ret = CheckReadSampleDataStopState(nullptr);
         FALSE_RETURN_V(ret == Status::OK, ret);
         size_t remaining = needSize - totalRead;
-        auto buffer = std::make_shared<Buffer>();
-        FALSE_RETURN_V_MSG_E(buffer != nullptr, Status::ERROR_NO_MEMORY, "Buffer allocation failed");
-        auto bufferMemory = buffer->WrapMemory(sample->memory_->GetAddr() + totalRead, remaining, 0);
-        FALSE_RETURN_V_MSG_E(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "Memory allocation failed");
         FALSE_RETURN_V_MSG_E(totalRead <= UINT64_MAX - pos, Status::ERROR_INVALID_PARAMETER, "Read position overflow");
         uint64_t currentPos = pos + static_cast<uint64_t>(totalRead);
-        ret = dataSource_->ReadAt(static_cast<int64_t>(currentPos), buffer, remaining);
-        FALSE_RETURN_V_MSG_E(buffer->GetMemory() != nullptr, Status::ERROR_UNKNOWN, "Memory is nullptr");
-        size_t readSize = std::min(buffer->GetMemory()->GetSize(), remaining);
+        size_t readSize = 0;
+        ret = readCache_->Read(currentPos, sample->memory_->GetAddr() + totalRead, remaining, readSize);
         MEDIA_LOG_D("Part:Want[%{public}zu] Get[%{public}zu] offset:" PUBLIC_LOG_U64, remaining, readSize, currentPos);
         if (readSize > 0) {
             DumpReadAtData(sample->memory_->GetAddr() + totalRead, currentPos, readSize);
@@ -402,9 +416,14 @@ Status MPEG4DemuxerPlugin::ReadSampleDataToBuffer(std::shared_ptr<Sample> sample
     FALSE_RETURN_V_MSG_E(size > 0, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid buffer size");
     FALSE_RETURN_V_MSG_E(size < READ_SIZE_LIMIT_DEFAULT, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid buffer size");
     size_t bufferSize = static_cast<size_t>(size);
-    sample->data = std::make_unique<uint8_t[]>(size);
-    FALSE_RETURN_V_MSG_E(sample->data != nullptr, Status::ERROR_NO_MEMORY, "Memory allocation failed");
+    size_t dataCapacity = 0;
+    uint8_t* pooledData = Mpeg4SampleBufferPool::Instance().Acquire(static_cast<size_t>(size), dataCapacity);
+    FALSE_RETURN_V_MSG_E(pooledData != nullptr, Status::ERROR_NO_MEMORY, "Memory allocation failed");
+    sample->data.reset(pooledData);
+    sample->dataCapacity = dataCapacity;
+    sample->dataPooled = true;
 
+    readCache_->SetFallbackDataSource(dataSource_);
     Status ret = Status::ERROR_AGAIN;
     uint32_t count = 0;
     size_t totalRead = 0;
@@ -414,16 +433,9 @@ Status MPEG4DemuxerPlugin::ReadSampleDataToBuffer(std::shared_ptr<Sample> sample
         ret = CheckReadSampleDataStopState(sample);
         FALSE_RETURN_V(ret == Status::OK, ret);
         size_t remaining = bufferSize - totalRead;
-        auto buffer = std::make_shared<Buffer>();
-        FALSE_RETURN_V_MSG_E(buffer != nullptr, Status::ERROR_NO_MEMORY, "Buffer allocation failed");
-        auto bufferMemory = buffer->WrapMemory(sample->data.get() + totalRead, remaining, 0);
-        FALSE_RETURN_V_MSG_E(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "Memory allocation failed");
-
         uint64_t currentPos = pos + static_cast<uint64_t>(totalRead);
-        ret = dataSource_->ReadAt(static_cast<int64_t>(currentPos), buffer, remaining);
-        auto memory = buffer->GetMemory();
-        FALSE_RETURN_V_MSG_E(memory != nullptr, Status::ERROR_UNKNOWN, "Memory is nullptr");
-        size_t readSize = std::min(memory->GetSize(), remaining);
+        size_t readSize = 0;
+        ret = readCache_->Read(currentPos, sample->data.get() + totalRead, remaining, readSize);
         MEDIA_LOG_D("Want:" PUBLIC_LOG_ZU ", Get:" PUBLIC_LOG_ZU ", offset:" PUBLIC_LOG_U64,
             remaining, readSize, currentPos);
         if (readSize > 0) {
@@ -481,7 +493,13 @@ Status MPEG4DemuxerPlugin::ReadSampleData(std::shared_ptr<Sample> sample, const 
         DumpAVPacketData(sample, sampleInfo.trackId, sampleInfo.view.pos);
         return Status::OK;
     }
-    sample->data.reset();
+    if (sample->dataPooled && sample->data != nullptr) {
+                Mpeg4SampleBufferPool::Recycle(sample->data.release(), sample->dataCapacity);
+                sample->dataPooled = false;
+                sample->dataCapacity = 0;
+            } else {
+                sample->data.reset();
+            }
     return ret;
 }
 
@@ -620,7 +638,13 @@ Status MPEG4DemuxerPlugin::ConvertSampleMemoryToAnnexb(uint32_t trackIndex,
         ret = TryConvertSampleToAnnexbToBuffer(mpeg4Sample, trackIndex, context);
     }
     if (ret == Status::OK && context.handled) {
+        if (mpeg4Sample->sample->dataPooled && mpeg4Sample->sample->data != nullptr) {
+            Mpeg4SampleBufferPool::Recycle(mpeg4Sample->sample->data.release(),
+                mpeg4Sample->sample->dataCapacity);
+        }
         mpeg4Sample->sample->data = std::move(directData);
+        mpeg4Sample->sample->dataPooled = false;
+        mpeg4Sample->sample->dataCapacity = 0;
         mpeg4Sample->sample->size = context.outputDataSize;
         mpeg4Sample->isAnnexb = true;
     } else if (ret == Status::OK) {

@@ -145,6 +145,7 @@ struct CommandOpt {
     bool paramsFeedback;
     bool enableQPMap = false;
     std::optional<int32_t> gopBMode;
+    std::optional<int32_t> openGopEn;
     bool enableROIByNb = false;
     std::optional<int32_t> maxInputBufferCount;
     std::optional<int32_t> insertXpsBeforeIdr;

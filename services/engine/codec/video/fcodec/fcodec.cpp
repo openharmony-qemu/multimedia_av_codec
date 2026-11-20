@@ -50,6 +50,7 @@ constexpr int32_t DEFAULT_IN_BUFFER_CNT = 4;
 constexpr int32_t DEFAULT_OUT_SURFACE_CNT = 4;
 constexpr int32_t DEFAULT_OUT_BUFFER_CNT = 3;
 constexpr int32_t DEFAULT_MIN_BUFFER_CNT = 2;
+constexpr int32_t DEFAULT_MAX_BUFFER_CNT = 10;
 constexpr uint32_t VIDEO_PIX_DEPTH_YUV = 3;
 constexpr int32_t VIDEO_MIN_BUFFER_SIZE = 1474560;
 constexpr int32_t VIDEO_MIN_SIZE = 2;
@@ -341,6 +342,14 @@ void FCodec::ConfigureThread(const Format &format)
                              "H264 decode order enable failed");
         AVCODEC_LOGI("H264 decode order enabled by %{public}d", decodeOrder);
     }
+    int32_t onlyIFrame = 0;
+    format.GetIntValue(FMTKey::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame);
+    if (codecName_ == AVCodecCodecName::VIDEO_DECODER_AVC_NAME && onlyIFrame != 0) {
+        avCodecContext_->skip_frame = AVDISCARD_NONINTRA;
+        CHECK_AND_RETURN_LOG(av_opt_set(avCodecContext_.get(), "output_decode_order", "1", AV_OPT_SEARCH_CHILDREN) == 0,
+                             "H264 output decode order enable failed");
+        AVCODEC_LOGI("H264 decode only i frame");
+    }
 }
 
 int32_t FCodec::ConfigureContext(const Format &format)
@@ -417,9 +426,9 @@ int32_t FCodec::Configure(const Format &format)
     for (auto &it : format.GetFormatMap()) {
         if (it.first == FMTKey::REQUIRED_OUT_BUFFER_CNT) {
             isOutBufSetted_ = true;
-            ConfigureDefaultVal(format, it.first, DEFAULT_MIN_BUFFER_CNT);
+            ConfigureDefaultVal(format, it.first, DEFAULT_MIN_BUFFER_CNT, DEFAULT_MAX_BUFFER_CNT);
         } else if (it.first == FMTKey::REQUIRED_IN_BUFFER_CNT) {
-            ConfigureDefaultVal(format, it.first, DEFAULT_MIN_BUFFER_CNT);
+            ConfigureDefaultVal(format, it.first, DEFAULT_MIN_BUFFER_CNT, DEFAULT_MAX_BUFFER_CNT);
         } else if (it.first == FMTKey::VIDEO_WIDTH) {
             ConfigureDefaultVal(format, it.first, VIDEO_MIN_SIZE, VIDEO_MAX_WIDTH_SIZE);
         } else if (it.first == FMTKey::VIDEO_HEIGHT) {
@@ -1094,11 +1103,13 @@ int32_t FCodec::AllocateBuffers()
         format_.PutIntValue(FMTKey::REQUIRED_OUT_BUFFER_CNT, DEFAULT_OUT_SURFACE_CNT);
     }
     int32_t val = -1;
-    CHECK_AND_RETURN_RET_LOG(format_.GetIntValue(FMTKey::REQUIRED_IN_BUFFER_CNT, val) && val >= DEFAULT_MIN_BUFFER_CNT,
-                             AVCS_ERR_INVALID_VAL, "Invalid input buffer cnt: %{public}d", val);
+    CHECK_AND_RETURN_RET_LOG(format_.GetIntValue(FMTKey::REQUIRED_IN_BUFFER_CNT, val) && val >= DEFAULT_MIN_BUFFER_CNT
+                             && val <= DEFAULT_MAX_BUFFER_CNT, AVCS_ERR_INVALID_VAL,
+                             "Invalid input buffer cnt: %{public}d", val);
     inputBufferCnt_ = static_cast<uint32_t>(val);
-    CHECK_AND_RETURN_RET_LOG(format_.GetIntValue(FMTKey::REQUIRED_OUT_BUFFER_CNT, val) && val >= DEFAULT_MIN_BUFFER_CNT,
-                             AVCS_ERR_INVALID_VAL, "Invalid output buffer cnt: %{public}d", val);
+    CHECK_AND_RETURN_RET_LOG(format_.GetIntValue(FMTKey::REQUIRED_OUT_BUFFER_CNT, val) && val >= DEFAULT_MIN_BUFFER_CNT
+                             && val <= DEFAULT_MAX_BUFFER_CNT, AVCS_ERR_INVALID_VAL,
+                             "Invalid output buffer cnt: %{public}d", val);
     outputBufferCnt_ = static_cast<uint32_t>(val);
     inputAvailQue_ = std::make_shared<BlockQueue<uint32_t>>("inputAvailQue", inputBufferCnt_);
     codecAvailQue_ = std::make_shared<BlockQueue<uint32_t>>("codecAvailQue", outputBufferCnt_);
@@ -1791,8 +1802,8 @@ int32_t FCodec::ReplaceOutputSurfaceWhenRunning(sptr<Surface> newSurface)
     int32_t outputBufferCnt = 0;
     CHECK_AND_RETURN_RET_LOG(
         format_.GetIntValue(FMTKey::REQUIRED_OUT_BUFFER_CNT, outputBufferCnt) &&
-        outputBufferCnt >= DEFAULT_MIN_BUFFER_CNT, AVCS_ERR_INVALID_VAL,
-        "Invalid output buffer cnt: %{public}d", outputBufferCnt);
+        outputBufferCnt >= DEFAULT_MIN_BUFFER_CNT && outputBufferCnt <= DEFAULT_MAX_BUFFER_CNT,
+        AVCS_ERR_INVALID_VAL, "Invalid output buffer cnt: %{public}d", outputBufferCnt);
     ret = SetQueueSize(newSurface, static_cast<uint32_t>(outputBufferCnt));
     if (ret != AVCS_ERR_OK) {
         UnRegisterListenerToSurface(newSurface);
