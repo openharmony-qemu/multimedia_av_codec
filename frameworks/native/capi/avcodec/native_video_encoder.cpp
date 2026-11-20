@@ -35,6 +35,9 @@
 #include "api_metrics_util.h"
 #include "preprocessor_encoder.h"
 #include "video_encoder_object.h"
+#ifdef EMULATOR_ENABLED
+#include "native_avcapability_utils.h"
+#endif
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "NativeVideoEncoder"};
@@ -63,6 +66,11 @@ struct OH_AVCodec *OH_VideoEncoder_CreateByMime(const char *mime)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoEncoder_CreateByMime", appEventReporter);
 
     std::shared_ptr<AVCodecVideoEncoder> videoEncoder = VideoEncoderFactory::CreateByMime(mime);
+#ifdef EMULATOR_ENABLED
+    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(mime, OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, nullptr, "Video encoder create by mime failed");
 
     struct VideoEncoderObject *object = new (std::nothrow) VideoEncoderObject(videoEncoder);
@@ -81,6 +89,11 @@ struct OH_AVCodec *OH_VideoEncoder_CreateByName(const char *name)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoEncoder_CreateByName", appEventReporter);
 
     std::shared_ptr<AVCodecVideoEncoder> videoEncoder = VideoEncoderFactory::CreateByName(name);
+#ifdef EMULATOR_ENABLED
+    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(name, OH_AVCODEC_TYPE_VIDEO_ENCODER, true)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, nullptr, "Video encoder create by name failed");
 
     struct VideoEncoderObject *object = new (std::nothrow) VideoEncoderObject(videoEncoder);

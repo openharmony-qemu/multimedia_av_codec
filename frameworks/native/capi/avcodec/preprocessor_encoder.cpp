@@ -27,6 +27,9 @@
 #include "preprocessor_format_utils.h"
 #include "statistics_event_reporter.h"
 #include "event_info_extented_key.h"
+#ifdef EMULATOR_ENABLED
+#include "native_avcapability_utils.h"
+#endif
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "PreprocessorEncoder"};
@@ -385,6 +388,11 @@ OH_AVErrCode PreprocessorEncoder::InitAsPrimary(const char *mime)
         "CallbackDispatcher create failed!");
 
     auto videoEncoder = VideoEncoderFactory::CreateByMime(mime_);
+#ifdef EMULATOR_ENABLED
+    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(mime_.c_str(), OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, AV_ERR_NO_MEMORY, "VideoEncoder create failed!");
 
     videoEncoderObject_ = std::make_shared<VideoEncoderObject>(videoEncoder);
@@ -413,6 +421,11 @@ OH_AVErrCode PreprocessorEncoder::InitAsSecondary(PreprocessorEncoder *primary)
         "CallbackDispatcher create failed!");
 
     auto videoEncoder = VideoEncoderFactory::CreateByMime(mime_);
+#ifdef EMULATOR_ENABLED
+    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(mime_.c_str(), OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, AV_ERR_NO_MEMORY, "VideoEncoder create failed!");
 
     videoEncoderObject_ = std::make_shared<VideoEncoderObject>(videoEncoder);
