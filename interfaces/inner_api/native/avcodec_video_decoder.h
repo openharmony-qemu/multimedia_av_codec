@@ -376,6 +376,7 @@ public:
     virtual int32_t SetReclaimCallback(const std::function<void()> &callback)
     {
         (void)callback;
+        return AVCODEC_ERROR_EXTEND_START;
     }
 
     /**
