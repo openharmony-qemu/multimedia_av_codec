@@ -38,7 +38,6 @@ constexpr int32_t RESO_480P_THRESHOLD = 665760;
 constexpr int32_t RESO_720P_THRESHOLD = 1497600;
 constexpr int32_t BITRATE_300K_THRESHOLD = 300000;
 constexpr int32_t BITRATE_480K_THRESHOLD = 480000;
-constexpr int32_t UID_EXTERNAL_HW_DECODER_SERVICE = 1013;
 } // namespace
 
 namespace OHOS {
@@ -178,9 +177,6 @@ int32_t AVCodecServer::SetCodecPerformanceWithPid(pid_t pid, CodecPerformanceLev
 int32_t AVCodecServer::NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
 {
 #ifdef SUPPORT_CODEC
-    auto uid = IPCSkeleton::GetCallingUid();
-    CHECK_AND_RETURN_RET_LOG(uid == UID_EXTERNAL_HW_DECODER_SERVICE, AVCS_ERR_INVALID_OPERATION,
-        "Permission denied uid:%{public}d, only external hw decoder service allowed", uid);
     size_t pidCount = instances.pids.size();
     CHECK_AND_RETURN_RET_LOG(pidCount == instances.bundleNames.size() &&
         pidCount == instances.appIndexes.size() && pidCount == instances.instanceCounts.size(),

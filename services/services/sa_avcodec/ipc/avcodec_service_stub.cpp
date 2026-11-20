@@ -24,6 +24,7 @@
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "AVCodecServiceStub"};
+constexpr int32_t UID_EXTERNAL_HW_DECODER_SERVICE = 1013; // 1013 external hw decoder service uid
 
 bool IsIpcAllowedStatisticsEvent(OHOS::MediaAVCodec::StatisticsEventType type)
 {
@@ -372,6 +373,9 @@ int32_t AVCodecServiceStub::OnInit(MessageParcel &data, MessageParcel &reply)
 
 int32_t AVCodecServiceStub::OnNotifyExternalHDecInstances(MessageParcel &data, MessageParcel &reply)
 {
+    auto uid = IPCSkeleton::GetCallingUid();
+    CHECK_AND_RETURN_RET_LOG(uid == UID_EXTERNAL_HW_DECODER_SERVICE, AVCS_ERR_INVALID_OPERATION,
+        "Permission denied uid:%{public}d, only external hw decoder service allowed", uid);
     ExternalHDecInstances instances;
     instances.triggerPid = static_cast<pid_t>(data.ReadInt32());
     CHECK_AND_RETURN_RET_LOG(data.ReadInt32Vector(&instances.pids), AVCS_ERR_IPC_GET_SUB_SYSTEM_ABILITY_FAILED,
