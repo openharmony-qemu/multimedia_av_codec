@@ -498,7 +498,6 @@ int32_t CodecServiceStub::SetLowPowerPlayerMode(bool isLpp)
 
 int32_t CodecServiceStub::QueueInputBuffer(uint32_t index, AVCodecBufferInfo info, AVCodecBufferFlag flag)
 {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->QueueInputBuffer(index, info, flag);
@@ -536,7 +535,6 @@ int32_t CodecServiceStub::ReleaseOutputBuffer(uint32_t index, bool render)
 
 int32_t CodecServiceStub::RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs)
 {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Instance is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
     return codecServer_->RenderOutputBufferAtTime(index, renderTimestampNs);
@@ -820,6 +818,7 @@ int32_t CodecServiceStub::SetLowPowerPlayerMode(MessageParcel &data, MessageParc
 
 int32_t CodecServiceStub::QueueInputBuffer(MessageParcel &data, MessageParcel &reply)
 {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec listener is nullptr");
     uint32_t index = data.ReadUint32();
     AVCodecBufferInfo info;
@@ -860,7 +859,7 @@ int32_t CodecServiceStub::ReleaseOutputBuffer(MessageParcel &data, MessageParcel
 int32_t CodecServiceStub::RenderOutputBufferAtTime(MessageParcel &data, MessageParcel &reply)
 {
     AVCODEC_FUNC_TRACE_WITH_TAG_SERVER;
-
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     uint32_t index = data.ReadUint32();
     int64_t renderTimestampNs = data.ReadInt64();
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listener_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec listener is nullptr");
