@@ -1499,6 +1499,11 @@ void FCodec::FramePostProcess(std::shared_ptr<FBuffer> &frameBuffer, uint32_t in
         if (sInfo_.surface) {
             outAVBuffer4Surface_[index]->pts_ = frameBuffer->avBuffer_->pts_;
             outAVBuffer4Surface_[index]->flag_ = frameBuffer->avBuffer_->flag_;
+            auto hasBuffer = ret != AVERROR_EOF &&
+                             (frameBuffer->avBuffer_->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0 &&
+                             frameBuffer->avBuffer_->memory_ != nullptr &&
+                             frameBuffer->avBuffer_->memory_->GetSize() > 0;
+            outAVBuffer4Surface_[index]->memory_ = hasBuffer ? frameBuffer->avBuffer_->memory_ : nullptr;
         }
         if (ret == AVERROR_EOF) {
             std::unique_lock<std::mutex> sLock(syncMutex_);

@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -79,6 +80,7 @@ public:
     int32_t QueueInputBuffer(uint32_t index) override;
     int32_t QueueInputParameter(uint32_t index) override;
     int32_t GetOutputFormat(Format &format) override;
+    int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer) override;
     int32_t ReleaseOutputBuffer(uint32_t index, bool render) override;
     int32_t RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs) override;
     int32_t SetParameter(const Format &format) override;
@@ -199,6 +201,23 @@ private:
     bool isLocalReleaseMode_ = false;
     std::shared_ptr<TaskThread> releaseBufferTask_{nullptr};
     void HandleOutputBufferAvailability(uint32_t index, std::shared_ptr<AVBuffer> buffer);
+    void InitDecodedOutputPublishing();
+    void InvalidateDecodedOutputs(bool closePublication, bool clearBindings);
+    static std::shared_ptr<AVBuffer> CreateDecodedSnapshot(const std::shared_ptr<AVBuffer> &attributes,
+        const sptr<SurfaceBuffer> &surface);
+    sptr<SurfaceBuffer> ResolveDecodedSurface(const std::shared_ptr<AVBuffer> &buffer, uint64_t generation);
+    void CacheDecodedOutput(uint32_t index, const std::shared_ptr<AVBuffer> &buffer,
+        const sptr<SurfaceBuffer> &surface, uint64_t generation);
+    struct DecodedSurfaceBinding {
+        std::weak_ptr<AVBuffer> source;
+        sptr<SurfaceBuffer> surface;
+    };
+    std::mutex decodedOutputMutex_;
+    std::unordered_map<uint64_t, DecodedSurfaceBinding> decodedSurfaceBindings_;
+    // A null value denotes a published output with no exportable image.
+    std::unordered_map<uint32_t, std::shared_ptr<AVBuffer>> decodedOutputFrames_;
+    uint64_t decodedOutputGeneration_ = 0;
+    bool decodedOutputPublishing_ = false;
     void ReleaseBuffer();
 
     // post processing, video decoder and surface mode only

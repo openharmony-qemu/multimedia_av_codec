@@ -18,7 +18,9 @@
 
 #include <functional>
 #include "avcodec_common.h"
+#include "avcodec_errors.h"
 #include "avcodec_info.h"
+#include "buffer/avbuffer.h"
 #include "buffer/avsharedmemory.h"
 #include "meta/format.h"
 #include "surface.h"
@@ -374,6 +376,20 @@ public:
     virtual int32_t SetReclaimCallback(const std::function<void()> &callback)
     {
         (void)callback;
+    }
+
+    /**
+     * Gets an outstanding decoded SurfaceBuffer.
+     * Does not render, return the index, or transfer Surface queue ownership.
+     * DRM, protected memory and post-processing mode are unsupported.
+     * An outstanding output without an exportable image returns UNSUPPORT and nullptr.
+     * Retrieve all required frames before releasing the decoder.
+     * On failure buffer is reset. index must belong to the current output lifecycle.
+     */
+    virtual int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+    {
+        (void)index;
+        buffer.reset();
         return AVCODEC_ERROR_EXTEND_START;
     }
 };

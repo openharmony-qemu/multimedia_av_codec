@@ -470,6 +470,14 @@ int32_t CodecClient::SetDecryptConfig(const sptr<DrmStandard::IMediaKeySessionSe
 }
 #endif
 
+int32_t CodecClient::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+{
+    buffer.reset();
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecProxy_ != nullptr, AVCS_ERR_NO_MEMORY, "Server not exist");
+    return codecProxy_->GetDecodedBuffer(index, buffer);
+}
+
 int32_t CodecClient::ReleaseOutputBuffer(uint32_t index, bool render)
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);

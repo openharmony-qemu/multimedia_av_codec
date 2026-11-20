@@ -67,6 +67,7 @@ enum class CodecServiceInterfaceCode {
     NOTIFY_RESUME,
     NOTIFY_SET_CODEC_PERFORMANCE,
     SET_RECLAIM,
+    GET_DECODED_BUFFER,
 };
 
 enum class AVCodecListServiceInterfaceCode {

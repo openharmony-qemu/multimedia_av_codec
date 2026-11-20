@@ -77,6 +77,7 @@ void ResetCallerId(OHOS::Media::Meta &meta, const std::string &tag, T value)
 
 const std::map<CodecServiceInterfaceCode, std::string> CODEC_FUNC_NAME = {
     {CodecServiceInterfaceCode::QUEUE_INPUT_BUFFER, "QueueInputBuffer"},
+    {CodecServiceInterfaceCode::GET_DECODED_BUFFER, "GetDecodedBuffer"},
     {CodecServiceInterfaceCode::RELEASE_OUTPUT_BUFFER, "ReleaseOutputBuffer"},
     {CodecServiceInterfaceCode::RENDER_OUTPUT_BUFFER_AT_TIME, "RenderOutputBufferAtTime"},
     {CodecServiceInterfaceCode::INIT, "Init"},
@@ -171,6 +172,7 @@ int32_t CodecServiceStub::InitStub(int32_t instanceId)
     recFuncs_[CodecServiceInterfaceCode::GET_CHANNEL_ID] = &CodecServiceStub::GetChannelId;
     recFuncs_[CodecServiceInterfaceCode::NOTIFY_EOS] = &CodecServiceStub::NotifyEos;
     recFuncs_[CodecServiceInterfaceCode::QUEUE_INPUT_BUFFER] = &CodecServiceStub::QueueInputBuffer;
+    recFuncs_[CodecServiceInterfaceCode::GET_DECODED_BUFFER] = &CodecServiceStub::GetDecodedBuffer;
     recFuncs_[CodecServiceInterfaceCode::RELEASE_OUTPUT_BUFFER] = &CodecServiceStub::ReleaseOutputBuffer;
     recFuncs_[CodecServiceInterfaceCode::RENDER_OUTPUT_BUFFER_AT_TIME] = &CodecServiceStub::RenderOutputBufferAtTime;
     recFuncs_[CodecServiceInterfaceCode::CREATE_INPUT_SURFACE] = &CodecServiceStub::CreateInputSurface;
@@ -525,6 +527,16 @@ int32_t CodecServiceStub::GetOutputFormat(Format &format)
     return codecServer_->GetOutputFormat(format);
 }
 
+int32_t CodecServiceStub::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+{
+    buffer.reset();
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(IPCSkeleton::GetCallingUid() == UID_MEDIA_SERVICE,
+        AVCS_ERR_INVALID_OPERATION, "Not allowed to call GetDecodedBuffer");
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecServer_ != nullptr, AVCS_ERR_NO_MEMORY, "Codec server is nullptr");
+    return codecServer_->GetDecodedBuffer(index, buffer);
+}
+
 int32_t CodecServiceStub::ReleaseOutputBuffer(uint32_t index, bool render)
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -843,6 +855,27 @@ int32_t CodecServiceStub::GetOutputFormat(MessageParcel &data, MessageParcel &re
     Format format;
     (void)GetOutputFormat(format);
     (void)AVCodecParcel::Marshalling(reply, format);
+    return AVCS_ERR_OK;
+}
+
+int32_t CodecServiceStub::GetDecodedBuffer(MessageParcel &data, MessageParcel &reply)
+{
+    const auto uid = IPCSkeleton::GetCallingUid();
+    if (uid != UID_MEDIA_SERVICE) {
+        AVCODEC_LOGE_WITH_TAG("Not allowed to call GetDecodedBuffer");
+        CHECK_AND_RETURN_RET_LOG_WITH_TAG(reply.WriteInt32(AVCS_ERR_INVALID_OPERATION),
+            AVCS_ERR_INVALID_OPERATION, "Write permission error failed");
+        return AVCS_ERR_OK;
+    }
+    uint32_t index = 0;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(data.ReadUint32(index), AVCS_ERR_INVALID_OPERATION, "Read index failed");
+    std::shared_ptr<AVBuffer> buffer;
+    int32_t ret = GetDecodedBuffer(index, buffer);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(reply.WriteInt32(ret), AVCS_ERR_INVALID_OPERATION, "Write result failed");
+    if (ret == AVCS_ERR_OK) {
+        CHECK_AND_RETURN_RET_LOG_WITH_TAG(buffer != nullptr && buffer->WriteToMessageParcel(reply),
+            AVCS_ERR_INVALID_OPERATION, "Write decoded buffer failed");
+    }
     return AVCS_ERR_OK;
 }
 

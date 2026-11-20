@@ -204,6 +204,14 @@ int32_t AVCodecVideoDecoderImpl::GetOutputFormat(Format &format)
     return codecClient_->GetOutputFormat(format);
 }
 
+int32_t AVCodecVideoDecoderImpl::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+{
+    buffer.reset();
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION,
+        "Codec service is nullptr");
+    return codecClient_->GetDecodedBuffer(index, buffer);
+}
+
 int32_t AVCodecVideoDecoderImpl::ReleaseOutputBuffer(uint32_t index, bool render)
 {
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");

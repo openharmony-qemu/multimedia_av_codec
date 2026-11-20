@@ -147,6 +147,12 @@ private:
     void GetSurfaceCfgFromFmt(const Format &format);
     void ConfigureFormatHdr(const Format &format);
 
+    // Used only by the decode task between FillFrameBuffer and FramePostProcess.
+    struct WrittenSurfaceFrame {
+        sptr<SurfaceBuffer> surface = nullptr;
+        int64_t pts = 0;
+    };
+    WrittenSurfaceFrame pendingWrittenFrame_;
     int32_t inputBufferCnt_ = 0;
     uint8_t *scaleData_[AV_NUM_DATA_POINTERS] = {nullptr};
     int32_t scaleLineSize_[AV_NUM_DATA_POINTERS] = {0};
