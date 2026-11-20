@@ -1340,17 +1340,15 @@ void CodecServer::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffe
         sfdManager_->OnInputBufferAvailable(index, buffer);
     }
     if (drmDecryptor_ != nullptr) {
-        bool bufExist = false;
         std::shared_ptr<AVBuffer> drmInBuf;
         {
             std::lock_guard<std::mutex> bufLock(decryptVideoBufsMutex_);
             auto it = decryptVideoBufs_.find(index);
             if (it != decryptVideoBufs_.end()) {
-                bufExist = true;
                 drmInBuf = it->second.inBuf;
             }
         }
-        if (bufExist) {
+        if (drmInBuf != nullptr) {
             videoCb_->OnInputBufferAvailable(index, drmInBuf);
             return;
         }
