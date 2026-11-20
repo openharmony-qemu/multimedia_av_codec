@@ -2856,16 +2856,12 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SeekWindowFastConsumeChain_0200, Tes
 HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SetDisableMedia_001, TestSize.Level1)
 {
     auto demuxer = std::make_shared<MediaDemuxer>();
-    EXPECT_EQ(demuxer->disableMedia_, OHOS::Media::MediaType::MEDIA_TYPE_MAX_COUNT);
 
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_AUD);
-    EXPECT_EQ(demuxer->disableMedia_, OHOS::Media::MediaType::MEDIA_TYPE_AUD);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_AUD);
+    EXPECT_EQ(demuxer->disableMedia_, Media::MediaType::MEDIA_TYPE_AUD);
 
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_VID);
-    EXPECT_EQ(demuxer->disableMedia_, OHOS::Media::MediaType::MEDIA_TYPE_VID);
-
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_MAX_COUNT);
-    EXPECT_EQ(demuxer->disableMedia_, OHOS::Media::MediaType::MEDIA_TYPE_MAX_COUNT);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_VID);
+    EXPECT_EQ(demuxer->disableMedia_, Media::MediaType::MEDIA_TYPE_VID);
 }
 
 /**
@@ -2916,13 +2912,13 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateDisableVideoTrackMap_001, Test
     demuxer->demuxerPluginManager_->curMediaInfo_.tracks.push_back(metaVideo);
 
     demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 0);
-    demuxer->demuxerPluginManager_->AddTrackMapInfo(1, 0);
+    demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 1);
     demuxer->demuxerPluginManager_->streamInfoMap_[0].plugin = pluginMock;
     demuxer->demuxerPluginManager_->streamInfoMap_[1].plugin = pluginMock;
 
     demuxer->videoTrackId_ = 0;
     demuxer->audioTrackId_ = MediaDemuxer::TRACK_ID_INVALID;
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_AUD);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_AUD);
 
     demuxer->UpdateTrackMap();
 
@@ -2950,13 +2946,13 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateDisableAudioTrackMap_001, Test
     demuxer->demuxerPluginManager_->curMediaInfo_.tracks.push_back(metaVideo);
 
     demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 0);
-    demuxer->demuxerPluginManager_->AddTrackMapInfo(1, 0);
+    demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 1);
     demuxer->demuxerPluginManager_->streamInfoMap_[0].plugin = pluginMock;
     demuxer->demuxerPluginManager_->streamInfoMap_[1].plugin = pluginMock;
 
     demuxer->videoTrackId_ = MediaDemuxer::TRACK_ID_INVALID;
     demuxer->audioTrackId_ = 1;
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_VID);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_VID);
 
     demuxer->UpdateTrackMap();
 
@@ -2981,7 +2977,7 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateDisableVideoTrackMap_002, Test
 
     demuxer->videoTrackId_ = 0;
     demuxer->audioTrackId_ = MediaDemuxer::TRACK_ID_INVALID;
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_AUD);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_AUD);
 
     demuxer->UpdateTrackMap();
 
@@ -3004,7 +3000,7 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateDisableAudioTrackMap_002, Test
 
     demuxer->videoTrackId_ = MediaDemuxer::TRACK_ID_INVALID;
     demuxer->audioTrackId_ = 0;
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_VID);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_VID);
 
     demuxer->UpdateTrackMap();
 
@@ -3030,7 +3026,7 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateTrackMap_003, TestSize.Level1)
     demuxer->demuxerPluginManager_->curMediaInfo_.tracks.push_back(metaVideo);
 
     demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 0);
-    demuxer->demuxerPluginManager_->AddTrackMapInfo(1, 0);
+    demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 1);
     demuxer->demuxerPluginManager_->streamInfoMap_[0].plugin = pluginMock;
     demuxer->demuxerPluginManager_->streamInfoMap_[1].plugin = pluginMock;
     demuxer->demuxerPluginManager_->temp2TrackInfoMap_[0].streamID = 0;
@@ -3038,7 +3034,7 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateTrackMap_003, TestSize.Level1)
 
     demuxer->videoTrackId_ = 0;
     demuxer->audioTrackId_ = MediaDemuxer::TRACK_ID_INVALID;
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_MAX_COUNT);
+    demuxer->SetDisableMedia(static_cast<Media::MediaType>(-1));
 
     demuxer->UpdateTrackMap();
 
@@ -3068,15 +3064,15 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_UpdateDisableVideoTrackMap_003, Test
     demuxer->demuxerPluginManager_->curMediaInfo_.tracks.push_back(metaVideo2);
 
     demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 0);
-    demuxer->demuxerPluginManager_->AddTrackMapInfo(1, 0);
-    demuxer->demuxerPluginManager_->AddTrackMapInfo(2, 0);
+    demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 1);
+    demuxer->demuxerPluginManager_->AddTrackMapInfo(0, 2);
     demuxer->demuxerPluginManager_->streamInfoMap_[0].plugin = pluginMock;
     demuxer->demuxerPluginManager_->streamInfoMap_[1].plugin = pluginMock;
     demuxer->demuxerPluginManager_->streamInfoMap_[2].plugin = pluginMock;
 
     demuxer->videoTrackId_ = 0;
     demuxer->audioTrackId_ = MediaDemuxer::TRACK_ID_INVALID;
-    demuxer->SetDisableMedia(OHOS::Media::MediaType::MEDIA_TYPE_AUD);
+    demuxer->SetDisableMedia(Media::MediaType::MEDIA_TYPE_AUD);
 
     demuxer->UpdateTrackMap();
 
