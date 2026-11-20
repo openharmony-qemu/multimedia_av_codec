@@ -721,21 +721,22 @@ void MuxerFilter::SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMeta
     mediaMuxer_->SetSitTrackMebxMetaKeyName(sitTrackMebxMetaKeyName);
 }
 
-void MuxerFilter::AddTimedMetaTrackAndWriteFixedData(int32_t timedMetaTrackIndex,
-    const std::shared_ptr<Meta>& trackDesc, const std::shared_ptr<AVBuffer>& buffer)
+void MuxerFilter::AddTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<Meta>& trackDesc)
 {
     FALSE_RETURN_MSG(mediaMuxer_ != nullptr, "mediaMuxer_ is nullptr");
     FALSE_RETURN_MSG(trackDesc != nullptr, "trackDesc is nullptr");
     FALSE_RETURN_MSG(timedMetaTrackIndex >= 0, "timedMetaTrackIndex is invalid");
-    FALSE_RETURN_MSG(buffer != nullptr, "buffer is nullptr");
-
     // add timed meta track
-    Status ret = mediaMuxer_->AddTrack(timedMetaTrackIndex, trackDesc);
-    FALSE_RETURN_MSG(ret == Status::OK, "AddTrack failed");
+    mediaMuxer_->AddTrack(timedMetaTrackIndex, trackDesc);
+}
 
+void MuxerFilter::WriteFixedDataToTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<AVBuffer>& buffer)
+{
+    FALSE_RETURN_MSG(mediaMuxer_ != nullptr, "mediaMuxer_ is nullptr");
+    FALSE_RETURN_MSG(timedMetaTrackIndex >= 0, "timedMetaTrackIndex is invalid");
+    FALSE_RETURN_MSG(buffer != nullptr, "buffer is nullptr");
     // write fixed sample
-    ret = mediaMuxer_->WriteSample(timedMetaTrackIndex, buffer);
-    MEDIA_LOG_I("WriteSample meta track, ret=%{public}d", static_cast<int32_t>(ret));
+    mediaMuxer_->WriteSample(timedMetaTrackIndex, buffer);
 }
 } // namespace Pipeline
 } // namespace MEDIA
