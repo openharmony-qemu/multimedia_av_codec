@@ -18,7 +18,9 @@
 
 #include "av_codec_service_ipc_interface_code.h"
 #include "avcodec_common.h"
+#include "avcodec_errors.h"
 #include "avcodec_info.h"
+#include "buffer/avbuffer.h"
 #include "buffer/avsharedmemory.h"
 #include "ipc_types.h"
 #include "iremote_broker.h"
@@ -68,6 +70,12 @@ public:
     virtual int32_t NotifyMemoryExchange(const bool exchangeFlag) = 0;
 
     virtual int32_t DestroyStub() = 0;
+    virtual int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+    {
+        (void)index;
+        buffer.reset();
+        return AVCODEC_ERROR_EXTEND_START;
+    }
     DECLARE_INTERFACE_DESCRIPTOR(u"IStandardCodecService");
 };
 } // namespace MediaAVCodec
