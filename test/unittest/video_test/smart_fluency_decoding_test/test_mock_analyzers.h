@@ -27,6 +27,8 @@
 void SetTestVideoInfoGlobals(uint32_t width, uint32_t height);
 void SetTestStreamAuxInfoGlobals(const StreamAuxInfo& info);
 void ResetTestMvGlobals();
+// Simulate an analyzer library built before the ShouldDropFrame symbol existed.
+void SetTestSuppressShouldDropSymbol(bool suppress);
 
 namespace OHOS {
 namespace MediaAVCodec {
@@ -34,7 +36,8 @@ namespace SFD {
 
 class MockNaluAnalyzer : public INaluAnalyzer {
 public:
-    explicit MockNaluAnalyzer(SFDCodecType codecType) : codecType_(codecType) {}
+    explicit MockNaluAnalyzer(SFDCodecType codecType, bool supportsShouldDrop = true)
+        : codecType_(codecType), supportsShouldDrop_(supportsShouldDrop) {}
     void SetAuxInfoCallback(OnStreamAuxInfoParsed callback) override { callback_ = callback; }
     bool IsNonReferenceFrame(const std::shared_ptr<AVBuffer>& inputBuffer) override
     {
@@ -56,6 +59,32 @@ public:
         uint8_t nalRefIdc = (naluHeader >> 5) & 0x03;
         return nalRefIdc == 0;
     }
+
+    bool ShouldDropFrame(const std::shared_ptr<AVBuffer>& inputBuffer) override
+    {
+        if (!inputBuffer || !inputBuffer->memory_) {
+            return false;
+        }
+        const uint8_t* addr = inputBuffer->memory_->GetAddr();
+        uint32_t size = static_cast<uint32_t>(inputBuffer->memory_->GetSize());
+        constexpr uint8_t startCode[] = {0x00, 0x00, 0x00, 0x01};
+        constexpr size_t startCodeLength = sizeof(startCode);
+        constexpr size_t minNaluSize = startCodeLength + 1;
+        if (addr == nullptr || size < minNaluSize) {
+            return false;
+        }
+        if (std::memcmp(addr, startCode, startCodeLength) != 0) {
+            return false;
+        }
+        // Mock: H.264 IDR (nal_unit_type 5) is kept, everything else is dropped.
+        return (addr[startCodeLength] & 0x1F) != 5;
+    }
+    
+    bool IsShouldDropSupported() const override
+    {
+        return supportsShouldDrop_;
+    }
+
     // Test hook: directly invoke the stored callback to simulate SO library trigger.
     void InvokeAuxInfoCallback(const StreamAuxInfo& info)
     {
@@ -65,6 +94,7 @@ public:
     }
 private:
     SFDCodecType codecType_;
+    bool supportsShouldDrop_{true};
     OnStreamAuxInfoParsed callback_{nullptr};
 };
 

@@ -37,7 +37,7 @@ class SmartFluencyDecodingManager : public AVCodecDfxComponent {
 public:
     SmartFluencyDecodingManager(const std::string& codecMime, AVCodecType codecType);
     static bool IsCodecSupported(const std::string& codecMime, AVCodecType codecType, bool isSecure = false);
-    void Configure(const Media::Format& format);
+    void Configure(const Media::Format& format, bool isConfigureCall = true);
     void SetCallbacks(SmartFluencyDecoding::AsyncDropInputCallback inputCb,
                       SmartFluencyDecoding::AsyncDropOutputCallback outputCb);
     void CleanResources();
@@ -52,7 +52,7 @@ public:
 
 private:
     // Requires exclusive ownership of sfdMutex_.
-    void ConfigureLocked(const Media::Format& format);
+    void ConfigureLocked(const Media::Format& format, bool isConfigureCall);
     void CacheCsdData(uint32_t index);
     void ExtractCsdData(const std::shared_ptr<AVBuffer>& buffer);
 #ifdef SFD_DEBUG

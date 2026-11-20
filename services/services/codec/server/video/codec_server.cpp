@@ -242,6 +242,8 @@ int32_t CodecServer::Configure(const Format &format)
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Configure codec scenario failed");
 
     UpdateConfiguredFramerate(format);
+    ret = CheckOnlyIFrameConfig(config);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Check only-i-frame config failed");
     ConfigureSfdManager(config);
     if (codecType_ == AVCODEC_TYPE_VIDEO_ENCODER) {
         UpdateCodecParamsFromFormat(format);
@@ -311,11 +313,25 @@ void CodecServer::UpdateCodecParamsFromFormat(const Format &format)
     UpdateInstanceInfo(codecWidth_, codecHeight_, codecBitrate_, oldcodecLowpower_);
 }
 
+int32_t CodecServer::CheckOnlyIFrameConfig(const Format &config)
+{
+    int32_t onlyIFrame = 0;
+    if (!config.GetIntValue(Media::Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) || onlyIFrame == 0) {
+        return AVCS_ERR_OK;
+    }
+    std::string tmpName = codecName_;
+    transform(tmpName.begin(), tmpName.end(), tmpName.begin(), ::tolower);
+    bool isSecure = tmpName.find(".secure") != std::string::npos;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!isSecure, AVCS_ERR_INVALID_VAL,
+        "Secure decoder does not support VIDEO_DECODER_ONLY_I_FRAME");
+    return AVCS_ERR_OK;
+}
+
 void CodecServer::ConfigureSfdManager(Format &config)
 {
     InitSfdManager();
     if (sfdManager_) {
-        sfdManager_->Configure(config);
+        sfdManager_->Configure(config, true);
         sfdManager_->EnableMVOutput(config);
         if (sfdManager_->ShouldReportDfx()) {
             OnInstanceAdvancedFeatureEvent("SmartFluencyDecoding", nullptr);
@@ -1090,7 +1106,7 @@ int32_t CodecServer::SetParameter(const Format &format)
 
     if (sfdManager_) {
         bool wasReportable = sfdManager_->ShouldReportDfx();
-        sfdManager_->Configure(format);
+        sfdManager_->Configure(format, false);
         bool isReportable = sfdManager_->ShouldReportDfx();
         if (!wasReportable && isReportable) {
             OnInstanceAdvancedFeatureEvent("SmartFluencyDecoding", nullptr);

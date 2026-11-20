@@ -1591,6 +1591,22 @@ extern const char *OH_MD_KEY_VIDEO_ENCODER_REPEAT_HEADER_BEFORE_SYNC_FRAMES;
 extern const char *OH_MD_KEY_VIDEO_SET_DMABUF_NAME_SUFFIX;
 
 /**
+ * @brief Configures the key for decoding only I-frames. Value type: int32_t (0 or 1)
+ * - **1**: The video decoder decodes only I frames.
+ * - **0** (default value): The video decoder decodes all frames.
+ * This key is an optional parameter for video decoding and applies only to video decoders.
+ *
+ * Returns {@link AV_ERR_INVALID_VAL} if the key is configured on an unsupported platform.
+ * R&D engineers are advised to reconfigure decoding parameters.
+ * Or use {@link OH_AVCapability_IsFeatureSupported} first.
+ * Query the {@link OH_AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME} and configure the decoder,
+ * This key takes effect only in the {@link OH_VideoDecoder_Configure} configuration.
+ * Phase.
+ * @since 26.1.0
+ */
+extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
+
+/**
  * @brief Media type.
  * @syscap SystemCapability.Multimedia.Media.CodecBase
  * @since 9

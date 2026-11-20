@@ -342,6 +342,14 @@ void FCodec::ConfigureThread(const Format &format)
                              "H264 decode order enable failed");
         AVCODEC_LOGI("H264 decode order enabled by %{public}d", decodeOrder);
     }
+    int32_t onlyIFrame = 0;
+    format.GetIntValue(FMTKey::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame);
+    if (codecName_ == AVCodecCodecName::VIDEO_DECODER_AVC_NAME && onlyIFrame != 0) {
+        avCodecContext_->skip_frame = AVDISCARD_NONINTRA;
+        CHECK_AND_RETURN_LOG(av_opt_set(avCodecContext_.get(), "output_decode_order", "1", AV_OPT_SEARCH_CHILDREN) == 0,
+                             "H264 output decode order enable failed");
+        AVCODEC_LOGI("H264 decode only i frame");
+    }
 }
 
 int32_t FCodec::ConfigureContext(const Format &format)

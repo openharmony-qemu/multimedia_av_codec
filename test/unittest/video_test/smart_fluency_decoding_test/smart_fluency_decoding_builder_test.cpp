@@ -64,7 +64,7 @@ HWTEST_F(SFDBuilderTest, Build_WithFormat_002, TestSize.Level1)
         static_cast<int32_t>(Plugins::FrameRetentionMode::UNIFORM));
     format.PutDoubleValue(Tag::VIDEO_DECODER_FRAME_RETENTION_RATIO, 0.8); // 0.8: retention ratio
 
-    builder.SetCodecMime("video/avc").SetFromFormat(format);
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     EXPECT_NE(sfd, nullptr);
 }
@@ -96,7 +96,7 @@ HWTEST_F(SFDBuilderTest, Build_InvalidRetentionMode_004, TestSize.Level1)
     format.PutStringValue(Tag::MIME_TYPE, "video/hevc");
     format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, -99); // -99: invalid mode
 
-    builder.SetCodecMime("video/hevc").SetFromFormat(format);
+    builder.SetCodecMime("video/hevc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     EXPECT_EQ(sfd, nullptr);
 }
@@ -118,7 +118,7 @@ HWTEST_F(SFDBuilderTest, SetFromFormat_Comprehensive_006, TestSize.Level1)
     format.PutDoubleValue(Tag::VIDEO_DECODER_FRAME_RETENTION_RATIO, 0.75); // 0.75: retention ratio
     format.PutDoubleValue(Tag::VIDEO_DECODER_SPEED, 1.5); // 1.5: playback speed
 
-    auto& ref = builder.SetCodecMime("video/avc").SetFromFormat(format);
+    auto& ref = builder.SetCodecMime("video/avc").SetFromFormat(format, true);
     EXPECT_EQ(&ref, &builder);
 
     auto sfd = builder.Build();
@@ -140,7 +140,7 @@ HWTEST_F(SFDBuilderTest, Build_FullMode_009, TestSize.Level1)
     format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE,
         static_cast<int32_t>(Plugins::FrameRetentionMode::FULL));
 
-    builder.SetCodecMime("video/hevc").SetFromFormat(format);
+    builder.SetCodecMime("video/hevc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     EXPECT_NE(sfd, nullptr);
 }
@@ -160,7 +160,7 @@ HWTEST_F(SFDBuilderTest, Build_AdaptiveMode_010, TestSize.Level1)
     format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE,
         static_cast<int32_t>(Plugins::FrameRetentionMode::ADAPTIVE));
 
-    builder.SetCodecMime("video/avc").SetFromFormat(format);
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     EXPECT_NE(sfd, nullptr);
 }
@@ -181,7 +181,7 @@ HWTEST_F(SFDBuilderTest, Build_InvalidRetentionRatio_011, TestSize.Level1)
         static_cast<int32_t>(Plugins::FrameRetentionMode::UNIFORM));
     format.PutDoubleValue(Tag::VIDEO_DECODER_FRAME_RETENTION_RATIO, -0.5); // -0.5: invalid ratio
 
-    builder.SetCodecMime("video/avc").SetFromFormat(format);
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     // Negative ratio is invalid, should fallback to UNIFORM_DEFAULT
     EXPECT_NE(sfd, nullptr);
@@ -213,7 +213,7 @@ HWTEST_F(SFDBuilderTest, Build_VvcCodec_013, TestSize.Level1)
     format.PutStringValue(Tag::MIME_TYPE, "video/vvc");
     format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, 0);
 
-    builder.SetCodecMime("video/vvc").SetFromFormat(format);
+    builder.SetCodecMime("video/vvc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     EXPECT_NE(sfd, nullptr);
 }
@@ -231,7 +231,7 @@ HWTEST_F(SFDBuilderTest, Build_UnknownMime_014, TestSize.Level1)
     format.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
     format.PutStringValue(Tag::MIME_TYPE, "video/vp9");
 
-    builder.SetCodecMime("video/vp9").SetFromFormat(format);
+    builder.SetCodecMime("video/vp9").SetFromFormat(format, true);
     auto sfd = builder.Build();
     EXPECT_EQ(sfd, nullptr);
 }
@@ -251,7 +251,71 @@ HWTEST_F(SFDBuilderTest, Build_UpdatePlaybackSpeed_015, TestSize.Level1)
     format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, 0);
     format.PutDoubleValue(Tag::VIDEO_DECODER_SPEED, 2.0);
 
-    builder.SetCodecMime("video/avc").SetFromFormat(format);
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
     auto sfd = builder.Build();
     ASSERT_NE(sfd, nullptr);
+}
+
+/**
+ * @tc.name: Build_IframeOnlyWithoutRetention_038
+ * @tc.desc: I-frame-only builds successfully even when no frame-retention mode is configured.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SFDBuilderTest, Build_IframeOnlyWithoutRetention_038, TestSize.Level1)
+{
+    SmartFluencyDecodingBuilder builder;
+    Format format;
+    format.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
+    format.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    format.PutStringValue(Tag::MIME_TYPE, "video/avc");
+    format.PutIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, 1);
+
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
+    auto sfd = builder.Build();
+    ASSERT_NE(sfd, nullptr);
+    EXPECT_TRUE(sfd->IsIframeOnly());
+}
+
+/**
+ * @tc.name: Build_IframeOnlyOverridesSfdMode_039
+ * @tc.desc: When both I-frame-only and an SFD retention mode are configured, I-frame-only wins.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SFDBuilderTest, Build_IframeOnlyOverridesSfdMode_039, TestSize.Level1)
+{
+    SmartFluencyDecodingBuilder builder;
+    Format format;
+    format.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
+    format.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    format.PutStringValue(Tag::MIME_TYPE, "video/avc");
+    format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE,
+        static_cast<int32_t>(Plugins::FrameRetentionMode::ADAPTIVE));
+    format.PutIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, 1);
+
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
+    auto sfd = builder.Build();
+    ASSERT_NE(sfd, nullptr);
+    EXPECT_TRUE(sfd->IsIframeOnly());
+}
+
+/**
+ * @tc.name: Build_SfdModeWithoutIframe_040
+ * @tc.desc: Ordinary SFD mode stays unaffected when the I-frame-only switch is absent.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SFDBuilderTest, Build_SfdModeWithoutIframe_040, TestSize.Level1)
+{
+    SmartFluencyDecodingBuilder builder;
+    Format format;
+    format.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
+    format.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    format.PutStringValue(Tag::MIME_TYPE, "video/avc");
+    format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE,
+        static_cast<int32_t>(Plugins::FrameRetentionMode::UNIFORM));
+    format.PutDoubleValue(Tag::VIDEO_DECODER_FRAME_RETENTION_RATIO, 0.5); // 0.5: ratio
+
+    builder.SetCodecMime("video/avc").SetFromFormat(format, true);
+    auto sfd = builder.Build();
+    ASSERT_NE(sfd, nullptr);
+    EXPECT_FALSE(sfd->IsIframeOnly());
 }

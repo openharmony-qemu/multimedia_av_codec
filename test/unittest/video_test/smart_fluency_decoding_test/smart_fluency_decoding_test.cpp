@@ -896,3 +896,144 @@ HWTEST_F(SmartFluencyDecodingTest, MakePreDecodeDecision_LazyNaluCreation_048, T
     }
     EXPECT_NE(sfd_->naluAnalyzer_, nullptr);
 }
+
+namespace {
+// Annex-B packet: [00 00 00 01] + NAL header.
+std::shared_ptr<OHOS::Media::AVBuffer> MakeAnnexBBuffer(uint8_t nalHeader)
+{
+    auto allocator = OHOS::Media::AVAllocatorFactory::CreateSharedAllocator(OHOS::Media::MEMORY_READ_WRITE);
+    auto buffer = OHOS::Media::AVBuffer::CreateAVBuffer(allocator, 16); // 16: capacity
+    if (buffer == nullptr || buffer->memory_ == nullptr) {
+        return nullptr;
+    }
+    uint8_t* addr = buffer->memory_->GetAddr();
+    addr[0] = 0x00;              // 0: start code
+    addr[1] = 0x00;              // 1: start code
+    addr[2] = 0x00;              // 2: start code
+    addr[3] = 0x01;              // 3: nal header
+    addr[4] = nalHeader;         // 4: nal_ref_idc
+    buffer->memory_->SetSize(5); // 5: buffer size
+    return buffer;
+}
+
+SFDConfig MakeIframeConfig(int32_t w, int32_t h, RetentionStrategyType mode,
+    std::optional<double> ratio = std::nullopt)
+{
+    SFDConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.codecType = SFDCodecType::AVC;
+    cfg.initMode = mode;
+    cfg.retentionRatio = ratio;
+    cfg.subFeature = SfdSubFeature::IFRAME_ONLY;
+    return cfg;
+}
+} // namespace
+
+/**
+ * @tc.name: IframeOnly_KeepsKeyFrame_070
+ * @tc.desc: I-frame-only retains an IDR packet.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_KeepsKeyFrame_070, TestSize.Level1)
+{
+    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
+        RetentionStrategyType::INVALID)), 0);
+    ASSERT_TRUE(sfd_->IsIframeOnly());
+
+    auto buffer = MakeAnnexBBuffer(0x65); // 0x65: IDR
+    ASSERT_NE(buffer, nullptr);
+    sfd_->inBufferMap_[0] = buffer;
+    EXPECT_TRUE(sfd_->MakePreDecodeDecision(0));
+}
+
+/**
+ * @tc.name: IframeOnly_DropsNonKeyFrame_071
+ * @tc.desc: I-frame-only drops a non-IDR VCL packet.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_DropsNonKeyFrame_071, TestSize.Level1)
+{
+    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
+        RetentionStrategyType::INVALID)), 0);
+    ASSERT_TRUE(sfd_->IsIframeOnly());
+
+    auto buffer = MakeAnnexBBuffer(0x41); // 0x41: non-IDR reference slice
+    ASSERT_NE(buffer, nullptr);
+    sfd_->inBufferMap_[0] = buffer;
+    EXPECT_FALSE(sfd_->MakePreDecodeDecision(0));
+}
+
+/**
+ * @tc.name: IframeOnly_PostDecodeAlwaysRetain_072
+ * @tc.desc: Post-decode filtering is bypassed in I-frame-only mode.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_PostDecodeAlwaysRetain_072, TestSize.Level1)
+{
+    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
+        RetentionStrategyType::INVALID)), 0);
+    EXPECT_TRUE(sfd_->MakePostDecodeDecision(0, 1000, nullptr, false)); // 1000: pts
+}
+
+/**
+ * @tc.name: IframeOnly_IgnoresDynamicConfig_073
+ * @tc.desc: Runtime retention reconfiguration is ignored in I-frame-only mode.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_IgnoresDynamicConfig_073, TestSize.Level1)
+{
+    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
+        RetentionStrategyType::INVALID)), 0);
+
+    OHOS::Media::Format format;
+    format.PutIntValue(OHOS::Media::Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, 1); // 1: ADAPTIVE
+    format.PutDoubleValue(OHOS::Media::Tag::VIDEO_DECODER_FRAME_RETENTION_RATIO, 0.5); // 0.5: ratio
+    EXPECT_EQ(sfd_->UpdateDynamicConfig(format), 0);
+    EXPECT_TRUE(sfd_->IsIframeOnly());
+    ASSERT_NE(sfd_->strategy_, nullptr);
+    EXPECT_EQ(sfd_->strategy_->GetMode(), RetentionStrategyType::IFRAME_ONLY);
+}
+
+/**
+ * @tc.name: IframeOnly_NoMvAnalyzer_074
+ * @tc.desc: I-frame-only never creates the MV analyzer.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_NoMvAnalyzer_074, TestSize.Level1)
+{
+    sfd_->naluAnalyzer_ = std::make_unique<MockNaluAnalyzer>(SFDCodecType::AVC);
+    sfd_->mvAnalyzer_ = nullptr;
+    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
+        RetentionStrategyType::INVALID)), 0);
+    EXPECT_TRUE(sfd_->IsIframeOnly());
+    EXPECT_EQ(sfd_->mvAnalyzer_, nullptr);
+}
+
+/**
+ * @tc.name: IframeOnly_DegradeToPassthrough_075
+ * @tc.desc: Missing ShouldDropFrame degrades to passthrough when no SFD config is present.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_DegradeToPassthrough_075, TestSize.Level1)
+{
+    sfd_->naluAnalyzer_ = std::make_unique<MockNaluAnalyzer>(SFDCodecType::AVC, false);
+    ASSERT_NE(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P, RetentionStrategyType::INVALID)), 0);
+    EXPECT_FALSE(sfd_->IsIframeOnly());
+    ASSERT_EQ(sfd_->strategy_, nullptr);
+}
+
+/**
+ * @tc.name: IframeOnly_DegradeToSfdMode_076
+ * @tc.desc: Missing ShouldDropFrame falls back to the configured SFD retention mode.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SmartFluencyDecodingTest, IframeOnly_DegradeToSfdMode_076, TestSize.Level1)
+{
+    sfd_->naluAnalyzer_ = std::make_unique<MockNaluAnalyzer>(SFDCodecType::AVC, false);
+    ASSERT_EQ(sfd_->Initialize(MakeIframeConfig(WIDTH_1080P, HEIGHT_1080P,
+        RetentionStrategyType::ADAPTIVE, 0.5)), 0); // 0.5: ratio
+    EXPECT_FALSE(sfd_->IsIframeOnly());
+    ASSERT_NE(sfd_->strategy_, nullptr);
+    EXPECT_EQ(sfd_->strategy_->GetMode(), RetentionStrategyType::ADAPTIVE);
+}
