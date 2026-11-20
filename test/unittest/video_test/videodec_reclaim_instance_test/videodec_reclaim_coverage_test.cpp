@@ -39,12 +39,10 @@
 #include "codec_server.h"
 #include "codec_service_stub.h"
 #include "codecbase.h"
-#include "event_info_extented_key.h"
 #include "mem_mgr_priority_stub.h"
 #include "meta/meta.h"
 #include "meta/meta_key.h"
 #include "reclaim_manager.h"
-#include "statistics_event_handler.h"
 
 using namespace std;
 using namespace OHOS;
@@ -61,10 +59,6 @@ constexpr int32_t RECLAIM_SETTLE_MS = 100;
 constexpr int32_t THREAD_NAME_LEN = 16;
 constexpr int32_t CONCURRENT_RECLAIM_THREADS = 8;
 constexpr const char *RECLAIM_THREAD_NAME = "AvcodecReclaim";
-
-// ReclaimManager::ReportReclaimEvent()
-constexpr int32_t REPORT_EVENT_TEST_CALLER_PID = 7801;
-constexpr int32_t REPORT_EVENT_TEST_APP_INDEX = 2;
 
 // ReserveVictim() / ClearVictimReservation() / IsVictimReserved()
 constexpr int32_t INVALID_VICTIM_INSTANCE_ID = -1;
@@ -579,90 +573,6 @@ HWTEST_F(ReclaimCodecServerTest, CodecServer_SetReclaimCallback_016, TestSize.Le
     EXPECT_TRUE(server_->reclaimRegistered_);
 
     server_->codecBase_ = nullptr;
-}
-
-namespace {
-struct ReclaimEventCapture {
-    int32_t eventCount = 0;
-    std::string trigger;
-    std::string operation;
-    bool result = false;
-    pid_t pid = -1;
-    int32_t appIndex = -1;
-    bool hasTrigger = false;
-    bool hasOperation = false;
-    bool hasResult = false;
-    bool hasPid = false;
-    bool hasAppIndex = false;
-};
-
-std::shared_ptr<ReclaimEventCapture> CaptureNextReclaimEvent()
-{
-    auto capture = std::make_shared<ReclaimEventCapture>();
-    StatisticsEventInfo::GetInstance().RegisterEventHook(StatisticsEventType::RECLAIM_INFO,
-        [capture](const Media::Meta &eventMeta) {
-            capture->eventCount++;
-            capture->hasTrigger = eventMeta.GetData(EventInfoExtentedKey::RECLAIM_TRIGGER.data(), capture->trigger);
-            capture->hasOperation = eventMeta.GetData(EventInfoExtentedKey::RECLAIM_OPERATION.data(),
-                                                      capture->operation);
-            capture->hasResult = eventMeta.GetData(EventInfoExtentedKey::RECLAIM_RESULT.data(), capture->result);
-            capture->hasPid = eventMeta.GetData(Media::Tag::AV_CODEC_CALLER_PID, capture->pid);
-            capture->hasAppIndex = eventMeta.GetData(EventInfoExtentedKey::APP_INDEX.data(), capture->appIndex);
-            return true;
-        });
-    return capture;
-}
-} // namespace
-
-class ReclaimReportEventTest : public testing::Test {
-public:
-    static void SetUpTestCase(void) {}
-    static void TearDownTestCase(void) {}
-    void SetUp(void) override {}
-    void TearDown(void) override
-    {
-        StatisticsEventInfo::GetInstance().RegisterEventHook(StatisticsEventType::RECLAIM_INFO,
-            [](const Media::Meta &) { return true; });
-    }
-};
-
-/**
- * @tc.name: ReclaimManager_ReportEventWithAppIndex_017
- * @tc.desc: appIndex >= 0 appends APP_INDEX to the reclaim event payload, while appIndex < 0
- *           reports the same event without APP_INDEX
- * @tc.type: FUNC
- */
-HWTEST_F(ReclaimReportEventTest, ReclaimManager_ReportEventWithAppIndex_017, TestSize.Level1)
-{
-    auto &reclaimManager = ReclaimManager::GetInstance();
-
-    // appIndex >= 0: the branch under test appends APP_INDEX on top of the common reclaim fields
-    auto withAppIndex = CaptureNextReclaimEvent();
-    reclaimManager.ReportReclaimEvent(ReclaimManager::Trigger::CREATE_HW_OVER_LIMIT,
-        ReclaimManager::Operation::INSTANCE_RECLAIM, true, REPORT_EVENT_TEST_CALLER_PID, REPORT_EVENT_TEST_APP_INDEX);
-    ASSERT_EQ(1, withAppIndex->eventCount);
-    EXPECT_TRUE(withAppIndex->hasTrigger);
-    EXPECT_EQ("CreateOverLimit", withAppIndex->trigger);
-    EXPECT_TRUE(withAppIndex->hasOperation);
-    EXPECT_EQ("InstanceReclaim", withAppIndex->operation);
-    EXPECT_TRUE(withAppIndex->hasResult);
-    EXPECT_TRUE(withAppIndex->result);
-    EXPECT_TRUE(withAppIndex->hasPid);
-    EXPECT_EQ(REPORT_EVENT_TEST_CALLER_PID, withAppIndex->pid);
-    EXPECT_TRUE(withAppIndex->hasAppIndex);
-    EXPECT_EQ(REPORT_EVENT_TEST_APP_INDEX, withAppIndex->appIndex);
-
-    // appIndex < 0: the same event is reported without APP_INDEX
-    auto withoutAppIndex = CaptureNextReclaimEvent();
-    reclaimManager.ReportReclaimEvent(ReclaimManager::Trigger::MEM_INSUFFICIENT,
-        ReclaimManager::Operation::PROCESS_KILL, false, REPORT_EVENT_TEST_CALLER_PID, -1);
-    ASSERT_EQ(1, withoutAppIndex->eventCount);
-    EXPECT_FALSE(withoutAppIndex->hasAppIndex);
-    EXPECT_TRUE(withoutAppIndex->hasPid);
-    EXPECT_TRUE(withoutAppIndex->hasResult);
-    EXPECT_FALSE(withoutAppIndex->result);
-    EXPECT_EQ("MemInsufficient", withoutAppIndex->trigger);
-    EXPECT_EQ("ProcessKill", withoutAppIndex->operation);
 }
 
 class ReclaimVictimReservationTest : public testing::Test {

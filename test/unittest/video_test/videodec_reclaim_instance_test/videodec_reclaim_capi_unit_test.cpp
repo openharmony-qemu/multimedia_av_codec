@@ -335,6 +335,28 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_StartLatencyAt_034, TestSize.L
     PrintLatencyStats("start_at_dma_watermark", samples);
     ReleaseInstances(fillers);
 }
+
+/**
+ * @tc.name      : VideoDecReclaim_ReregisterAfterReset_035
+ * @tc.desc      : Duplicate registration is rejected, a successful Reset allows registering again
+ * @tc.type      : FUNC
+ */
+HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_ReregisterAfterReset_035, TestSize.Level1)
+{
+    auto victim = CreateVictim();
+    ASSERT_NE(nullptr, victim);
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+    ASSERT_NE(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+
+    ASSERT_EQ(AV_ERR_OK, victim->Configure());
+    ASSERT_EQ(AV_ERR_OK, victim->Prepare());
+    ASSERT_EQ(AV_ERR_OK, victim->Start());
+    ASSERT_EQ(AV_ERR_OK, victim->Flush());
+    ASSERT_EQ(AV_ERR_OK, victim->Stop());
+    ASSERT_EQ(AV_ERR_OK, victim->Reset());
+
+    ASSERT_EQ(AV_ERR_OK, victim->RegisterReclaimCallback([](){}));
+}
 } // namespace
 
 #endif // ONLY_FOR_FLAGSHIP_CHIP
