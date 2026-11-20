@@ -41,9 +41,12 @@ public:
     virtual TimedMetaTrackType GetTimedMetaTrackType() { return TimedMetaTrackType::STANDARD_TRACK; }
     virtual std::shared_ptr<HdlrBox> CreateHdlrBox();
     virtual std::shared_ptr<HdlrBox> CreateMdiaMinfHdlrBox() { return nullptr; }
+    virtual std::shared_ptr<AnyBox> CreateTimedMetaTrackKeysBox(const std::shared_ptr<Meta>& trackDesc);
+    virtual void SetTimedMetaTrackMebxMetaKeyName(const std::string& timedMetakeyName) {}
 
 protected:
     virtual void DisposeDuration();
+    std::string timedMetaTrackMebxMetaKeyName_ = "com.openharmony.timed_metadata";
 
 private:
     void SetIsAuxiliary();
@@ -64,6 +67,8 @@ public:
     TimedMetaTrackType GetTimedMetaTrackType() override { return TimedMetaTrackType::SIT_TRACK; }
     std::shared_ptr<HdlrBox> CreateHdlrBox() override;
     std::shared_ptr<HdlrBox> CreateMdiaMinfHdlrBox() override;
+    std::shared_ptr<AnyBox> CreateTimedMetaTrackKeysBox(const std::shared_ptr<Meta>& trackDesc) override;
+    void SetTimedMetaTrackMebxMetaKeyName(const std::string& timedMetakeyName) override;
 
 protected:
     void DisposeDuration() override;
@@ -77,7 +82,7 @@ private:
 class TimedMetaTrackFactory {
 public:
     static std::shared_ptr<TimedMetaTrack> CreateTimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
-        std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta, const std::shared_ptr<Meta> &trackDesc);
+        std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta, bool isSitTrack);
 private:
     TimedMetaTrackFactory() = default;
     ~TimedMetaTrackFactory() = default;

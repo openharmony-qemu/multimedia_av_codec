@@ -43,6 +43,7 @@ public:
     virtual Status Stop();
     void OnEvent(const Plugins::PluginEvent &event) override;
     void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys);
+    void SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName);
 
 private:
     uint64_t avcodecUniqueId_ = MediaAVCodec::AllocateUniqueId();

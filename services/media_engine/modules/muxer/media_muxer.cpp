@@ -562,8 +562,14 @@ void MediaMuxer::PrintWriteCount()
 
 void MediaMuxer::SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys)
 {
-    FALSE_RETURN_MSG(mediaMuxerPlugin_ != nullptr, "plugin is nullptr");
-    mediaMuxerPlugin_->SetExtraAllowedUserMetaKeys(keys);
+    FALSE_RETURN_MSG(muxer_ != nullptr, "plugin is nullptr");
+    muxer_->SetExtraAllowedUserMetaKeys(keys);
+}
+
+void MediaMuxer::SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName)
+{
+    FALSE_RETURN_MSG(muxer_ != nullptr, "plugin is nullptr");
+    muxer_->SetSitTrackMebxMetaKeyName(sitTrackMebxMetaKeyName);
 }
 } // Media
 } // OHOS

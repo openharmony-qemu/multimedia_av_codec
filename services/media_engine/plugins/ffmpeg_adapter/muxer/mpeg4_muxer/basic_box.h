@@ -598,9 +598,7 @@ public:
     int64_t Write(std::shared_ptr<AVIOStream> io) override;
 
     uint16_t graphicsMode_ = 0x0040;
-    uint16_t opColor_[3] = {0, 0, 0};
-    uint16_t balance_ = 0;
-    uint16_t reserved_ = 0;
+    uint16_t opColor_[3] = {0x8000, 0x8000, 0x8000};
 };
 } // Mpeg4
 } // Plugins

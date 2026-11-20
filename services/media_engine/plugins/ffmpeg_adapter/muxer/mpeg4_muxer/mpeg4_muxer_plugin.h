@@ -40,7 +40,8 @@ public:
     Status SetParameter(const std::shared_ptr<Meta> &param) override;
     Status SetUserMeta(const std::shared_ptr<Meta> &userMeta) override;
     Status Reset() override { return Status::NO_ERROR; }
-    void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys);
+    void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys) override;
+    void SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName) override;
 
 private:
     Status WriteHeader();
@@ -75,6 +76,8 @@ private:
     bool useTimedMeta_ = false;
     bool needFree_ = false;
     bool hasAigc_ = false;
+    bool isSitTrack_ = false;
+    std::string sitTrackMebxMetaKeyName_ = "";
     std::vector<std::string> extraAllowedUserMetaKeys_;
 };
 } // Mpeg4

@@ -419,7 +419,15 @@ std::shared_ptr<BasicBox> BoxParser::TrakBoxGenerate(std::shared_ptr<BasicTrack>
         trakBox->AddChild(EdtsBoxGenerate());
     }
     if (track->IsAuxiliary()) {
-        trakBox->AddChild(TrefBoxGenerate(track));
+        bool skipTref = false;
+        if (track->GetMediaType() == MediaType::TIMEDMETA) {
+            auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
+            skipTref = (timedMetaTrack != nullptr &&
+                        timedMetaTrack->GetTimedMetaTrackType() == TimedMetaTrack::TimedMetaTrackType::SIT_TRACK);
+        }
+        if (!skipTref) {
+            trakBox->AddChild(TrefBoxGenerate(track));
+        }
     }
     trakBox->AddChild(MdiaBoxGenerate(track));
     track->SetTrackPath(type);
@@ -528,6 +536,14 @@ std::shared_ptr<BasicBox> BoxParser::MinfBoxGenerate(std::shared_ptr<BasicTrack>
             std::shared_ptr<HdlrBox> minfHdlrBox = timedMetaTrack->CreateMdiaMinfHdlrBox();
             FALSE_RETURN_V_MSG_E(minfHdlrBox != nullptr, nullptr, "minfHdlrBox is nullptr!");
             minfBox->AddChild(minfHdlrBox);
+            std::shared_ptr<BasicBox> dinfBox = std::make_shared<BasicBox>(0, "dinf");
+            std::shared_ptr<DrefBox> drefBox = std::make_shared<DrefBox>(0, "dref");
+            std::shared_ptr<FullBox> alisBox = std::make_shared<FullBox>(0, "alis", 0, 1);
+            drefBox->AddChild(alisBox);
+            dinfBox->AddChild(drefBox);
+            minfBox->AddChild(dinfBox);
+            minfBox->AddChild(StblBoxGenerate(track));
+            return minfBox;
         }
     } else {
         minfBox->AddChild(std::make_shared<FullBox>(0, "nmhd"));
@@ -661,23 +677,10 @@ std::shared_ptr<BasicBox> BoxParser::TimedMetaMebxBoxGenerate(std::shared_ptr<Ba
     
     std::shared_ptr<BasicBox> keysBox = std::make_shared<BasicBox>(0, "keys");
     auto &trackDesc = timedMetaTrack->GetTrackDesc();
-    std::string value;
-    if (trackDesc->GetData(Tag::TIMED_METADATA_KEY, value) &&
-        value.compare(0, 30, "com.openharmony.timed_metadata") == 0) {  // string length 30
-        // keysbox里最多只有1个元素
-        uint32_t keyBoxSize = static_cast<uint32_t>(value.length() + 12);  // 12
-        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, Uint32ToString(1));
-        timedMetaKeyBox->SetFunc([value, keyBoxSize] (std::shared_ptr<AVIOStream> io) {
-                io->Write(keyBoxSize);  /* size */
-                io->Write("keyd", BOX_TYPE_LEN);
-                io->Write("mdta", BOX_TYPE_LEN);
-                io->Write(value.c_str(), static_cast<uint32_t>(value.length()));
-            }, [keyBoxSize] () {
-                return keyBoxSize;
-            });
-        keysBox->AddChild(timedMetaKeyBox);
+    std::shared_ptr<AnyBox> timedMetaKeyBox = timedMetaTrack->CreateTimedMetaTrackKeysBox(trackDesc);
+    if (timedMetaKeyBox != nullptr) {  // cannot return nullptr directly
+        keysBox->AddChild(timedMetaKeyBox);  // add childbox only when timedMetaKeyBox is not nullptr
     }
-    MEDIA_LOG_I("timed_metadata value:[%{public}s]", value.c_str());
     mebxBox->AddChild(keysBox);
     return mebxBox;
 }
