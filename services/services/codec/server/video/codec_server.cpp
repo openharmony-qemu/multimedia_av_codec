@@ -772,26 +772,34 @@ int32_t CodecServer::DrmVideoCencDecrypt(uint32_t index)
 {
     int32_t ret = AVCS_ERR_OK;
     if (drmDecryptor_ != nullptr) {
-        if (decryptVideoBufs_.find(index) != decryptVideoBufs_.end()) {
-            uint32_t dataSize = static_cast<uint32_t>(decryptVideoBufs_[index].inBuf->memory_->GetSize());
-            decryptVideoBufs_[index].outBuf->pts_ = decryptVideoBufs_[index].inBuf->pts_;
-            decryptVideoBufs_[index].outBuf->dts_ = decryptVideoBufs_[index].inBuf->dts_;
-            decryptVideoBufs_[index].outBuf->duration_ = decryptVideoBufs_[index].inBuf->duration_;
-            decryptVideoBufs_[index].outBuf->flag_ = decryptVideoBufs_[index].inBuf->flag_;
-            if (decryptVideoBufs_[index].inBuf->meta_ != nullptr) {
-                *(decryptVideoBufs_[index].outBuf->meta_) = *(decryptVideoBufs_[index].inBuf->meta_);
-            }
-            if (dataSize == 0) {
-                decryptVideoBufs_[index].outBuf->memory_->SetSize(dataSize);
+        std::shared_ptr<AVBuffer> inBuf;
+        std::shared_ptr<AVBuffer> outBuf;
+        {
+            std::lock_guard<std::mutex> bufLock(decryptVideoBufsMutex_);
+            auto it = decryptVideoBufs_.find(index);
+            if (it == decryptVideoBufs_.end()) {
                 return ret;
             }
-            // LCOV_EXCL_START
-            drmDecryptor_->SetCodecName(codecName_);
-            ret = drmDecryptor_->DrmVideoCencDecrypt(decryptVideoBufs_[index].inBuf, decryptVideoBufs_[index].outBuf,
-                                                     dataSize);
-            decryptVideoBufs_[index].outBuf->memory_->SetSize(dataSize);
-            // LCOV_EXCL_STOP
+            inBuf = it->second.inBuf;
+            outBuf = it->second.outBuf;
         }
+        uint32_t dataSize = static_cast<uint32_t>(inBuf->memory_->GetSize());
+        outBuf->pts_ = inBuf->pts_;
+        outBuf->dts_ = inBuf->dts_;
+        outBuf->duration_ = inBuf->duration_;
+        outBuf->flag_ = inBuf->flag_;
+        if (inBuf->meta_ != nullptr) {
+            *(outBuf->meta_) = *(inBuf->meta_);
+        }
+        if (dataSize == 0) {
+            outBuf->memory_->SetSize(dataSize);
+            return ret;
+        }
+        // LCOV_EXCL_START
+        drmDecryptor_->SetCodecName(codecName_);
+        ret = drmDecryptor_->DrmVideoCencDecrypt(inBuf, outBuf, dataSize);
+        outBuf->memory_->SetSize(dataSize);
+        // LCOV_EXCL_STOP
     }
     return ret;
 }
@@ -1332,8 +1340,18 @@ void CodecServer::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffe
         sfdManager_->OnInputBufferAvailable(index, buffer);
     }
     if (drmDecryptor_ != nullptr) {
-        if (decryptVideoBufs_.find(index) != decryptVideoBufs_.end()) {
-            videoCb_->OnInputBufferAvailable(index, decryptVideoBufs_[index].inBuf);
+        bool bufExist = false;
+        std::shared_ptr<AVBuffer> drmInBuf;
+        {
+            std::lock_guard<std::mutex> bufLock(decryptVideoBufsMutex_);
+            auto it = decryptVideoBufs_.find(index);
+            if (it != decryptVideoBufs_.end()) {
+                bufExist = true;
+                drmInBuf = it->second.inBuf;
+            }
+        }
+        if (bufExist) {
+            videoCb_->OnInputBufferAvailable(index, drmInBuf);
             return;
         }
         DrmDecryptVideoBuf decryptVideoBuf;
@@ -1351,7 +1369,10 @@ void CodecServer::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffe
             return;
         }
         decryptVideoBuf.outBuf = buffer;
-        decryptVideoBufs_.insert({index, decryptVideoBuf});
+        {
+            std::lock_guard<std::mutex> bufLock(decryptVideoBufsMutex_);
+            decryptVideoBufs_.insert({index, decryptVideoBuf});
+        }
         videoCb_->OnInputBufferAvailable(index, decryptVideoBuf.inBuf);
     } else {
         videoCb_->OnInputBufferAvailable(index, buffer);
