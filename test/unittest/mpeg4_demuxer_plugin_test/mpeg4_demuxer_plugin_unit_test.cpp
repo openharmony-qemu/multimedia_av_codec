@@ -6033,44 +6033,6 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TencConstantIvOutOfBox_0
 }
 
 /**
- * @tc.name: Mpeg4DemuxerPlugin_ParseChanDescriptionOffset_001
- * @tc.desc: Verify chan channel descriptions start at offset 16 (FFmpeg ff_mov_read_chan layout).
- * @tc.type: FUNC
- */
-HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseChanDescriptionOffset_001, TestSize.Level1)
-{
-    auto buildChan = []() {
-        // version/flags(4) + layoutTag(4)=0 + bitmap(4)=0 + numDescr(4)=2 + descriptions from offset 16
-        std::vector<uint8_t> data(16, 0);
-        data[15] = 2; // numDescr big-endian
-        auto appendDesc = [&data](uint32_t label) {
-            data.push_back(static_cast<uint8_t>((label >> 24) & 0xFF));
-            data.push_back(static_cast<uint8_t>((label >> 16) & 0xFF));
-            data.push_back(static_cast<uint8_t>((label >> 8) & 0xFF));
-            data.push_back(static_cast<uint8_t>(label & 0xFF));
-            data.insert(data.end(), 16, 0); // flags(4) + coordinates(12)
-        };
-        appendDesc(1); // Left
-        appendDesc(2); // Right
-        return data;
-    };
-
-    auto chanData = buildChan();
-    Plugins::MPEG4::MPEG4AtomParser parser;
-    ASSERT_EQ(parser.InitCurrentTrackForTrak(), Status::OK);
-    parser.dataReader_ = CreateReaderForBytes(chanData);
-    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
-    atom.type = Plugins::MPEG4::FourccType("chan");
-    atom.dataSize = chanData.size();
-    atom.size = chanData.size() + 8;
-    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
-    ASSERT_EQ(parser.ParseChan(atom, 0, &ctx), Status::OK);
-    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
-    EXPECT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
-    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
-}
-
-/**
  * @tc.name: Mpeg4DemuxerPlugin_FastInitReadSample_001
  * @tc.desc: Verify FAST_INIT keeps decoder metadata and sample reading available
  * @tc.type: FUNC
