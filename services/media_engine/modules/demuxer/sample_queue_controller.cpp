@@ -160,7 +160,7 @@ bool SampleQueueController::ShouldStartProduce(int32_t trackId, std::shared_ptr<
         return false;
     }
     uint64_t cacheDuration = sampleQueue->NewGetCacheDuration();
-    if (cacheDuration > GetPlayBufferingDuration()) {
+    if (cacheDuration > START_PRODUCE_WATER_LOOP) {
         return false;
     }
     if (!task->IsTaskRunning()) {
@@ -276,10 +276,15 @@ uint64_t SampleQueueController::GetBufferingDuration()
 
 uint64_t SampleQueueController::GetPlayBufferingDuration()
 {
-    return isSetFirstBufferingDuration_.load() ? firstBufferingDuration_.load() :
-        (bufferingDuration_.load() > 0 ?
-            std::min(static_cast<uint64_t>(std::ceil(bufferingDuration_.load() * CONSUME_RATE)),
-                START_CONSUME_WATER_LOOP) : START_CONSUME_WATER_LOOP);
+    if (isSetFirstBufferingDuration_.load()) {
+        return firstBufferingDuration_.load();
+    }
+    uint64_t bufferingDuration = bufferingDuration_.load();
+    if (bufferingDuration == 0) {
+        return START_CONSUME_WATER_LOOP;
+    }
+    uint64_t playBufferingDuration = static_cast<uint64_t>(std::ceil(bufferingDuration * CONSUME_RATE));
+    return std::min(playBufferingDuration, START_CONSUME_WATER_LOOP);
 }
 
 void SampleQueueController::DisableFirstBufferingDuration()

@@ -74,6 +74,7 @@ public:
     static constexpr uint64_t START_CONSUME_WATER_LOOP = 300 * 1000;
     static constexpr uint64_t STOP_CONSUME_WATER_LOOP = 0;
     static constexpr uint64_t STOP_PRODUCE_WATER_LOOP = 5 * 1000 * 1000;
+    static constexpr uint64_t START_PRODUCE_WATER_LOOP = 2 * 1000 * 1000;
     static constexpr uint64_t FIRST_START_CONSUME_WATER_LOOP = 300 * 1000;
     static constexpr uint32_t ADD_ONCE_MAX_SIZE = 100;
 

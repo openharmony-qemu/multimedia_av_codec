@@ -79,7 +79,11 @@ config("media_demuxer_unittest_cfg") {
 
 #################################################################################################################
 ohos_unittest("media_demuxer_unit_test") {
-  sanitize = av_codec_test_sanitize
+  sanitize = {
+    cfi = true
+    cfi_cross_dso = true
+    debug = false
+  }
   module_out_path = module_output_path
   testonly = true
   defines = [ "AVCODEC_TEST_HTTP_PORT=46680" ]

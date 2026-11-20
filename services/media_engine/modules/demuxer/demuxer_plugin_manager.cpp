@@ -717,24 +717,13 @@ Status DemuxerPluginManager::RebootPlugin(int32_t streamId, TrackType trackType,
     MediaTypeFound(streamDemuxer, streamInfoMap_[streamId].pluginName, streamId);
     FALSE_RETURN_V_MSG_E(streamInfoMap_[streamId].plugin != nullptr, Status::ERROR_INVALID_PARAMETER,
         "Set data source failed due to create video demuxer plugin failed");
-    bool hasCachedMediaInfo = false;
-    {
-        std::lock_guard<std::shared_mutex> lock(*streamInfoMap_[streamId].streamMediaInfoMutex);
-        hasCachedMediaInfo = !streamInfoMap_[streamId].mediaInfo.tracks.empty();
-    }
-    if (!hasCachedMediaInfo) {
-        Plugins::MediaInfo mediaInfoTemp;
-        Status ret = streamInfoMap_[streamId].plugin->GetMediaInfo(mediaInfoTemp);
-        isRebooted = true;
-        streamDemuxer->SetDemuxerState(streamId, DemuxerState::DEMUXER_STATE_PARSE_FIRST_FRAME);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "GetMediaInfo failed");
-        streamInfoMap_[streamId].mediaInfo = mediaInfoTemp;
-        UpdateMediaInfo(streamId);
-    } else {
-        isRebooted = true;
-        streamDemuxer->SetDemuxerState(streamId, DemuxerState::DEMUXER_STATE_PARSE_FIRST_FRAME);
-        MEDIA_LOG_I("RebootPlugin reuse cached mediaInfo, skip GetMediaInfo. id = " PUBLIC_LOG_D32, streamId);
-    }
+    Plugins::MediaInfo mediaInfoTemp;
+    Status ret = streamInfoMap_[streamId].plugin->GetMediaInfo(mediaInfoTemp);
+    isRebooted = true;
+    streamDemuxer->SetDemuxerState(streamId, DemuxerState::DEMUXER_STATE_PARSE_FIRST_FRAME);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "GetMediaInfo failed");
+    streamInfoMap_[streamId].mediaInfo = mediaInfoTemp;
+    UpdateMediaInfo(streamId);
     MEDIA_LOG_D("RebootPlugin success. id = " PUBLIC_LOG_D32, streamId);
     return Status::OK;
 }
