@@ -138,7 +138,7 @@ bool ReclaimManager::ShouldSkipCreateEvaluate()
 }
 
 std::shared_ptr<EvalTicket> ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx,
-                                                            int32_t triggerInstanceId)
+                                                             int32_t triggerInstanceId)
 {
     if (trigger == Trigger::CREATE_HW_OVER_LIMIT && ShouldSkipCreateEvaluate()) {
         AVCODEC_LOGI("Skip async evaluate, below create watermark");

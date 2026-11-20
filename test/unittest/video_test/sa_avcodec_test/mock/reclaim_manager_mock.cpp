@@ -24,7 +24,7 @@ ReclaimManager &ReclaimManager::GetInstance()
 }
 
 std::shared_ptr<EvalTicket> ReclaimManager::TryEvaluateAsync(Trigger trigger, const EvaluateContext &ctx,
-                                                            int32_t triggerInstanceId)
+                                                             int32_t triggerInstanceId)
 {
     (void)trigger;
     (void)ctx;
