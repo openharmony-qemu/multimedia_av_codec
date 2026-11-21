@@ -91,6 +91,7 @@ ohos_unittest("video_instance_memory_update_event_cov_unit_test") {
     "$av_codec_root_dir/services/dfx/include",
     "$av_codec_root_dir/services/include",
     "$av_codec_root_dir/services/services/common/event_manager",
+    "$av_codec_root_dir/services/services/common/reclaim_manager",
     "$av_codec_root_dir/services/services/common/event_manager/event_handler/background_event_handler",
     "$av_codec_root_dir/services/services/common/event_manager/event_handler/instance_memory_update_event_handler",
     "$av_codec_root_dir/services/services/common/event_manager/event_handler/instance_operation_event_handler",
@@ -111,6 +112,7 @@ ohos_unittest("video_instance_memory_update_event_cov_unit_test") {
     "$av_codec_root_dir/test/unittest/video_test/sa_avcodec_test/mock/codec_service_stub_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/sa_avcodec_test/mock/codeclist_service_stub_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/sa_avcodec_test/mock/mem_mgr_client_mock.cpp",
+    "$av_codec_root_dir/test/unittest/video_test/sa_avcodec_test/mock/reclaim_manager_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/sa_avcodec_test/mock/system_ability_mock.cpp",
     "$event_handler_dir/background_event_handler/background_event_handler.cpp",
     "$event_handler_dir/instance_memory_update_event_handler/instance_memory_calculator.cpp",
@@ -169,6 +171,10 @@ ohos_unittest("video_instance_memory_calc_cov_unit_test") {
   ]
 
   external_deps = av_codec_inner_external_deps
+
+  if (av_codec_support_process_priority) {
+    external_deps += [ "memmgr:memmgrclient" ]
+  }
 
   resource_config_file =
       "$av_codec_root_dir/test/unittest/resources/ohos_test.xml"

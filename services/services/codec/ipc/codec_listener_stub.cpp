@@ -305,6 +305,14 @@ int CodecListenerStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Messa
 bool CodecListenerStub::OnRequestExtras(uint32_t code, MessageParcel &data)
 {
     switch (code) {
+        case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM): {
+            SetNeedListen(false);
+            std::shared_ptr<MediaCodecCallback> mediaCb = callback_.lock();
+            if (mediaCb != nullptr) {
+                mediaCb->OnReclaim();
+            }
+            return true;
+        }
         case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_OUTPUT_BUFFER_BINDED): {
             (void)data.ReadUint64();
             OnOutputBufferBinded(data);

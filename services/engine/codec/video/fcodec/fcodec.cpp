@@ -496,8 +496,9 @@ void FCodec::ResetContext(bool isNeedFree)
     }
 }
 
-int32_t FCodec::Start()
+int32_t FCodec::Start(uint32_t *lackSize)
 {
+    (void)lackSize;
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(callback_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Start codec failed: callback is null");
     CHECK_AND_RETURN_RET_LOG((state_ == State::CONFIGURED || state_ == State::FLUSHED), AVCS_ERR_INVALID_STATE,

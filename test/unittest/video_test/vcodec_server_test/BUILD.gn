@@ -65,11 +65,12 @@ codec_server_coverage_include_dirs = [
   "$av_codec_root_dir/services/services/codec/server/video/features/smart_fluency_decoding/interfaces",
   "$av_codec_root_dir/services/services/common",
   "$av_codec_root_dir/services/services/common/event_manager/",
+  "$av_codec_root_dir/services/services/common/reclaim_manager",
   "$av_codec_root_dir/services/services/codec/server/video/post_processing",
   "$av_codec_root_dir/services/utils/include",
   "$av_codec_root_dir/services/services/codeclist/server/",
 
-  # av_codec_engine_codeclist_mock
+  # av_codec_engine_codeclist_server_mock
   "$av_codec_root_dir/services/engine/codeclist",
   "$av_codec_root_dir/services/media_engine/plugins/ffmpeg_adapter/common/",
   "$av_codec_root_dir/services/services/common/adaptive_framerate_controller",
@@ -114,6 +115,7 @@ ohos_unittest("video_codec_server_coverage_unit_test") {
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_interface.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/state_machine.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/temporal_scalability.cpp",
+    "$av_codec_root_dir/services/services/common/reclaim_manager/reclaim_manager.cpp",
     "$av_codec_root_dir/services/services/codeclist/ipc/codeclist_service_stub.cpp",
     "$av_codec_root_dir/services/services/codeclist/server/codeclist_server.cpp",
     "$av_codec_root_dir/services/services/sa_avcodec/ipc/codeclist_parcel.cpp",
@@ -127,14 +129,14 @@ ohos_unittest("video_codec_server_coverage_unit_test") {
     "./post_processing_coverage_unit_test.cpp",
   ]
 
-  # av_codec_engine_codeclist_mock
+  # av_codec_engine_codeclist_server_mock
   sources += [
     "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
     "./mock/codec_ability_singleton_mock.cpp",
   ]
 
   deps = [
-    ":av_codec_engine_codeclist_mock",  # av_codec_engine_codeclist_mock
+    ":av_codec_engine_codeclist_server_mock",  # av_codec_engine_codeclist_server_mock
     ":poc_consumer_listener",
     "$av_codec_root_dir/interfaces/kits/c:capi_packages",
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
@@ -144,6 +146,7 @@ ohos_unittest("video_codec_server_coverage_unit_test") {
   ]
 
   external_deps = [
+    "ability_runtime:ability_manager",
     "access_token:libaccesstoken_sdk",
     "cJSON:cjson",
     "c_utils:utils",
@@ -175,6 +178,10 @@ ohos_unittest("video_codec_server_coverage_unit_test") {
     ]
   }
 
+  if (av_codec_support_process_priority) {
+    external_deps += [ "memmgr:memmgrclient" ]
+  }
+
   resource_config_file =
       "$av_codec_root_dir/test/unittest/resources/ohos_test.xml"
 }
@@ -196,7 +203,7 @@ ohos_source_set("poc_consumer_listener") {
 
 # 目的：反复mock单例模式的初始化方法
 # 作用：defines将CodecAbilitySingleton替换成Impl，在测试用例中继承Impl并重写GetInstance方法
-ohos_static_library("av_codec_engine_codeclist_mock") {
+ohos_static_library("av_codec_engine_codeclist_server_mock") {
   testonly = true
   cflags = av_codec_unittest_cflags
   cflags_cc = cflags

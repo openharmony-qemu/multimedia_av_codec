@@ -248,13 +248,13 @@ int32_t CodecBase::SetCustomBuffer(std::shared_ptr<AVBuffer> buffer)
     return mock->SetCustomBuffer(buffer);
 }
 
-int32_t CodecBase::Start()
+int32_t CodecBase::Start(uint32_t *lackSize)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
     UNITTEST_INFO_LOG("");
     auto mock = g_mockObject.lock();
     UNITTEST_CHECK_AND_RETURN_RET_LOG(mock != nullptr, AVCS_ERR_UNKNOWN, "mock object is nullptr");
-    return mock->Start();
+    return mock->Start(lackSize);
 }
 
 int32_t CodecBase::Stop()

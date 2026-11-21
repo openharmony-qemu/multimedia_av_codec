@@ -69,6 +69,11 @@ public:
     virtual int32_t SetCustomBuffer(std::shared_ptr<AVBuffer> buffer) = 0;
     virtual int32_t NotifyMemoryExchange(const bool exchangeFlag) = 0;
 
+    virtual int32_t SetReclaimCallback()
+    {
+        return AVCS_ERR_UNSUPPORT;
+    }
+
     virtual int32_t DestroyStub() = 0;
     virtual int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
     {

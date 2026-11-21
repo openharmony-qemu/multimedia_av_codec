@@ -16,6 +16,7 @@
 #ifndef I_CODEC_SERVICE_H
 #define I_CODEC_SERVICE_H
 
+#include <functional>
 #include <string>
 #include "avcodec_log_ex.h"
 #include "avcodec_common.h"
@@ -195,6 +196,12 @@ public:
     virtual int32_t NotifyMemoryExchange(const bool exchangeFlag) = 0;
 
     virtual int32_t SetCodecPerformance(CodecPerformanceLevel level) = 0;
+
+    virtual int32_t SetReclaimCallback(const std::function<void()> &onReclaim)
+    {
+        (void)onReclaim;
+        return AVCODEC_ERROR_EXTEND_START;
+    }
 
     virtual bool IsServiceDied() const
     {

@@ -16,6 +16,7 @@
 #ifndef MEDIA_AVCODEC_VIDEO_DECODER_H
 #define MEDIA_AVCODEC_VIDEO_DECODER_H
 
+#include <functional>
 #include "avcodec_common.h"
 #include "avcodec_errors.h"
 #include "avcodec_info.h"
@@ -356,6 +357,27 @@ public:
      * @version 6.0
      */
     virtual int32_t GetCodecInfo(Format &format) = 0;
+
+    /**
+     * @brief Registers a reclaim callback, so that the system component can be notified when
+     * the decoder instance is reclaimed due to resource pressure.
+     *
+     * This interface must be called before {@link Prepare}. After a successful registration,
+     * duplicate registration is not allowed, but re-registration is allowed after a successful
+     * {@link Reset}. Only instances that have
+     * registered a reclaim callback will be selected as reclaim candidates and notified via the
+     * callback. Once notified, any subsequent call on this decoder will return
+     * {@link AVCS_ERR_RECLAIM} except {@link Release}.
+     *
+     * @param callback The reclaim callback invoked on a standalone dispatch thread.
+     * @return Returns {@link AVCS_ERR_OK} if success; returns an error code otherwise.
+     * @since 26.1.0
+     */
+    virtual int32_t SetReclaimCallback(const std::function<void()> &callback)
+    {
+        (void)callback;
+        return AVCODEC_ERROR_EXTEND_START;
+    }
 
     /**
      * Gets an outstanding decoded SurfaceBuffer.

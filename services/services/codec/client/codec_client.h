@@ -16,6 +16,8 @@
 #ifndef CODEC_CLIENT_H
 #define CODEC_CLIENT_H
 
+#include <functional>
+#include <memory>
 #include <shared_mutex>
 #include "avcodec_log.h"
 #include "buffer_converter.h"
@@ -72,6 +74,7 @@ public:
     int32_t SetCustomBuffer(std::shared_ptr<AVBuffer> buffer) override;
     int32_t NotifyMemoryExchange(const bool exchangeFlag) override;
     int32_t SetCodecPerformance(CodecPerformanceLevel level) override;
+    int32_t SetReclaimCallback(const std::function<void()> &onReclaim) override;
 
     void AVCodecServerDied();
     bool IsServiceDied() const override;
@@ -82,6 +85,7 @@ public:
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;
     void OnOutputBufferUnbinded() override;
+    void OnReclaim() override;
 
 private:
     int32_t CreateListenerObject();
@@ -116,6 +120,7 @@ private:
     std::atomic<bool> needUpdateGeneration_ = true;
     std::atomic<bool> serviceDied_ = false;
     Format codecInfo_;
+    std::shared_ptr<std::function<void()>> reclaimListener_ = nullptr;
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

@@ -231,6 +231,20 @@ int32_t CodecClient::SetCodecPerformance(CodecPerformanceLevel level)
     return AVCS_ERR_UNSUPPORT;
 }
 
+int32_t CodecClient::SetReclaimCallback(const std::function<void()> &onReclaim)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecProxy_ != nullptr, AVCS_ERR_NO_MEMORY, "Server not exist");
+    auto newListener = std::make_shared<std::function<void()>>(onReclaim);
+    auto oldListener = std::atomic_exchange(&reclaimListener_, newListener);
+    int32_t ret = codecProxy_->SetReclaimCallback();
+    if (ret != AVCS_ERR_OK) {
+        std::atomic_store(&reclaimListener_, oldListener);
+    }
+    AVCODEC_LOGI_WITH_TAG("%{public}s", ErrorToStr(ret).c_str());
+    return ret;
+}
+
 int32_t CodecClient::Start()
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
@@ -713,6 +727,17 @@ void CodecClient::OnOutputBufferUnbinded()
 {
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
     circular_.OnOutputBufferUnbinded();
+}
+
+void CodecClient::OnReclaim()
+{
+    std::shared_ptr<std::function<void()>> listener = std::atomic_load(&reclaimListener_);
+    if (listener != nullptr && *listener != nullptr) {
+        (*listener)();
+    }
+    if (circular_.IsSyncMode()) {
+        circular_.OnError(AVCODEC_ERROR_INTERNAL, AVCS_ERR_RECLAIM);
+    }
 }
 } // namespace MediaAVCodec
 } // namespace OHOS

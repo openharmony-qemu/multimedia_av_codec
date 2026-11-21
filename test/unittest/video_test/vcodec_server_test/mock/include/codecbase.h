@@ -194,7 +194,7 @@ public:
     MOCK_METHOD(int32_t, SetCallback, (const std::shared_ptr<AVCodecCallback> &callback));
     MOCK_METHOD(int32_t, SetCallback, (const std::shared_ptr<MediaCodecCallback> &callback));
     MOCK_METHOD(int32_t, Configure, ());
-    MOCK_METHOD(int32_t, Start, ());
+    MOCK_METHOD(int32_t, Start, (uint32_t *));
     MOCK_METHOD(int32_t, Stop, ());
     MOCK_METHOD(int32_t, Flush, ());
     MOCK_METHOD(int32_t, Reset, ());
@@ -250,7 +250,7 @@ public:
     virtual int32_t SetCallback(const std::shared_ptr<AVCodecCallback> &callback);
     virtual int32_t SetCallback(const std::shared_ptr<MediaCodecCallback> &callback);
     virtual int32_t Configure(const Format &format);
-    virtual int32_t Start();
+    virtual int32_t Start(uint32_t *lackSize = nullptr);
     virtual int32_t Stop();
     virtual int32_t Flush();
     virtual int32_t Reset();

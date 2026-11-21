@@ -16,6 +16,7 @@
 #ifndef CODEC_LISTENER_PROXY_H
 #define CODEC_LISTENER_PROXY_H
 
+#include <atomic>
 #include "avcodec_log_ex.h"
 #include "i_standard_codec_listener.h"
 #include "avcodec_death_recipient.h"
@@ -55,7 +56,8 @@ public:
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;
     void OnOutputBufferUnbinded() override;
-    
+    void OnReclaim() override;
+
     bool InputBufferInfoFromParcel(uint32_t index, AVCodecBufferInfo &info, AVCodecBufferFlag &flag,
                                    MessageParcel &data);
     void SetOutputBufferRenderTimestamp(uint32_t index, int64_t renderTimestampNs);
@@ -72,6 +74,7 @@ private:
     std::mutex parcelMutex_;
     MessageParcel input_;
     MessageParcel output_;
+    std::atomic<bool> needNotify_{true};
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

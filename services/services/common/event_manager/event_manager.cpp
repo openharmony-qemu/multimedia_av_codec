@@ -109,7 +109,8 @@ void EventManager::OnInstanceInitEvent(Media::Meta &meta)
     meta.GetData(EventInfoExtentedKey::CODEC_TYPE.data(),          instanceInfo.codecType);
     meta.GetData(Media::Tag::MEDIA_CODEC_NAME,                     instanceInfo.codecName);
     meta.GetData(EventInfoExtentedKey::VIDEO_CODEC_TYPE.data(),    instanceInfo.videoCodecType);
-    AVCodecServerManager::GetInstance().SetInstanceInfoByInstanceId(instanceId, instanceInfo);
+    AVCodecServerManager::GetInstance().UpdateInstanceInitInfo(instanceId, instanceInfo.caller,
+        instanceInfo.forwardCaller, instanceInfo.codecType, instanceInfo.codecName, instanceInfo.videoCodecType);
 }
 
 void EventManager::OnInstanceUpdateInfoEvent(Media::Meta &meta)

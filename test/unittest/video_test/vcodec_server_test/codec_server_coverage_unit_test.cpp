@@ -365,7 +365,7 @@ HWTEST_F(CodecServerUnitTest, State_Test_Start_001, TestSize.Level1)
         CodecServer::CodecStatus::FLUSHED,
     };
     CreateHCodecByMime();
-    EXPECT_CALL(*codecBaseMock_, Start()).Times(testList.size()).WillRepeatedly(Return(AVCS_ERR_OK));
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(testList.size()).WillRepeatedly(Return(AVCS_ERR_OK));
     EXPECT_CALL(*codecBaseMock_, GetOutputFormat()).Times(testList.size()).WillRepeatedly(Return(AVCS_ERR_OK));
     for (auto &val : testList) {
         server_->status_ = val;
@@ -418,7 +418,7 @@ HWTEST_F(CodecServerUnitTest, State_Test_Invalid_Start_003, TestSize.Level1)
     server_->status_ = CodecServer::CodecStatus::FLUSHED;
 
     int32_t err = AVCS_ERR_UNKNOWN;
-    EXPECT_CALL(*codecBaseMock_, Start).Times(1).WillOnce(Return(err));
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1).WillOnce(Return(err));
 
     int32_t ret = server_->Start();
     EXPECT_EQ(ret, err);

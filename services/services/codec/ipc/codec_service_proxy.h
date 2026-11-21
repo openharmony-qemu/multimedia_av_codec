@@ -62,6 +62,7 @@ public:
     void SetListener(const sptr<CodecListenerStub> &listener);
     int32_t SetCustomBuffer(std::shared_ptr<AVBuffer> buffer) override;
     int32_t NotifyMemoryExchange(const bool exchangeFlag) override;
+    int32_t SetReclaimCallback() override;
 
 private:
     static inline BrokerDelegator<CodecServiceProxy> delegator_;

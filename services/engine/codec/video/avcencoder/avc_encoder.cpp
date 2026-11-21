@@ -921,8 +921,9 @@ void AvcEncoder::FillAvcInitParams(AVC_ENC_INIT_PARAM &param)
     param.profile = TranslateEncProfile(avcProfile_);
 }
 
-int32_t AvcEncoder::Start()
+int32_t AvcEncoder::Start(uint32_t *lackSize)
 {
+    (void)lackSize;
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(callback_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Start codec failed: callback is null");
     CHECK_AND_RETURN_RET_LOG((state_ == State::CONFIGURED || state_ == State::FLUSHED), AVCS_ERR_INVALID_STATE,

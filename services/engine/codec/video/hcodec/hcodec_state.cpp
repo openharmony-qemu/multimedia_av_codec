@@ -89,6 +89,7 @@ void HCodec::BaseState::ReplyErrorCode(MsgId id, int32_t err)
         return;
     }
     ParamSP reply = make_shared<ParamBundle>();
+    reply->SetValue("lackSize", codec_->lackSize_);
     reply->SetValue("err", err);
     codec_->PostReply(id, reply);
 }
@@ -389,7 +390,18 @@ void HCodec::InitializedState::OnStart(const MsgInfo &info)
         codec_->ChangeStateTo(codec_->startingState_);
     } else {
         SLOGE("set omx to idle failed, ret=%d", ret);
-        ReplyErrorCode(info.id, AVCS_ERR_UNKNOWN);
+        switch (ret) {
+            case OMX_ErrorInsufficientResources:
+                ReplyErrorCode(info.id, AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES);
+                break;
+            case OMX_ErrorDynamicResourcesUnavailable:
+                codec_->UpdateBufferAllocFailStats();
+                ReplyErrorCode(info.id, AVCS_ERR_NO_MEMORY);
+                break;
+            default:
+                ReplyErrorCode(info.id, AVCS_ERR_UNKNOWN);
+                break;
+        }
     }
 }
 
@@ -494,6 +506,7 @@ void HCodec::StartingState::OnCodecEvent(CodecEventType event, uint32_t data1, u
         SLOGI("omx now executing");
         ReplyStartMsg(AVCS_ERR_OK);
         codec_->SubmitAllBuffersOwnedByUs();
+        codec_->ReportBufferAllocStats();
         codec_->ChangeStateTo(codec_->runningState_);
     }
 }
@@ -508,7 +521,10 @@ void HCodec::StartingState::ReplyStartMsg(int32_t errCode)
     MsgInfo msg {MsgWhat::START, 0, nullptr};
     if (codec_->GetFirstSyncMsgToReply(msg)) {
         SLOGI("start %s", (errCode == 0) ? "succ" : "failed");
-        ReplyErrorCode(msg.id, errCode);
+        ParamSP reply = make_shared<ParamBundle>();
+        reply->SetValue("lackSize", codec_->lackSize_);
+        reply->SetValue<int32_t>("err", errCode);
+        codec_->PostReply(msg.id, reply);
     } else {
         SLOGE("there should be a start msg to reply");
     }
