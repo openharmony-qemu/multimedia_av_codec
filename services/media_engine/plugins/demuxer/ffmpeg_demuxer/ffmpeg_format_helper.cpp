@@ -1387,7 +1387,7 @@ void FFmpegFormatHelper::ParseRawvideoInfo(const AVStream& avStream, Meta &forma
 
 void FFmpegFormatHelper::ParseSitTrackInfo(const AVStream& avStream, Meta& format)
 {
-    MEDIA_LOG_I("Parse sit track Info, stream index is " PUBLIC_LOG_D32, avStream->index);
+    MEDIA_LOG_I("Parse sit track Info, stream index is " PUBLIC_LOG_D32, avStream.index);
     const AVDictionaryEntry* isSitTrack = av_dict_get(avStream.metadata, "is_sit_track", NULL, 0);
     FALSE_RETURN_MSG(isSitTrack != nullptr, "is_sit_track does not exist");
     if (!strcmp(isSitTrack->value, "1")) {

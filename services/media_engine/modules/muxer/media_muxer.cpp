@@ -46,7 +46,7 @@ constexpr uint32_t MAX_BUFFER_COUNT = 10;
 const std::unordered_map<OutputFormat, std::set<std::string>> MUX_FORMAT_INFO = {
     {OutputFormat::MPEG_4, {MimeType::AUDIO_MPEG, MimeType::AUDIO_AAC,
                             MimeType::VIDEO_AVC, MimeType::VIDEO_MPEG4,
-                            MimeType::VIDEO_HEVC,
+                            MimeType::VIDEO_HEVC, MimeType::AUDIO_RAW,
                             MimeType::IMAGE_JPG, MimeType::IMAGE_PNG,
                             MimeType::IMAGE_BMP, MimeType::TIMED_METADATA}},
     {OutputFormat::M4A, {MimeType::AUDIO_AAC,

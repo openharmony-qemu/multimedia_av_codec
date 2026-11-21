@@ -31,6 +31,9 @@ namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
 constexpr int32_t BOX_TYPE_LEN = 4;
+constexpr int32_t INDEX_ZERO = 0;
+constexpr int32_t INDEX_ONE = 1;
+constexpr int32_t INDEX_TWO = 2;
 
 std::shared_ptr<TimedMetaTrack> TimedMetaTrackFactory::CreateTimedMetaTrack(std::string mimeType,
     std::shared_ptr<BasicBox> moov, std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta,
@@ -300,9 +303,9 @@ std::shared_ptr<HdlrBox> MovSitTrack::CreateHdlrBox()
     movHdlrBox->predefined_ = predefined_;
     movHdlrBox->handlerType_ = hdlrType_;
     movHdlrBox->manufacturer_ = manufacturer_;
-    movHdlrBox->reserved_[0] = 1;
-    movHdlrBox->reserved_[1] = 0;
-    movHdlrBox->reserved_[2] = 0;
+    movHdlrBox->reserved_[INDEX_ZERO] = 1;
+    movHdlrBox->reserved_[INDEX_ONE] = 0;
+    movHdlrBox->reserved_[INDEX_TWO] = 0;
     movHdlrBox->nameSize_ = hdlrName_.size();
     movHdlrBox->name_ = hdlrName_;
     return movHdlrBox;
@@ -320,7 +323,9 @@ std::shared_ptr<HdlrBox> MovSitTrack::CreateMdiaMinfHdlrBox()
     movHdlrBox->predefined_ = FourCC2U32("dhlr");
     movHdlrBox->handlerType_ = FourCC2U32("alis");
     movHdlrBox->manufacturer_ = FourCC2U32("appl");
-    memset(movHdlrBox->reserved_, 0, sizeof(movHdlrBox->reserved_));
+    movHdlrBox->reserved_[INDEX_ZERO] = 0;
+    movHdlrBox->reserved_[INDEX_ONE] = 0;
+    movHdlrBox->reserved_[INDEX_TWO] = 0;
     movHdlrBox->nameSize_ = 20;
     movHdlrBox->name_ = "Core Media Data Handler";
     return movHdlrBox;
