@@ -29,6 +29,8 @@ constexpr double BUFFER_LOW_LIMIT = 0.3;
 constexpr double BYTE_TO_BIT = 8.0;
 constexpr size_t RETRY_TIMES = 15000;
 constexpr unsigned int SLEEP_TIME = 1;
+constexpr int64_t INVALID_SEGMENT_SEQ = -1;
+constexpr int32_t INVALID_STREAM_ID = -1;
 
 DashMediaDownloader::DashMediaDownloader(std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader)
 {
@@ -237,7 +239,7 @@ void DashMediaDownloader::UpdateDownloadFinished(int streamId)
     std::shared_ptr<DashSegment> seg;
     DashMpdGetRet getRet = mpdDownloader_->GetNextSegmentByStreamId(streamId, seg);
     MEDIA_LOG_I("GetNextSegmentByStreamId " PUBLIC_LOG_D32 ", ret=" PUBLIC_LOG_D32, streamId, getRet);
-    if (seg != nullptr) {
+    if (FindNextDownloadableSegment(segmentDownloader, streamId, seg, getRet)) {
         segmentDownloader->Open(seg);
     } else if (getRet == DASH_MPD_GET_FINISH) {
         segmentDownloader->SetAllSegmentFinished();
@@ -634,11 +636,44 @@ void DashMediaDownloader::GetSegmentToDownload(int downloadStreamId, bool stream
         }
     }
     
-    if (segment != nullptr) {
+    if (FindNextDownloadableSegment(segmentDownloader, downloadStreamId, segment, ret)) {
         segmentDownloader->Open(segment);
     } else if (ret == DASH_MPD_GET_FINISH) {
         segmentDownloader->SetAllSegmentFinished();
     }
+}
+
+bool DashMediaDownloader::FindNextDownloadableSegment(
+    const std::shared_ptr<DashSegmentDownloader> &segmentDownloader, int32_t downloadStreamId,
+    std::shared_ptr<DashSegment> &segment, DashMpdGetRet &ret)
+{
+    int64_t lastSkippedSeq = INVALID_SEGMENT_SEQ;
+    int32_t lastSkippedStreamId = INVALID_STREAM_ID;
+    while (segment != nullptr) {
+        if (segment->streamId_ == lastSkippedStreamId && segment->numberSeq_ == lastSkippedSeq) {
+            // cursor did not advance, stop instead of re-downloading the same cached segment
+            segment = nullptr;
+            return false;
+        }
+        DashSegmentCacheState cacheState =
+            segmentDownloader->GetSegmentCacheState(segment->streamId_, segment->numberSeq_);
+        if (cacheState == DASH_SEGMENT_CACHED) {
+            MEDIA_LOG_I("skip cached segment, streamId: " PUBLIC_LOG_D32 ", seq: " PUBLIC_LOG_D64,
+                downloadStreamId, segment->numberSeq_);
+            lastSkippedStreamId = segment->streamId_;
+            lastSkippedSeq = segment->numberSeq_;
+            ret = mpdDownloader_->GetNextSegmentByStreamId(downloadStreamId, segment);
+            continue;
+        }
+        if (cacheState == DASH_SEGMENT_DOWNLOADING) {
+            // its own done-callback will drive the chain
+            MEDIA_LOG_I("segment downloading, streamId: " PUBLIC_LOG_D32 ", seq: " PUBLIC_LOG_D64,
+                downloadStreamId, segment->numberSeq_);
+            return false;
+        }
+        break;
+    }
+    return segment != nullptr;
 }
 
 void DashMediaDownloader::CleanVideoSegmentBuffer(bool &bufferCleanFlag, int64_t &remainLastNumberSeq)

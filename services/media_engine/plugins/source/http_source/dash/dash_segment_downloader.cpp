@@ -179,6 +179,10 @@ void DashSegmentDownloader::CloseInternal(bool isAsync, bool isClean)
     if (CheckDownloadRequest(request)) {
         request->Close();
     }
+    if (mediaSegment_ != nullptr) {
+        // The request is stopped, no done-callback will arrive for it anymore.
+        mediaSegment_->isDownloading_ = false;
+    }
 }
 
 void DashSegmentDownloader::Close(bool isAsync, bool isClean)
@@ -885,7 +889,7 @@ void DashSegmentDownloader::UpdateBufferSegment(const std::shared_ptr<DashBuffer
         MEDIA_LOG_I("SaveData eos:streamId:" PUBLIC_LOG_D32 ", segmentNum:" PUBLIC_LOG_D64 ", contentLength:"
             PUBLIC_LOG_ZU ", bufferPosHead:" PUBLIC_LOG_ZU  " ,bufferPosEnd:" PUBLIC_LOG_ZU,
             mediaSegment->streamId_, mediaSegment->numberSeq_, mediaSegment->contentLength_,
-            mediaSegment->bufferPosHead_, mediaSegment->bufferPosTail_);
+            mediaSegment->bufferPosHead_.load(), mediaSegment->bufferPosTail_.load());
     }
 }
 
@@ -984,14 +988,20 @@ uint32_t DashSegmentDownloader::GetRingBufferCapacity() const
     return ringBufferCapcity_;
 }
 
-void DashSegmentDownloader::PutRequestIntoDownloader(uint64_t duration, int64_t startPos, int64_t endPos,
-                                                     const std::string &url)
+std::shared_ptr<DownloadRequest> DashSegmentDownloader::CreateSegmentRequest(uint64_t duration, int64_t startPos,
+                                                                             int64_t endPos, const std::string &url)
 {
     auto weakDownloader = weak_from_this();
-    auto realStatusCallback = [weakDownloader](DownloadStatus &&status, std::shared_ptr<Downloader> &downloader,
-        std::shared_ptr<DownloadRequest> &request) {
+    auto segment = mediaSegment_;
+    auto realStatusCallback = [weakDownloader, segment](DownloadStatus &&status,
+        std::shared_ptr<Downloader> &downloader, std::shared_ptr<DownloadRequest> &request) {
         auto shareDownloader = weakDownloader.lock();
         FALSE_RETURN_MSG(shareDownloader != nullptr, "realStatusCb, dash seg downloader already destructed.");
+        // Any status callback here means the request failed or was aborted, so the segment is no longer
+        // downloading. Otherwise a stale "downloading" state would block the download chain forever.
+        if (segment != nullptr) {
+            segment->isDownloading_ = false;
+        }
         auto downloaderPtr = shareDownloader->GetDownloader();
         FALSE_RETURN_MSG(downloaderPtr != nullptr, "downloaderPtr is nullptr");
         if (!shareDownloader->statusCallback_) {
@@ -1006,10 +1016,7 @@ void DashSegmentDownloader::PutRequestIntoDownloader(uint64_t duration, int64_t 
         shareDownloader->UpdateDownloadFinished(url, location);
     };
 
-    bool requestWholeFile = true;
-    if (startPos >= 0 && endPos > 0) {
-        requestWholeFile = false;
-    }
+    bool requestWholeFile = !(startPos >= 0 && endPos > 0);
     RequestInfo requestInfo;
     requestInfo.url = url;
     requestInfo.timeoutMs = HTTP_TIME_OUT_MS;
@@ -1021,11 +1028,26 @@ void DashSegmentDownloader::PutRequestIntoDownloader(uint64_t duration, int64_t 
     if (!requestWholeFile && (endPos > startPos)) {
         request->SetRangePos(startPos, endPos);
     }
-    MEDIA_LOG_I("PutRequestIntoDownloader:range=" PUBLIC_LOG_D64 "-" PUBLIC_LOG_D64, startPos, endPos);
+    return request;
+}
+
+void DashSegmentDownloader::PutRequestIntoDownloader(uint64_t duration, int64_t startPos, int64_t endPos,
+                                                     const std::string &url)
+{
+    auto request = CreateSegmentRequest(duration, startPos, endPos, url);
+    MEDIA_LOG_I("PutRequestIntoDownloader:range=" PUBLIC_LOG_D64 "-" PUBLIC_LOG_D64 ", url=" PUBLIC_LOG_S,
+        startPos, endPos, url.c_str());
+    if (url.empty()) {
+        MEDIA_LOG_W("PutRequestIntoDownloader: url is empty, request will fail. range=" PUBLIC_LOG_D64 "-"
+            PUBLIC_LOG_D64, startPos, endPos);
+    }
 
     isCleaningBuffer_.store(false);
     auto downloader = GetDownloader();
     if (downloader) {
+        if (mediaSegment_ != nullptr) {
+            mediaSegment_->isDownloading_ = true;
+        }
         downloader->Download(request, -1); // -1
         downloader->Start();
     }
@@ -1064,6 +1086,7 @@ void DashSegmentDownloader::UpdateDownloadFinished(const std::string& url, const
             CalculateBitRate(fragmentSize, duration);
         }
         mediaSegment_->isEos_ = true;
+        mediaSegment_->isDownloading_ = false;
         if (mediaSegment_->isLast_) {
             MEDIA_LOG_I("AllSegmentFinish streamId: " PUBLIC_LOG_D32 " download complete", streamId_);
             isAllSegmentFinished_.store(true);
@@ -1143,6 +1166,27 @@ void DashSegmentDownloader::SetAppUid(int32_t appUid)
 bool DashSegmentDownloader::IsAllSegmentFinished() const
 {
     return isAllSegmentFinished_.load();
+}
+
+DashSegmentCacheState DashSegmentDownloader::GetSegmentCacheState(int64_t streamId, int64_t numberSeq)
+{
+    std::lock_guard<std::mutex> lock(segmentMutex_);
+    auto it = std::find_if(segmentList_.begin(), segmentList_.end(),
+        [streamId, numberSeq](const std::shared_ptr<DashBufferSegment> &item) -> bool {
+            return item->streamId_ == streamId && item->numberSeq_ == numberSeq;
+        });
+    if (it == segmentList_.end()) {
+        return DASH_SEGMENT_NOT_CACHED;
+    }
+    if ((*it)->isEos_ && (*it)->bufferPosTail_ > (*it)->bufferPosHead_) {
+        return DASH_SEGMENT_CACHED;
+    }
+    // Only a segment with an outstanding request is really downloading. A stale entry left by a
+    // failed or aborted request must be treated as not cached so that it can be re-opened.
+    if ((*it)->isDownloading_) {
+        return DASH_SEGMENT_DOWNLOADING;
+    }
+    return DASH_SEGMENT_NOT_CACHED;
 }
 
 void DashSegmentDownloader::NotifyInitSuccess()
