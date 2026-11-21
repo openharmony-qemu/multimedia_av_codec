@@ -27,6 +27,7 @@
         "av_codec_support_codec",
         "av_codec_support_codeclist",
         "av_codec_support_hcodec",
+        "av_codec_support_process_priority",
         "av_codec_support_demuxer",
         "av_codec_support_source",
         "av_codec_support_muxer",
@@ -71,6 +72,7 @@
       "deps": {
         "components": [
           "opus",
+          "ability_runtime",
           "access_token",
           "netmanager_base",
           "bounds_checking_function",
@@ -116,7 +118,8 @@
           "certificate_manager",
           "api_metrics",
           "egl",
-          "opengles"
+          "opengles",
+          "memmgr"
         ],
         "third_party": []
       },
@@ -168,7 +171,8 @@
                 "avcodec_info.h",
                 "avcodec_list.h",
                 "avcodec_mime_type.h",
-                "avcodec_monitor.h"
+                "avcodec_monitor.h",
+                "avcodec_external_comm.h"
               ],
               "header_base": "//foundation/multimedia/av_codec/interfaces/inner_api/native"
             }

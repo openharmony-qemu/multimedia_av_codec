@@ -37,7 +37,7 @@ config("av_codec_service_config") {
     "-Wextra",
     "-Wimplicit-fallthrough",
     "-Wsign-compare",
-    "-Wunused-parameter",
+    "-Wno-unused-parameter",
   ]
 
   include_dirs = [
@@ -68,6 +68,7 @@ config("av_codec_service_config") {
     "$av_codec_root_dir/services/services/codeclist/server",
     "$av_codec_root_dir/services/services/common",
     "$av_codec_root_dir/services/services/common/event_manager",
+    "$av_codec_root_dir/services/services/common/reclaim_manager",
     "$av_codec_root_dir/services/services/factory",
     "$av_codec_root_dir/services/services/muxer/ipc",
     "$av_codec_root_dir/services/services/muxer/server",
@@ -137,10 +138,12 @@ ohos_shared_library("av_codec_service") {
       "codec/server/video/codec_factory.cpp",
       "codec/server/video/codec_param_checker.cpp",
       "codec/server/video/codec_server.cpp",
+      "codec/server/video/codec_server_decoded_buffer.cpp",
       "codec/server/video/post_processing/dynamic_controller.cpp",
       "codec/server/video/post_processing/dynamic_interface.cpp",
       "codec/server/video/post_processing/state_machine.cpp",
       "codec/server/video/temporal_scalability.cpp",
+      "common/reclaim_manager/reclaim_manager.cpp",
     ]
   }
   if (av_codec_support_codeclist) {
@@ -174,6 +177,7 @@ ohos_shared_library("av_codec_service") {
   ]
 
   external_deps = [
+    "ability_runtime:ability_manager",
     "access_token:libaccesstoken_sdk",
     "c_utils:utils",
     "ffmpeg:libohosffmpeg",

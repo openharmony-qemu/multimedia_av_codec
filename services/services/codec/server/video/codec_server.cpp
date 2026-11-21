@@ -40,12 +40,15 @@
 #include "imedia_key_session_service.h"
 #endif
 #include "event_manager.h"
+#include "avcodec_server_manager.h"
+#include "reclaim_manager.h"
 #include "xperf_service_action_type.h"
 #include "xperf_service_client.h"
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "CodecServer"};
 constexpr uint32_t BUFFER_IS_EOS = 1;
+constexpr uint32_t RECLAIM_START_WAIT_MS = 1000; // oft 1000ms
 
 const std::map<OHOS::MediaAVCodec::CodecServer::CodecStatus, std::string> CODEC_STATE_MAP = {
     {OHOS::MediaAVCodec::CodecServer::UNINITIALIZED, "uninitialized"},
@@ -181,6 +184,11 @@ int32_t CodecServer::Init(AVCodecType type, bool isMimeType, const std::string &
     StatusChanged(INITIALIZED, false);
     InitFramerateCalculator(callerInfo);
     SetInstanceInfo(type, isMimeType, name, callerInfo);
+
+    if (codecType_ == AVCODEC_TYPE_VIDEO_DECODER && vcodecType_ == VideoCodecType::DECODER_HARDWARE) {
+        ReclaimManager::EvaluateContext ctx{caller_.pid, 0};
+        ReclaimManager::GetInstance().TryEvaluateAsync(ReclaimManager::Trigger::CREATE_HW_OVER_LIMIT, ctx);
+    }
 
     XperfServiceClient::GetInstance().NotifyToXperf(DomainId::AVCODEC, AvcodecEventCode::AVCODEC_INIT, "Init");
 
@@ -360,7 +368,7 @@ void CodecServer::ReportResolutionInfo(const Format &config)
             statisticsMeta.SetData(EventInfoExtentedKey::HEIGHT.data(), height);
         }
     }
-    
+
     CHECK_AND_RETURN_LOG_WITH_TAG(width > 0 && height > 0,
         "Invalid resolution: width %{public}d, height %{public}d", width, height);
 
@@ -442,8 +450,46 @@ void CodecServer::StartInputParamTask()
     inputParamTask_->Start();
 }
 
+int32_t CodecServer::StartCodecBaseWithReclaim(uint32_t &lackSize)
+{
+    int32_t ret = codecBase_->Start(&lackSize);
+    if (ret != AVCS_ERR_NO_MEMORY && ret != AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES) {
+        return ret;
+    }
+    if (ret == AVCS_ERR_NO_MEMORY && lackSize == 0) {
+        return ret;
+    }
+    if (codecType_ != AVCODEC_TYPE_VIDEO_DECODER || vcodecType_ != VideoCodecType::DECODER_HARDWARE) {
+        return ret;
+    }
+    ReclaimManager::Trigger trigger = (ret == AVCS_ERR_NO_MEMORY) ?
+        ReclaimManager::Trigger::MEM_INSUFFICIENT : ReclaimManager::Trigger::CREATE_HW_OVER_LIMIT;
+    ReclaimManager::EvaluateContext ctx{caller_.pid, ret == AVCS_ERR_NO_MEMORY ? lackSize : 0};
+    AVCODEC_LOGW_WITH_TAG("Start failed, trigger reclaim, ret:%{public}d, trigger:%{public}d, "
+        "lackSize:%{public}u, instanceId:%{public}d, callerPid:%{public}d", ret,
+        static_cast<int32_t>(trigger), ctx.lackMemorySize, instanceId_, caller_.pid);
+    auto &rm = ReclaimManager::GetInstance();
+    auto ticket = rm.TryEvaluateAsync(trigger, ctx, instanceId_);
+    if (ticket != nullptr) {
+        AVCODEC_LOGI_WITH_TAG("Wait async reclaim for start retry, instanceId:%{public}d", instanceId_);
+        rm.WaitForAsyncEvaluate(ticket, RECLAIM_START_WAIT_MS);
+    } else {
+        return ret;
+    }
+    if (rm.IsVictimReserved(instanceId_)) {
+        AVCODEC_LOGI_WITH_TAG("Instance reserved as reclaim victim, skip start retry, instanceId:%{public}d",
+            instanceId_);
+        return ret;
+    }
+    ret = codecBase_->Start(&lackSize);
+    AVCODEC_LOGI_WITH_TAG("Start retry after reclaim, ret:%{public}d, instanceId:%{public}d",
+        ret, instanceId_);
+    return ret;
+}
+
 int32_t CodecServer::Start()
 {
+    uint32_t lackSize = 0;
     SetFreeStatus(false);
     std::lock_guard<std::shared_mutex> lock(mutex_);
     if (isLocalReleaseMode_) {
@@ -464,9 +510,10 @@ int32_t CodecServer::Start()
     if (std::atomic_load(&temporalScalability_) != nullptr && isCreateSurface_ && !isSetParameterCb_) {
         StartInputParamTask();
     }
+    InitDecodedOutputPublishing();
     int32_t ret = StartPostProcessing();
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Start post processing failed");
-    ret = codecBase_->Start();
+    ret = StartCodecBaseWithReclaim(lackSize);
     if (ret != AVCS_ERR_OK) {
         (void)StopPostProcessing();
         StatusChanged(ERROR);
@@ -496,6 +543,7 @@ int32_t CodecServer::Stop()
 {
     SetFreeStatus(true);
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    InvalidateDecodedOutputs(true, true);
     if (isLocalReleaseMode_) {
         {
             std::unique_lock<std::mutex> lock1(releaseBufferMutex_);
@@ -513,13 +561,13 @@ int32_t CodecServer::Stop()
                                       AVCS_ERR_INVALID_STATE, "In invalid state, %{public}s",
                                       GetStatusDescription(status_).data());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecBase_ != nullptr, AVCS_ERR_NO_MEMORY, "Codecbase is nullptr");
-    
+
     auto temporal = std::atomic_load(&temporalScalability_);
     if (temporal != nullptr && inputParamTask_ != nullptr) {
         temporal->SetBlockQueueActive();
         inputParamTask_->Stop();
     }
-    
+
     int32_t retPostProcessing = StopPostProcessing();
     int32_t retCodec = codecBase_->Stop();
     CodecStopEventWrite(caller_.pid, caller_.uid, instanceId_);
@@ -528,9 +576,11 @@ int32_t CodecServer::Stop()
         return (retCodec == AVCS_ERR_OK) ? retPostProcessing : retCodec;
     }
     if (isSurfaceMode_ && codecType_ == AVCODEC_TYPE_VIDEO_DECODER && pushBlankBufferOnShutdown_) {
-        SurfaceTools::GetInstance().CleanCache(instanceId_,
-            SurfaceUtils::GetInstance()->GetSurface(surfaceId_), true);
+        SurfaceTools::GetInstance().CleanCache(instanceId_, SurfaceUtils::GetInstance()->GetSurface(surfaceId_), true);
     }
+    inflightInputBuffers_.store(0);
+    inflightOutputBuffers_.store(0);
+    AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, 0);
     StatusChanged(CONFIGURED);
     OnInstanceMemoryResetEvent();
     OnInstanceEncodeEndEvent();
@@ -567,6 +617,8 @@ int32_t CodecServer::Flush()
         StatusChanged(ERROR);
         return (retPostProcessing != AVCS_ERR_OK) ? retPostProcessing : retCodec;
     }
+    inflightInputBuffers_.store(0);
+    inflightOutputBuffers_.store(0);
     StatusChanged(FLUSHED);
     if (framerateCalculator_) {
         framerateCalculator_->OnStopped(false);
@@ -608,10 +660,38 @@ int32_t CodecServer::NotifyEos()
     return ret;
 }
 
+int32_t CodecServer::SetReclaimCallback(const std::function<void()> &onReclaim)
+{
+    (void)onReclaim;
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    if (status_ != INITIALIZED && status_ != CONFIGURED) {
+        AVCODEC_LOGW_WITH_TAG("Reclaim register rejected, status:%{public}d, only before first Start", status_);
+        return AVCS_ERR_INVALID_STATE;
+    }
+    if (reclaimRegistered_) {
+        AVCODEC_LOGW_WITH_TAG("Reclaim callback already registered, reset first");
+        return AVCS_ERR_INVALID_OPERATION;
+    }
+    reclaimRegistered_ = true;
+    return AVCS_ERR_OK;
+}
+
+bool CodecServer::IsReclaimRegistered()
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return reclaimRegistered_;
+}
+
+bool CodecServer::HasUserHeldBuffers() const
+{
+    return inflightInputBuffers_.load() > 0 || inflightOutputBuffers_.load() > 0;
+}
+
 int32_t CodecServer::Reset()
 {
     SetFreeStatus(true);
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    InvalidateDecodedOutputs(true, true);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecBase_ != nullptr, AVCS_ERR_NO_MEMORY, "Codecbase is nullptr");
     drmDecryptor_ = nullptr;
     auto retiredTemporal = std::atomic_exchange(&temporalScalability_, std::shared_ptr<TemporalScalability>{});
@@ -626,6 +706,11 @@ int32_t CodecServer::Reset()
     if (sfdManager_) {
         sfdManager_->CleanResources();
     }
+    if (ret == AVCS_ERR_OK) {
+        inflightInputBuffers_.store(0);
+        inflightOutputBuffers_.store(0);
+        AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, 0);
+    }
     CodecStatus newStatus = (ret == AVCS_ERR_OK ? INITIALIZED : ERROR);
     StatusChanged(newStatus);
     ret = ReleasePostProcessing();
@@ -638,6 +723,8 @@ int32_t CodecServer::Reset()
         isSurfaceMode_ = false;
         isModeConfirmed_ = false;
         pushBlankBufferOnShutdown_ = false;
+        reclaimRegistered_ = false;
+        (void)AVCodecServerManager::GetInstance().SetReclaimSubscribed(instanceId_, false);
     }
     OnInstanceMemoryResetEvent();
     OnInstanceEncodeEndEvent();
@@ -651,6 +738,7 @@ int32_t CodecServer::Release()
 {
     SetFreeStatus(true);
     std::lock_guard<std::shared_mutex> lock(mutex_);
+    InvalidateDecodedOutputs(true, true);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecBase_ != nullptr, AVCS_ERR_NO_MEMORY, "Codecbase is nullptr");
     drmDecryptor_ = nullptr;
     auto retiredTemporal = std::atomic_exchange(&temporalScalability_, std::shared_ptr<TemporalScalability>{});
@@ -681,6 +769,7 @@ int32_t CodecServer::Release()
     if (ret == AVCS_ERR_OK) {
         isSurfaceMode_ = false;
         isModeConfirmed_ = false;
+        AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, 0);
     }
     if (framerateCalculator_) {
         framerateCalculator_->OnStopped();
@@ -737,12 +826,15 @@ int32_t CodecServer::SetOutputSurface(sptr<Surface> surface)
                                       GetStatusDescription(status_).data());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecBase_ != nullptr, AVCS_ERR_NO_MEMORY, "Codecbase is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(surface != nullptr, AVCS_ERR_NO_MEMORY, "Surface is nullptr");
+    InvalidateDecodedOutputs(false, false);
     int32_t ret = AVCS_ERR_OK;
     if (postProcessing_) {
         ret = SetOutputSurfaceForPostProcessing(surface);
     } else {
         ret = codecBase_->SetOutputSurface(surface);
     }
+    // Invalidate callbacks started before/during the switch without discarding surviving source-object bindings.
+    InvalidateDecodedOutputs(ret != AVCS_ERR_OK, false); // A failed switch closes export conservatively.
     surfaceId_ = surface->GetUniqueId();
     isSurfaceMode_ = (ret == AVCS_ERR_OK);
 #ifdef EMULATOR_ENABLED
@@ -825,6 +917,9 @@ int32_t CodecServer::QueueInputBuffer(uint32_t index, AVCodecBufferInfo info, AV
         std::shared_lock<std::shared_mutex> lock(mutex_);
         ret = QueueInputBufferIn(index);
     }
+    if (ret == AVCS_ERR_OK) {
+        inflightInputBuffers_.fetch_sub(1);
+    }
     return ret;
 }
 
@@ -864,6 +959,94 @@ int32_t CodecServer::QueueInputParameter(uint32_t index)
 {
     (void)index;
     return AVCS_ERR_UNSUPPORT;
+}
+
+void CodecServer::InvalidateDecodedOutputs(bool closePublication, bool clearBindings)
+{
+    std::lock_guard<std::mutex> lock(decodedOutputMutex_);
+    decodedOutputGeneration_ =
+        decodedOutputGeneration_ == std::numeric_limits<uint64_t>::max() ? 0 : decodedOutputGeneration_ + 1;
+    decodedOutputFrames_.clear();
+    decodedOutputPublishing_ = decodedOutputPublishing_ && !closePublication;
+    if (clearBindings) {
+        decodedSurfaceBindings_.clear();
+    }
+}
+
+sptr<SurfaceBuffer> CodecServer::ResolveDecodedSurface(const std::shared_ptr<AVBuffer> &buffer,
+    uint64_t generation)
+{
+    std::lock_guard<std::mutex> lock(decodedOutputMutex_);
+    if (!decodedOutputPublishing_ || generation != decodedOutputGeneration_ || buffer == nullptr) {
+        return nullptr;
+    }
+    for (auto it = decodedSurfaceBindings_.begin(); it != decodedSurfaceBindings_.end();) {
+        if (it->second.source.expired()) {
+            it = decodedSurfaceBindings_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const auto uid = buffer->GetUniqueId();
+    if ((buffer->flag_ & AVCODEC_BUFFER_FLAG_CODEC_DATA) != 0) {
+        return nullptr;
+    }
+    if (buffer->memory_ != nullptr) {
+        auto surface = buffer->memory_->GetSurfaceBuffer();
+        if (surface == nullptr || buffer->memory_->GetSize() <= 0 ||
+            (surface->GetUsage() & BUFFER_USAGE_PROTECTED) != 0) {
+            decodedSurfaceBindings_.erase(uid);
+            return nullptr;
+        }
+        decodedSurfaceBindings_[uid] = {buffer, surface};
+        return surface;
+    }
+    // Software supplies memory for each image. Missing software memory must not
+    // recover an old entity after allocation failure or a metadata-only EOS.
+    if (vcodecType_ != VideoCodecType::DECODER_HARDWARE || (buffer->flag_ & AVCODEC_BUFFER_FLAG_EOS) != 0) {
+        return nullptr;
+    }
+    auto it = decodedSurfaceBindings_.find(uid);
+    if (it == decodedSurfaceBindings_.end()) {
+        return nullptr;
+    }
+    if (it->second.source.lock() != buffer) {
+        decodedSurfaceBindings_.erase(it);
+        return nullptr;
+    }
+    return it->second.surface;
+}
+
+void CodecServer::CacheDecodedOutput(uint32_t index, const std::shared_ptr<AVBuffer> &buffer,
+    const sptr<SurfaceBuffer> &surface, uint64_t generation)
+{
+    // Resolver already validated the entity; construct outside the cache lock.
+    auto snapshot = CreateDecodedSnapshot(buffer, surface);
+    std::lock_guard<std::mutex> lock(decodedOutputMutex_);
+    if (decodedOutputPublishing_ && generation == decodedOutputGeneration_) {
+        decodedOutputFrames_[index] = std::move(snapshot);
+    }
+}
+
+int32_t CodecServer::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+{
+    buffer.reset();
+    std::shared_lock<std::shared_mutex> freeLock(freeMutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!isFree_, AVCS_ERR_INVALID_STATE, "Output is closing");
+    std::shared_lock<std::shared_mutex> stateLock(mutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(status_ == RUNNING || status_ == END_OF_STREAM,
+        AVCS_ERR_INVALID_STATE, "Decoder is not running");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(drmDecryptor_ == nullptr && codecName_.find(".secure") == std::string::npos,
+        AVCS_ERR_UNSUPPORT, "DRM output export is unsupported");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecType_ == AVCODEC_TYPE_VIDEO_DECODER && isSurfaceMode_ &&
+        !postProcessing_ && !isLocalReleaseMode_, AVCS_ERR_INVALID_OPERATION, "Unsupported output mode");
+    std::lock_guard<std::mutex> lock(decodedOutputMutex_);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(decodedOutputPublishing_, AVCS_ERR_INVALID_STATE, "Output is closing");
+    auto it = decodedOutputFrames_.find(index);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(it != decodedOutputFrames_.end(), AVCS_ERR_INVALID_VAL, "Output is not ready");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(it->second != nullptr, AVCS_ERR_UNSUPPORT, "No exported image");
+    buffer = CreateDecodedSnapshot(it->second, it->second->memory_->GetSurfaceBuffer()); // Protect cached metadata
+    return buffer != nullptr ? AVCS_ERR_OK : AVCS_ERR_NO_MEMORY;
 }
 
 int32_t CodecServer::GetOutputFormat(Format &format)
@@ -935,6 +1118,7 @@ int32_t CodecServer::SetDecryptConfig(const sptr<DrmStandard::IMediaKeySessionSe
         drmDecryptor_ = std::make_shared<CodecDrmDecrypt>();
     }
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(drmDecryptor_ != nullptr, AVCS_ERR_NO_MEMORY, "drmDecryptor is nullptr");
+    InvalidateDecodedOutputs(true, true);
     drmDecryptor_->SetDecryptionConfig(keySession, svpFlag);
     return AVCS_ERR_OK;
 }
@@ -962,17 +1146,26 @@ int32_t CodecServer::ReleaseOutputBuffer(uint32_t index, bool render)
         }
         framerateCalculator_->OnFrameConsumed(pts, render);
     }
+    int32_t ret;
     if (postProcessing_) {
-        return ReleaseOutputBufferOfPostProcessing(index, render);
+        ret = ReleaseOutputBufferOfPostProcessing(index, render);
     } else {
-        return ReleaseOutputBufferOfCodec(index, render);
+        ret = ReleaseOutputBufferOfCodec(index, render);
     }
+    if (ret == AVCS_ERR_OK) {
+        inflightOutputBuffers_.fetch_sub(1);
+    }
+    return ret;
 }
 
 int32_t CodecServer::ReleaseOutputBufferOfCodec(uint32_t index, bool render)
 {
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecBase_ != nullptr, AVCS_ERR_NO_MEMORY, "Codecbase is nullptr");
 
+    {
+        std::lock_guard<std::mutex> lock(decodedOutputMutex_);
+        decodedOutputFrames_.erase(index);
+    }
     int32_t ret;
     if (render) {
         ret = codecBase_->RenderOutputBuffer(index);
@@ -1281,10 +1474,13 @@ inline const std::string &CodecServer::GetStatusDescription(CodecStatus status)
     return CODEC_STATE_MAP.at(status);
 }
 
-inline void CodecServer::StatusChanged(CodecStatus newStatus, bool printLog)
+void CodecServer::StatusChanged(CodecStatus newStatus, bool printLog)
 {
     if (status_ == newStatus) {
         return;
+    }
+    if (newStatus == ERROR) {
+        InvalidateDecodedOutputs(true, true);
     }
     if (newStatus == ERROR && videoCb_ != nullptr &&
         (codecType_ == AVCODEC_TYPE_VIDEO_ENCODER || codecType_ == AVCODEC_TYPE_VIDEO_DECODER)) {
@@ -1297,6 +1493,7 @@ inline void CodecServer::StatusChanged(CodecStatus newStatus, bool printLog)
 
 void CodecServer::OnError(int32_t errorType, int32_t errorCode)
 {
+    InvalidateDecodedOutputs(true, true);
     std::lock_guard<std::shared_mutex> lock(cbMutex_);
     Media::Meta meta;
     meta.SetData(Tag::MIME_TYPE, codecMime_);
@@ -1312,6 +1509,7 @@ void CodecServer::OnError(int32_t errorType, int32_t errorCode)
 
 void CodecServer::OnOutputFormatChanged(const Format &format)
 {
+    InvalidateDecodedOutputs(false, false);
     std::lock_guard<std::shared_mutex> lock(cbMutex_);
     if (postProcessing_) {
         outputFormatChanged_ = format;
@@ -1336,6 +1534,7 @@ void CodecServer::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffe
     if (videoCb_ == nullptr || (isCreateSurface_ && !isSetParameterCb_)) {
         return;
     }
+    inflightInputBuffers_.fetch_add(1);
     if (sfdManager_) {
         sfdManager_->OnInputBufferAvailable(index, buffer);
     }
@@ -1382,9 +1581,10 @@ void CodecServer::OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &
     CHECK_AND_RETURN_LOG(videoCb_ != nullptr, "videoCb_ is nullptr!");
     videoCb_->OnOutputBufferBinded(bufferMap);
 }
- 
+
 void CodecServer::OnOutputBufferUnbinded()
 {
+    InvalidateDecodedOutputs(false, true);
     CHECK_AND_RETURN_LOG(videoCb_ != nullptr, "videoCb_ is nullptr!");
     if (sfdManager_) {
         sfdManager_->OnOutputBufferUnbinded();
@@ -1473,6 +1673,13 @@ void CodecBaseCallback::OnOutputFormatChanged(const Format &format)
     std::shared_ptr<CodecServer> codec = weakCodec_.lock();
     CHECK_AND_RETURN_LOG(codec != nullptr, "codec is nullptr!");
     codec->OnOutputFormatChanged(format);
+}
+
+void CodecBaseCallback::OnMemoryChanged(uint32_t dmaSize)
+{
+    std::shared_ptr<CodecServer> codec = weakCodec_.lock();
+    CHECK_AND_RETURN_LOG(codec != nullptr, "codec is nullptr!");
+    codec->OnMemoryChanged(dmaSize);
 }
 
 void CodecBaseCallback::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer)
@@ -1612,6 +1819,9 @@ void CodecServer::SetFreeStatus(bool isFree)
 {
     std::lock_guard<std::shared_mutex> lock(freeMutex_);
     isFree_ = isFree;
+    if (isFree) {
+        InvalidateDecodedOutputs(true, false);
+    }
 }
 
 int32_t CodecServer::CreatePostProcessing(const Format& format)
@@ -1988,6 +2198,11 @@ int32_t CodecServer::SetCodecPerformance(CodecPerformanceLevel level)
     return AVCS_ERR_OK;
 }
 
+void CodecServer::OnMemoryChanged(uint32_t dmaSize)
+{
+    AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, dmaSize);
+}
+
 CodecServer::DecodedBufferInfo::DecodedBufferInfo(uint32_t index, AVBuffer &buffer)
 {
     this->index = index;
@@ -2007,6 +2222,17 @@ std::shared_ptr<AVBuffer> CodecServer::DecodedBufferInfo::CreateAVBuffer()
 void CodecServer::HandleOutputBufferAvailability(uint32_t index, std::shared_ptr<AVBuffer> buffer)
 {
     CHECK_AND_RETURN_LOG(buffer != nullptr, "HandleOutputBufferAvailability AVBuffer is null");
+    inflightOutputBuffers_.fetch_add(1);
+    uint64_t generation;
+    bool exportOutput;
+    {
+        std::lock_guard<std::mutex> lock(decodedOutputMutex_);
+        generation = decodedOutputGeneration_;
+        exportOutput = decodedOutputPublishing_;
+        decodedOutputFrames_.erase(index);
+    }
+    // Capture before SFD/the normal Surface callback path clears the shared memory_ member.
+    sptr<SurfaceBuffer> surface = exportOutput ? ResolveDecodedSurface(buffer, generation) : nullptr;
     if (sfdManager_) {
         if (!sfdManager_->MakePostDecodeDecision(index, buffer, isSurfaceMode_)) {
             return;
@@ -2024,9 +2250,12 @@ void CodecServer::HandleOutputBufferAvailability(uint32_t index, std::shared_ptr
     }
     std::shared_lock<std::shared_mutex> lock(cbMutex_);
     CHECK_AND_RETURN_LOG_WITH_TAG(videoCb_ != nullptr, "videoCb_ is nullptr!");
+    if (exportOutput) {
+        CacheDecodedOutput(index, buffer, surface, generation);
+    }
     videoCb_->OnOutputBufferAvailable(index, buffer);
 }
- 
+
 void CodecServer::ReleaseBuffer()
 {
     AVCODEC_LOGI_WITH_TAG("CodecServer::ReleaseBuffer");

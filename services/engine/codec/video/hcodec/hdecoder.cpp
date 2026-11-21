@@ -240,6 +240,7 @@ int32_t HDecoder::UpdateInPortFormat()
         return AVCS_ERR_UNKNOWN;
     }
     PrintPortDefinition(def);
+    InitBufferAllocStats(def);
     if (inputFormat_ == nullptr) {
         inputFormat_ = make_shared<Format>();
     }
@@ -273,6 +274,7 @@ int32_t HDecoder::UpdateOutPortFormat()
         return AVCS_ERR_UNKNOWN;
     }
     PrintPortDefinition(def);
+    InitBufferAllocStats(def);
     if (def.nBufferCountActual == 0 || def.nBufferCountActual > MAX_BUFFER_COUNT) {
         HLOGE("output buffer count %u is invalid", def.nBufferCountActual);
         return AVCS_ERR_UNKNOWN;
@@ -1158,11 +1160,14 @@ int32_t HDecoder::AllocateOutputBuffersFromSurface()
         GSError err = surfaceBuffer->Alloc(requestCfg_);
         if (err != GSERROR_OK) {
             HLOGE("Alloc surfacebuffer %u failed, GSError=%d", i, err);
+            UpdateBufferAllocFailStats();
             if (isSecure_ && !isEncoder_) {
                 ReportStatisticsEvent(StatisticsEventType::SECURE_DEC_ALLOC_BUF_FAILED_INFO);
             }
             return err == GSERROR_NO_MEM ? AVCS_ERR_NO_MEMORY : AVCS_ERR_UNKNOWN;
         }
+        UpdateBufferAllocSuccStats(OMX_DirOutput, surfaceBuffer->GetSize());
+
         shared_ptr<OmxCodecBuffer> omxBuffer = SurfaceBufferToOmxBuffer(surfaceBuffer);
         IF_TRUE_RETURN_VAL(omxBuffer == nullptr, AVCS_ERR_UNKNOWN);
         if (isLpp_) {
@@ -1172,7 +1177,11 @@ int32_t HDecoder::AllocateOutputBuffersFromSurface()
         }
         shared_ptr<OmxCodecBuffer> outBuffer = make_shared<OmxCodecBuffer>();
         int32_t hdfRet = compNode_->UseBuffer(OMX_DirOutput, *omxBuffer, *outBuffer);
-        IF_TRUE_RETURN_VAL_WITH_MSG(hdfRet != HDF_SUCCESS, AVCS_ERR_NO_MEMORY, "Failed to UseBuffer with output port");
+        if (hdfRet != HDF_SUCCESS) {
+            HLOGE("Failed to UseBuffer with output port");
+            UpdateBufferAllocFailStats();
+            return AVCS_ERR_NO_MEMORY;
+        }
 
         SetCallerToBuffer(surfaceBuffer->GetFileDescriptor(),
                           static_cast<uint32_t>(surfaceBuffer->GetWidth()),
@@ -1208,13 +1217,11 @@ int32_t HDecoder::AllocateOutputBuffersFromOmx()
         int32_t ret = compNode_->AllocateBuffer(OMX_DirOutput, *omxBuffer, *outBuffer);
         if (ret != HDF_SUCCESS || outBuffer->bufferhandle == nullptr) {
             HLOGE("Failed to AllocateBuffer on output port");
-            return AVCS_ERR_INVALID_VAL;
+            UpdateBufferAllocFailStats();
+            return AVCS_ERR_NO_MEMORY;
         }
         BufferHandle* handle = outBuffer->bufferhandle->Move();
-        if (handle == nullptr) {
-            HLOGE("null BufferHandle");
-            return AVCS_ERR_INVALID_VAL;
-        }
+        IF_TRUE_RETURN_VAL_WITH_MSG(handle == nullptr, AVCS_ERR_INVALID_VAL, "null BufferHandle");
         sptr<SurfaceBuffer> surfaceBuffer = SurfaceBuffer::Create();
         surfaceBuffer->SetBufferHandle(handle);
         requestCfg_.width = surfaceBuffer->GetWidth();
@@ -1222,6 +1229,7 @@ int32_t HDecoder::AllocateOutputBuffersFromOmx()
         requestCfg_.format = surfaceBuffer->GetFormat();
         requestCfg_.usage = surfaceBuffer->GetUsage();
         surfaceBuffer->SetBufferRequestConfig(requestCfg_);
+        UpdateBufferAllocSuccStats(OMX_DirOutput, surfaceBuffer->GetSize());
         if (currSurface_.surface_) {
             GSError err = currSurface_.surface_->AttachBufferToQueue(surfaceBuffer);
             IF_TRUE_RETURN_VAL_WITH_MSG(err != GSERROR_OK, AVCS_ERR_UNKNOWN,
@@ -1342,6 +1350,7 @@ void HDecoder::DynamicModeSubmitBufferToSlot(std::vector<BufferInfo>::iterator n
     IF_TRUE_RETURN_VOID_WITH_MSG(buffer == nullptr, "CreateSurfaceBuffer failed");
     GSError err = buffer->Alloc(requestCfg_);
     IF_TRUE_RETURN_VOID_WITH_MSG(err != GSERROR_OK, "AllocSurfaceBuffer failed");
+    UpdateBufferAllocSuccStats(OMX_DirOutput, buffer->GetSize());
     DynamicModeSubmitBufferToSlot(buffer, nullSlot);
 }
 

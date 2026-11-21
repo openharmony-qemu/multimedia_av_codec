@@ -172,8 +172,9 @@ bool VideoDecoder::IsActive() const
     return state_ == State::RUNNING || state_ == State::FLUSHED || state_ == State::EOS;
 }
 
-int32_t VideoDecoder::Start()
+int32_t VideoDecoder::Start(uint32_t *lackSize)
 {
+    (void)lackSize;
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(callback_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Start codec failed: callback is null");
     CHECK_AND_RETURN_RET_LOG((state_ == State::CONFIGURED || state_ == State::FLUSHED), AVCS_ERR_INVALID_STATE,
@@ -996,13 +997,10 @@ int32_t VideoDecoder::QueueInputBuffer(uint32_t index)
 
 int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameBuffer)
 {
+    pendingWrittenFrame_ = {};
     VideoPixelFormat targetPixelFmt = outputPixelFmt_;
-    AVPixelFormat ffmpegFormat;
-    if (bitDepth_ == BITS_PER_PIXEL_COMPONENT_10) {
-        ffmpegFormat = AVPixelFormat::AV_PIX_FMT_P010LE;
-    } else {
-        ffmpegFormat = ConvertPixelFormatToFFmpeg(targetPixelFmt);
-    }
+    auto ffmpegFormat = (bitDepth_ == BITS_PER_PIXEL_COMPONENT_10) ? AVPixelFormat::AV_PIX_FMT_P010LE :
+                                                                     ConvertPixelFormatToFFmpeg(targetPixelFmt);
     // yuv420 -> nv12 or nv21
     std::lock_guard<std::mutex> convertLock(convertDataMutex_);
     int32_t ret = ConvertVideoFrame(&scale_, cachedFrame_, scaleData_, scaleLineSize_, ffmpegFormat);
@@ -1035,6 +1033,9 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
     if (sInfo_.surface) {
         surfaceInfo.surfaceFence = frameBuffer->sMemory->GetFence();
         ret = WriteSurfaceData(bufferMemory, surfaceInfo, bufferFormat);
+        if (ret == AVCS_ERR_OK && bufferMemory->GetSize() > 0) {
+            pendingWrittenFrame_ = {surfaceBuffer, cachedFrame_->pts};
+        }
     } else {
         ret = WriteBufferData(bufferMemory, scaleData_, scaleLineSize_, bufferFormat);
     }
@@ -1050,12 +1051,21 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
 
 void VideoDecoder::FramePostProcess(const std::shared_ptr<CodecBuffer> &frameBuffer, uint32_t index, int32_t status)
 {
+    const auto writtenFrame = pendingWrittenFrame_;
+    pendingWrittenFrame_ = {};
     if (status == AVCS_ERR_OK) {
         codecAvailQue_->Pop();
         frameBuffer->owner_ = Owner::OWNED_BY_USER;
         if (sInfo_.surface) {
             outAVBuffer4Surface_[index]->pts_ = frameBuffer->avBuffer->pts_;
             outAVBuffer4Surface_[index]->flag_ = frameBuffer->avBuffer->flag_;
+            outAVBuffer4Surface_[index]->memory_.reset();
+            if ((outAVBuffer4Surface_[index]->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0 &&
+                writtenFrame.surface != nullptr) {
+                outAVBuffer4Surface_[index]->pts_ = writtenFrame.pts;
+                auto wrapper = AVBuffer::CreateAVBuffer(writtenFrame.surface);
+                outAVBuffer4Surface_[index]->memory_ = wrapper != nullptr ? wrapper->memory_ : nullptr;
+            }
         }
         callback_->OnOutputBufferAvailable(index, sInfo_.surface ?
             outAVBuffer4Surface_[index] : frameBuffer->avBuffer);

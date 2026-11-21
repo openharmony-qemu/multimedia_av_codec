@@ -18,6 +18,7 @@
 #include <gmock/gmock.h>
 #include <map>
 #include "avcodec_errors.h"
+#include "avcodec_external_comm.h"
 #include "avcodec_suspend.h"
 #include <unistd.h>
 #include "iremote_broker.h"
@@ -49,6 +50,11 @@ public:
     virtual int32_t VideoCallNotifyPiPState(const std::string &bundleName, const bool isFloatingWindow) = 0;
     virtual int32_t NotifyCamRegister(const bool camRegisterFlag) = 0;
     virtual int32_t Init(const sptr<IRemoteObject> &listener) = 0;
+    virtual int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
+    {
+        (void)instances;
+        return AVCS_ERR_OK;
+    }
     DECLARE_INTERFACE_DESCRIPTOR(u"IStandardAVCodecServiceInterface");
 };
 

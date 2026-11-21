@@ -18,6 +18,7 @@
 
 #include <gmock/gmock.h>
 #include <memory>
+#include <vector>
 #include <refbase.h>
 #include "avcodec_errors.h"
 #include "hilog/log.h"
@@ -39,6 +40,24 @@ public:
     DECLARE_INTERFACE_DESCRIPTOR(u"IStandardMemMgrClient");
 };
 
+struct ProcessPriority {
+    pid_t pid = -1;
+    int32_t prio = 0;
+};
+
+class ProcessPriorityList {
+public:
+    ProcessPriorityList() = default;
+    ~ProcessPriorityList() = default;
+
+    const std::vector<ProcessPriority> &GetList() const { return list_; }
+    std::vector<ProcessPriority> &GetList() { return list_; }
+    void AddProcessInfo(pid_t pid, int32_t prio) { list_.push_back({ pid, prio }); }
+
+private:
+    std::vector<ProcessPriority> list_;
+};
+
 class MemMgrClient;
 class MemMgrClientMock {
 public:
@@ -47,6 +66,7 @@ public:
 
     MOCK_METHOD(int32_t, NotifyProcessStatus, (pid_t pid, int32_t, int32_t, int32_t));
     MOCK_METHOD(int32_t, SetCritical, (pid_t pid, bool, int32_t));
+    MOCK_METHOD(int32_t, GetProcessPriority, (const std::vector<pid_t> &pids, ProcessPriorityList &result));
 };
 
 class MemMgrClient : public IRemoteStub<IStandardMemMgrClient>, public NoCopyable {
@@ -57,6 +77,7 @@ public:
     ~MemMgrClient();
     int32_t NotifyProcessStatus(pid_t pid, int32_t status, int32_t start, int32_t saId) override;
     int32_t SetCritical(pid_t pid, bool flag, int32_t saId) override;
+    int32_t GetProcessPriority(const std::vector<pid_t> &pids, ProcessPriorityList &result);
 };
 
 // Mock functions for AVCodecServerManager function pointers

@@ -128,13 +128,7 @@ uint32_t InstanceMemoryUpdateEventHandler::GetBlockCount(const Media::Meta &meta
 
 std::optional<InstanceInfo> InstanceMemoryUpdateEventHandler::UpdateInstanceMemory(int32_t instanceId, uint32_t memory)
 {
-    auto instanceInfo = AVCodecServerManager::GetInstance().UpdateInstanceMemoryByInstanceId(instanceId, memory);
-    if (instanceInfo == std::nullopt) {
-        return std::nullopt;
-    }
-    AVCODEC_LOGD("The memory usage of instance[%{public}d] has been updated to %{public}u", instanceId, memory);
-
-    return instanceInfo;
+    return AVCodecServerManager::GetInstance().UpdateInstanceMemoryUsage(instanceId, memory);
 }
 
 void InstanceMemoryUpdateEventHandler::UpdateAppMemoryThreshold()

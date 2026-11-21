@@ -53,6 +53,9 @@ public:
     static constexpr std::string_view HEIGHT = "av_codec_event_info_height";
     static constexpr std::string_view INSTANCE_ACTION = "av_codec_event_info_instance_action";
     static constexpr std::string_view APP_INDEX = "av_codec_event_info_app_index";
+    static constexpr std::string_view RECLAIM_TRIGGER = "av_codec_event_info_reclaim_trigger";
+    static constexpr std::string_view RECLAIM_OPERATION = "av_codec_event_info_reclaim_operation";
+    static constexpr std::string_view RECLAIM_RESULT = "av_codec_event_info_reclaim_result";
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

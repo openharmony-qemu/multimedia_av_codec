@@ -46,7 +46,7 @@ public:
     ~VideoDecoder() = default;
 
     int32_t Init(Media::Meta &callerInfo) override;
-    int32_t Start() override;
+    int32_t Start(uint32_t *lackSize = nullptr) override;
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;
@@ -147,6 +147,12 @@ private:
     void GetSurfaceCfgFromFmt(const Format &format);
     void ConfigureFormatHdr(const Format &format);
 
+    // Used only by the decode task between FillFrameBuffer and FramePostProcess.
+    struct WrittenSurfaceFrame {
+        sptr<SurfaceBuffer> surface = nullptr;
+        int64_t pts = 0;
+    };
+    WrittenSurfaceFrame pendingWrittenFrame_;
     int32_t inputBufferCnt_ = 0;
     uint8_t *scaleData_[AV_NUM_DATA_POINTERS] = {nullptr};
     int32_t scaleLineSize_[AV_NUM_DATA_POINTERS] = {0};

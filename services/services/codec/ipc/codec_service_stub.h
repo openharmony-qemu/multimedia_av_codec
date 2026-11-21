@@ -55,6 +55,7 @@ public:
     int32_t QueueInputBuffer(uint32_t index) override;
     int32_t QueueInputParameter(uint32_t index) override;
     int32_t GetOutputFormat(Format &format) override;
+    int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer) override;
     int32_t ReleaseOutputBuffer(uint32_t index, bool render) override;
     int32_t RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs) override;
     int32_t SetParameter(const Format &format) override;
@@ -68,9 +69,12 @@ public:
     void GetHiDumperInfo(std::string &statusStr, std::string &lastErrorStr, std::string &codecBaseHiDumperInfo);
     int32_t SetCustomBuffer(std::shared_ptr<AVBuffer> buffer) override;
     int32_t NotifyMemoryExchange(const bool exchangeFlag) override;
+    int32_t SetReclaimCallback() override;
     int32_t NotifyFreeze();
     int32_t NotifyActive();
     int32_t NotifySetCodecPerformance(CodecPerformanceLevel level);
+
+    bool ReclaimInstance();
 
 private:
     CodecServiceStub();
@@ -91,6 +95,7 @@ private:
     int32_t SetLowPowerPlayerMode(MessageParcel &data, MessageParcel &reply);
     int32_t QueueInputBuffer(MessageParcel &data, MessageParcel &reply);
     int32_t GetOutputFormat(MessageParcel &data, MessageParcel &reply);
+    int32_t GetDecodedBuffer(MessageParcel &data, MessageParcel &reply);
     int32_t ReleaseOutputBuffer(MessageParcel &data, MessageParcel &reply);
     int32_t RenderOutputBufferAtTime(MessageParcel &data, MessageParcel &reply);
     int32_t SetParameter(MessageParcel &data, MessageParcel &reply);
@@ -100,6 +105,7 @@ private:
     int32_t SetDecryptConfig(MessageParcel &data, MessageParcel &reply);
     int32_t SetCustomBuffer(MessageParcel &data, MessageParcel &reply);
     int32_t NotifyMemoryExchange(MessageParcel &data, MessageParcel &reply);
+    int32_t SetReclaimCallback(MessageParcel &data, MessageParcel &reply);
     int32_t NotifyMemoryRecycle(MessageParcel &data, MessageParcel &reply);
     int32_t NotifyMemoryWriteBack(MessageParcel &data, MessageParcel &reply);
     int32_t NotifySuspend(MessageParcel &data, MessageParcel &reply);
@@ -110,12 +116,17 @@ private:
     int32_t InnerRelease();
     int32_t CheckInitCaller(AVCodecType type, Media::Meta &callerInfo);
     void OnActive();
+    bool IsReclaimed() const
+    {
+        return isReclaimed_.load();
+    }
 
     bool isServerReleased_ = false;
     std::shared_ptr<ICodecService> codecServer_ = nullptr;
     std::map<CodecServiceInterfaceCode, CodecStubFunc> recFuncs_;
     std::shared_mutex mutex_;
     sptr<IStandardCodecListener> listener_ = nullptr;
+    std::atomic<bool> isReclaimed_ {false};
     std::atomic<bool> isMemoryRecycleFlag_{false};
     std::atomic<bool> suspended_{false};
     int32_t instanceId_ = INVALID_INSTANCE_ID;

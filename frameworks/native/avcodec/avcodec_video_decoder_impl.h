@@ -15,6 +15,9 @@
 #ifndef AVCODEC_VIDEO_DECODER_IMPL_H
 #define AVCODEC_VIDEO_DECODER_IMPL_H
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include "avcodec_log_ex.h"
 #include "avcodec_video_decoder.h"
 #include "nocopyable.h"
@@ -22,7 +25,10 @@
 
 namespace OHOS {
 namespace MediaAVCodec {
-class AVCodecVideoDecoderImpl : public AVCodecVideoDecoder, public AVCodecDfxComponent, public NoCopyable {
+class AVCodecVideoDecoderImpl : public AVCodecVideoDecoder,
+                                public AVCodecDfxComponent,
+                                public NoCopyable,
+                                public std::enable_shared_from_this<AVCodecVideoDecoderImpl> {
 public:
     AVCodecVideoDecoderImpl();
     ~AVCodecVideoDecoderImpl();
@@ -38,6 +44,7 @@ public:
     int32_t QueueInputBuffer(uint32_t index, AVCodecBufferInfo info, AVCodecBufferFlag flag) override;
     int32_t QueueInputBuffer(uint32_t index) override;
     int32_t GetOutputFormat(Format &format) override;
+    int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer) override;
     int32_t ReleaseOutputBuffer(uint32_t index, bool render) override;
     int32_t RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs) override;
     int32_t QueryInputBuffer(uint32_t &index, int64_t timeoutUs) override;
@@ -55,10 +62,19 @@ public:
     int32_t GetChannelId(int32_t &channelId) override;
     int32_t SetLowPowerPlayerMode(bool isLpp) override;
     int32_t NotifyMemoryExchange(const bool exchangeFlag) override;
+    int32_t SetReclaimCallback(const std::function<void()> &callback) override;
     int32_t Init(AVCodecType type, bool isMimeType, const std::string &name, Format &format);
+
+    void OnReclaim();
+    bool IsReclaimed() const
+    {
+        return isReclaimed_.load();
+    }
 
 private:
     std::shared_ptr<ICodecService> codecClient_ = nullptr;
+    std::atomic<bool> isReclaimed_{false};
+    std::shared_ptr<std::function<void()>> reclaimCallback_ = nullptr;
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

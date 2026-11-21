@@ -117,5 +117,12 @@ int32_t CodecServiceStub::NotifySetCodecPerformance(CodecPerformanceLevel level)
     return AVCS_ERR_OK;
 }
 
+bool CodecServiceStub::ReclaimInstance()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    UNITTEST_INFO_LOG("");
+    return true;
+}
+
 } // namespace MediaAVCodec
 } // namespace OHOS

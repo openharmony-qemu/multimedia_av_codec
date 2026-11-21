@@ -26,7 +26,8 @@ enum class CodecListenerInterfaceCode {
     ON_OUTPUT_BUFFER_AVAILABLE,
     ON_OUTPUT_BUFFER_BINDED,
     ON_OUTPUT_BUFFER_UN_BINDED,
-    ON_OUTPUT_STRATEGY_INFO
+    ON_OUTPUT_STRATEGY_INFO,
+    ON_RECLAIM
 };
 
 enum class CodecServiceInterfaceCode {
@@ -65,6 +66,8 @@ enum class CodecServiceInterfaceCode {
     NOTIFY_SUSPEND,
     NOTIFY_RESUME,
     NOTIFY_SET_CODEC_PERFORMANCE,
+    SET_RECLAIM,
+    GET_DECODED_BUFFER,
 };
 
 enum class AVCodecListServiceInterfaceCode {
@@ -86,6 +89,7 @@ enum class AVCodecServiceInterfaceCode {
     CAM_UPDATE_REGISTER_CALLBACK,
     INIT,
     SET_CODEC_PERFORMANCE_WITH_PID,
+    NOTIFY_EXTERNAL_HW_DECODER_INSTANCES,
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

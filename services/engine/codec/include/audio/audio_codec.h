@@ -108,8 +108,9 @@ public:
         }
     }
 
-    int32_t Start() override
+    int32_t Start(uint32_t *lackSize = nullptr) override
     {
+        (void)lackSize;
         return StatusToAVCodecServiceErrCode(static_cast<Media::Status>(mediaCodec_->Start()));
     }
 

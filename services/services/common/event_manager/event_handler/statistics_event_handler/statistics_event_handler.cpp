@@ -57,6 +57,7 @@ static constexpr const char CONTAINER_FORMAT_INFO[] = "CONTAINER_FORMAT_INFO";
 static constexpr const char CODEC_MODE_INFO[] = "CODEC_MODE_INFO";
 static constexpr const char ADVANCED_FEATURE_INFO[] = "ADVANCED_FEATURE_INFO";
 static constexpr const char SECURE_DEC_ALLOC_BUF_FAILED_INFO[] = "SECURE_DEC_ALLOC_BUF_FAILED_INFO";
+static constexpr const char RECLAIM_INFO[] = "RECLAIM_INFO";
 // EVENT_STR_L3
 static constexpr const char QUERY_CAP_UNSUPPORTED_INFO[] = "QUERY_CAP_UNSUPPORTED_INFO";
 static constexpr const char CREATE_CODEC_UNSUPPORTED_INFO[] = "CREATE_CODEC_UNSUPPORTED_INFO";
@@ -1045,6 +1046,56 @@ public:
     std::unordered_multimap<AppNameIndex, uint32_t> longTimeInBgInfo_;  // AppNameIndex, elapsedTime
 };
 
+class ReclaimInfo : public StatisticsEventInfoBase {
+public:
+    void OnAddEventInfo(StatisticsEventType, const Media::Meta &eventMeta) override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string trigger = GetMetaString(eventMeta, EventInfoExtentedKey::RECLAIM_TRIGGER, "UNKNOWN");
+        std::string operation = GetMetaString(eventMeta, EventInfoExtentedKey::RECLAIM_OPERATION, "UNKNOWN");
+        bool result = false;
+        eventMeta.GetData(EventInfoExtentedKey::RECLAIM_RESULT.data(), result);
+        AppNameIndex appIndex = INVALID_APP_NAME_INDEX;
+        int32_t explicitAppIndex = INVALID_APP_NAME_INDEX;
+        if (eventMeta.GetData(EventInfoExtentedKey::APP_INDEX.data(), explicitAppIndex)) {
+            appIndex = explicitAppIndex;
+        } else {
+            appIndex = AppNameIndexInfo::GetInstance().GetIndexByMeta(eventMeta);
+        }
+        if (appIndex == INVALID_APP_NAME_INDEX) {
+            return;
+        }
+        std::string key = JoinKey({std::to_string(appIndex), trigger, operation, result ? "Success" : "Failed"});
+        CreateOrIncrementMapCount(records_, key);
+    }
+
+    void OnSummateEventInfo(StatisticsSubmitInfo &submitInfo) override
+    {
+        auto jsonObj = std::shared_ptr<cJSON>(cJSON_CreateObject(), cJSON_Delete);
+        if (jsonObj == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        AddMapToJsonObject(jsonObj.get(), records_);
+        submitInfo.jsonObjects[RECLAIM_INFO] = std::move(jsonObj);
+    }
+
+    void ResetEventInfo() override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        records_.clear();
+    }
+
+    bool IsEventValid() override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !records_.empty();
+    }
+
+private:
+    std::unordered_map<std::string, uint32_t> records_;
+};
+
 class AppBehaviorsInfo : public StatisticsMainEventInfoBase {
 public:
     AppBehaviorsInfo()
@@ -1054,6 +1105,7 @@ public:
         eventInfoMap_.emplace(StatisticsEventType::SPEED_DECODING_INFO, std::make_shared<SpeedDecodingInfo>());
         eventInfoMap_.emplace(StatisticsEventType::SECURE_DEC_ALLOC_BUF_FAILED_INFO,
                               std::make_shared<SecureDecoderAllocBufFailedInfo>());
+        eventInfoMap_.emplace(StatisticsEventType::RECLAIM_INFO, std::make_shared<ReclaimInfo>());
     }
 
     void OnAddEventInfo(StatisticsEventType eventType, const Media::Meta &eventMeta) override
@@ -1334,10 +1386,11 @@ void StatisticsEventInfo::OnSubmitEventInfo()
             CODEC_ERROR_INFO,                   getJsonField(CODEC_ERROR_INFO).CStr(),
             CODEC_INSTANCE_USAGE_INFO,          getJsonField(CODEC_INSTANCE_USAGE_INFO).CStr(),
             RESOLUTION_SPEC_INFO,               getJsonField(RESOLUTION_SPEC_INFO).CStr(),
-            CONTAINER_FORMAT_INFO,               getJsonField(CONTAINER_FORMAT_INFO).CStr(),
+            CONTAINER_FORMAT_INFO,              getJsonField(CONTAINER_FORMAT_INFO).CStr(),
             CODEC_MODE_INFO,                    getJsonField(CODEC_MODE_INFO).CStr(),
             ADVANCED_FEATURE_INFO,              getJsonField(ADVANCED_FEATURE_INFO).CStr(),
-            SECURE_DEC_ALLOC_BUF_FAILED_INFO, getJsonField(SECURE_DEC_ALLOC_BUF_FAILED_INFO).CStr()
+            SECURE_DEC_ALLOC_BUF_FAILED_INFO,   getJsonField(SECURE_DEC_ALLOC_BUF_FAILED_INFO).CStr(),
+            RECLAIM_INFO,                       getJsonField(RECLAIM_INFO).CStr()
         );
     }
 

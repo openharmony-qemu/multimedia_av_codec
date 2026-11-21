@@ -134,6 +134,9 @@ void CodecListenerProxy::Init()
 
 void CodecListenerProxy::OnError(AVCodecErrorType errorType, int32_t errorCode)
 {
+    if (!needNotify_.load()) {
+        return;
+    }
     MessageParcel data;
     MessageParcel reply;
     MessageOption option(MessageOption::TF_ASYNC);
@@ -149,6 +152,9 @@ void CodecListenerProxy::OnError(AVCodecErrorType errorType, int32_t errorCode)
 
 void CodecListenerProxy::OnOutputFormatChanged(const Format &format)
 {
+    if (!needNotify_.load()) {
+        return;
+    }
     MessageParcel data;
     MessageParcel reply;
     MessageOption option(MessageOption::TF_ASYNC);
@@ -166,6 +172,9 @@ void CodecListenerProxy::OnOutputFormatChanged(const Format &format)
 
 void CodecListenerProxy::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer)
 {
+    if (!needNotify_.load()) {
+        return;
+    }
     CHECK_AND_RETURN_LOG_WITH_TAG(inputBufferCache_ != nullptr, "Input buffer cache is nullptr");
     std::lock_guard<std::mutex> lock(parcelMutex_);
     MessageParcel &data = input_;
@@ -196,6 +205,9 @@ void CodecListenerProxy::OnInputBufferAvailable(uint32_t index, std::shared_ptr<
 
 void CodecListenerProxy::OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer)
 {
+    if (!needNotify_.load()) {
+        return;
+    }
     CHECK_AND_RETURN_LOG_WITH_TAG(outputBufferCache_ != nullptr, "Output buffer cache is nullptr");
     std::lock_guard<std::mutex> lock(parcelMutex_);
     MessageParcel &data = input_;
@@ -258,6 +270,19 @@ void CodecListenerProxy::OnOutputBufferUnbinded()
     int error = Remote()->SendRequest(static_cast<uint32_t>(CodecListenerInterfaceCode::ON_OUTPUT_BUFFER_UN_BINDED),
                                       data, reply, option);
     CHECK_AND_RETURN_LOG(error == AVCS_ERR_OK, "LowPowerPlayer Send request OnOutputBufferUnbinded failed");
+}
+
+void CodecListenerProxy::OnReclaim()
+{
+    needNotify_.store(false);
+    MessageParcel data;
+    MessageParcel reply;
+    MessageOption option(MessageOption::TF_ASYNC);
+    bool token = data.WriteInterfaceToken(CodecListenerProxy::GetDescriptor());
+    CHECK_AND_RETURN_LOG(token, "OnReclaim write descriptor failed!");
+    int error = Remote()->SendRequest(static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM),
+                                      data, reply, option);
+    CHECK_AND_RETURN_LOG(error == AVCS_ERR_OK, "OnReclaim send request failed, error: %{public}d", error);
 }
 
 bool CodecListenerProxy::InputBufferInfoFromParcel(uint32_t index, AVCodecBufferInfo &info, AVCodecBufferFlag &flag,

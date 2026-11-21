@@ -75,7 +75,8 @@ const std::map<AVCodecServiceErrCode, std::string> AVCS_ERRCODE_INFOS = {
     {AVCS_ERR_VIDEO_UNSUPPORT_COLOR_SPACE_CONVERSION, "video unsupported color space conversion"},
     {AVCS_ERR_UNSUPPORTED_CODEC_SPECIFICATION,        "unsuported codec specification"},
     {AVCS_ERR_ILLEGAL_PARAMETER_SETS,                 "illegal parameter sets"},
-    {AVCS_ERR_MISSING_PARAMETER_SETS,                "missing parameter sets"}};
+    {AVCS_ERR_MISSING_PARAMETER_SETS,                "missing parameter sets"},
+    {AVCS_ERR_RECLAIM,                               "codec instance reclaimed by system"}};
 
 
 const std::map<AVCodecServiceErrCode, std::string> AVCS_NAME_INFOS = {
@@ -140,7 +141,8 @@ const std::map<AVCodecServiceErrCode, std::string> AVCS_NAME_INFOS = {
     {AVCS_ERR_UNSUPPORTED_CODEC_SPECIFICATION, "UNSUPPORTED_CODEC_SPECIFICATION"},
     {AVCS_ERR_ILLEGAL_PARAMETER_SETS, "ILLEGAL_PARAMETER_SETS"},
     {AVCS_ERR_MISSING_PARAMETER_SETS, "MISSING_PARAMETER_SETS"},
-    {AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES, "INSUFFICIENT_HARDWARE_RESOURCES"}
+    {AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES, "INSUFFICIENT_HARDWARE_RESOURCES"},
+    {AVCS_ERR_RECLAIM, "RECLAIM"}
 };
 
 const std::map<AVCodecServiceErrCode, OH_AVErrCode> AVCSERRCODE_TO_OHAVCODECERRCODE = {
@@ -197,6 +199,7 @@ const std::map<AVCodecServiceErrCode, OH_AVErrCode> AVCSERRCODE_TO_OHAVCODECERRC
     {AVCS_ERR_STREAM_CHANGED,                      AV_ERR_STREAM_CHANGED},
     {AVCS_ERR_VIDEO_UNSUPPORT_COLOR_SPACE_CONVERSION, AV_ERR_VIDEO_UNSUPPORTED_COLOR_SPACE_CONVERSION},
     {AVCS_ERR_UNSUPPORTED_CODEC_SPECIFICATION, AV_ERR_UNKNOWN},
+    {AVCS_ERR_RECLAIM, AV_ERR_RECLAIM},
     };
 
 const std::map<OH_AVErrCode, std::string> OHAVCODECERRCODE_INFOS = {
@@ -218,6 +221,7 @@ const std::map<OH_AVErrCode, std::string> OHAVCODECERRCODE_INFOS = {
     {AV_ERR_VIDEO_UNSUPPORTED_COLOR_SPACE_CONVERSION, "video unsupported color space conversion"},
     {AV_ERR_TRY_AGAIN_LATER,                          "try again later"},
     {AV_ERR_STREAM_CHANGED,                           "video stream changed"},
+    {AV_ERR_RECLAIM,                                   "codec instance reclaimed by system"},
 };
 
 const std::map<Status, AVCodecServiceErrCode> STATUS_TO_AVCSERRCODE = {

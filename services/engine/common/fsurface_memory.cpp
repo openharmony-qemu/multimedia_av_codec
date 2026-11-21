@@ -70,6 +70,11 @@ void FSurfaceMemory::ReleaseSurfaceBuffer()
     surfaceBuffer_ = nullptr;
 }
 
+sptr<SurfaceBuffer> FSurfaceMemory::PeekSurfaceBuffer() const
+{
+    return surfaceBuffer_;
+}
+
 sptr<SurfaceBuffer> FSurfaceMemory::GetSurfaceBuffer()
 {
     if (isAttached && owner == Owner::OWNED_BY_SURFACE) {

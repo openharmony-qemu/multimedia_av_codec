@@ -169,6 +169,14 @@ void AVCodecClient::UnRegisterCallback()
     avCodecProxy_->NotifyCamRegister(false);
 }
 
+int32_t AVCodecClient::NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    auto avCodecProxy = GetTemporaryAVCodecProxy();
+    CHECK_AND_RETURN_RET_LOG(avCodecProxy != nullptr, AVCS_ERR_SERVICE_DIED, "AVCodec proxy does not exist");
+    return avCodecProxy->NotifyExternalHDecInstances(instances);
+}
+
 #ifdef SUPPORT_CODEC
 int32_t AVCodecClient::CreateCodecService(std::shared_ptr<ICodecService> &codecClient)
 {
