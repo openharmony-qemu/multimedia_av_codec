@@ -2757,6 +2757,16 @@ Status MPEG4AtomParser::ProcessMetaHandler(MPEG4Atom currentAtom, ParseContext* 
         lastTrack_->codecParms.trackType = TIMEDMETA_TYPE;
         lastTrack_->sampleHelper->trackType_ = TIMEDMETA_TYPE;
     }
+
+    constexpr uint32_t coreMediaMetadataLength = 20;  // size of "Core Media Metadata"
+    if ((titleSize >= static_cast<uint64_t>(offset + timedMetaDataLength) &&
+        strncmp(titleBuffer.data() + offset, "timed_metadata", timedMetaDataLength) == 0) ||
+        (titleSize >= static_cast<uint64_t>(offset + coreMediaMetadataLength) &&
+        strncmp(titleBuffer.data() + offset, "Core Media Metadata", coreMediaMetadataLength) == 0)) {
+        lastTrack_->codecParms.trackType = TIMEDMETA_TYPE;
+        lastTrack_->sampleHelper->trackType_ = TIMEDMETA_TYPE;
+    }
+    
     return Status::OK;
 }
 
@@ -3039,8 +3049,14 @@ Status MPEG4AtomParser::ParseMebx(MPEG4Atom currentAtom, int32_t depth, ParseCon
         }
         readSize += atomSize;
     }
+    // if (!timedMetadataKey.empty()) {
+    //     mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::TIMED_METADATA_KEY>(timedMetadataKey);
+    // }
     if (!timedMetadataKey.empty()) {
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::TIMED_METADATA_KEY>(timedMetadataKey);
+        if (timedMetadataKey == "com.apple.quicktime.still-image-time") {
+            lastTrack_->isSitTrack = true;
+        }
     }
     ctx->offset += static_cast<int64_t>(currentAtom.size);
     MEDIA_LOG_D("Mebx parsing completed. Key: " PUBLIC_LOG_S, timedMetadataKey.c_str());
