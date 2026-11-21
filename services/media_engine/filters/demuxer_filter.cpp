@@ -208,6 +208,12 @@ Status DemuxerFilter::SetSkippingAudioDecAndEnc()
     return demuxer_->SetSkippingAudioDecAndEnc();
 }
 
+Status DemuxerFilter::SetMovingPhotoConvertMode()
+{
+    FALSE_RETURN_V(demuxer_ != nullptr, Status::ERROR_NULL_POINTER);
+    return demuxer_->SetMovingPhotoConvertMode();
+}
+
 Status DemuxerFilter::SetTimeRange(int64_t startTimeMs, int64_t endTimeMs)
 {
     MEDIA_LOG_I("SetTimeRange, startTimeMs: " PUBLIC_LOG_D64 ", endTimeMs: " PUBLIC_LOG_D64, startTimeMs, endTimeMs);

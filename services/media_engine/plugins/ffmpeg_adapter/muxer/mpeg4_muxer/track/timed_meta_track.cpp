@@ -232,7 +232,7 @@ std::shared_ptr<AnyBox> TimedMetaTrack::CreateTimedMetaTrackKeysBox(const std::s
         value.compare(0, 30, timedMetaTrackMebxMetaKeyName_) == 0) {  // string length 30
         // There can be at most one member in the keybox
         uint32_t keyBoxSize = static_cast<uint32_t>(value.length() + 12);
-        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, Uint32ToString(1));
+        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, BoxParser::Uint32ToString(1));
         timedMetaKeyBox->SetFunc([value, keyBoxSize] (std::shared_ptr<AVIOStream> io) {
                 io->Write(keyBoxSize);  /* size */
                 io->Write("keyd", BOX_TYPE_LEN);
@@ -335,7 +335,7 @@ std::shared_ptr<AnyBox> MovSitTrack::CreateTimedMetaTrackKeysBox(const std::shar
         uint32_t padding = 0x00000010;
         uint32_t zeros = 0x00000000;
         uint32_t dtypValue = 0x00000041;
-        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, Uint32ToString(1));
+        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, BoxParser::Uint32ToString(1));
         timedMetaKeyBox->SetFunc([value, keyBoxSize, padding, zeros, dtypValue] (std::shared_ptr<AVIOStream> io) {
                 io->Write(keyBoxSize);  // key_size
                 io->Write("keyd", BOX_TYPE_LEN);

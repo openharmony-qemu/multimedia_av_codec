@@ -66,6 +66,7 @@ public:
     Status SetTranscoderMode();
     Status SetPlayerMode();
     Status SetSkippingAudioDecAndEnc();
+    Status SetMovingPhotoConvertMode();
     Status SetTimeRange(int64_t startTimeMs, int64_t endTimeMs);
     Status SeekToClipStartTime();
     int64_t GetTranscoderStartPts() const;

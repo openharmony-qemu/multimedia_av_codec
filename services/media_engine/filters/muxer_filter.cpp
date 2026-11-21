@@ -721,22 +721,24 @@ void MuxerFilter::SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMeta
     mediaMuxer_->SetSitTrackMebxMetaKeyName(sitTrackMebxMetaKeyName);
 }
 
-void MuxerFilter::AddTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<Meta>& trackDesc)
+Status MuxerFilter::AddTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<Meta>& trackDesc)
 {
-    FALSE_RETURN_MSG(mediaMuxer_ != nullptr, "mediaMuxer_ is nullptr");
-    FALSE_RETURN_MSG(trackDesc != nullptr, "trackDesc is nullptr");
-    FALSE_RETURN_MSG(timedMetaTrackIndex >= 0, "timedMetaTrackIndex is invalid");
+    FALSE_RETURN_V_MSG_E(mediaMuxer_ != nullptr, Status::ERROR_INVALID_PARAMETER, "mediaMuxer_ is nullptr");
+    FALSE_RETURN_V_MSG_E(trackDesc != nullptr, Status::ERROR_INVALID_PARAMETER, "trackDesc is nullptr");
+    FALSE_RETURN_V_MSG_E(timedMetaTrackIndex >= 0, Status::ERROR_INVALID_PARAMETER, "timedMetaTrackIndex is invalid");
     // add timed meta track
-    mediaMuxer_->AddTrack(timedMetaTrackIndex, trackDesc);
+    Status ret = mediaMuxer_->AddTrack(timedMetaTrackIndex, trackDesc);
+    return ret;
 }
 
-void MuxerFilter::WriteFixedDataToTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<AVBuffer>& buffer)
+Status MuxerFilter::WriteFixedDataToTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<AVBuffer>& buffer)
 {
-    FALSE_RETURN_MSG(mediaMuxer_ != nullptr, "mediaMuxer_ is nullptr");
-    FALSE_RETURN_MSG(timedMetaTrackIndex >= 0, "timedMetaTrackIndex is invalid");
-    FALSE_RETURN_MSG(buffer != nullptr, "buffer is nullptr");
+    FALSE_RETURN_V_MSG_E(mediaMuxer_ != nullptr, Status::ERROR_INVALID_PARAMETER, "mediaMuxer_ is nullptr");
+    FALSE_RETURN_V_MSG_E(timedMetaTrackIndex >= 0, Status::ERROR_INVALID_PARAMETER, "timedMetaTrackIndex is invalid");
+    FALSE_RETURN_V_MSG_E(buffer != nullptr, Status::ERROR_INVALID_PARAMETER, "buffer is nullptr");
     // write fixed sample
-    mediaMuxer_->WriteSample(timedMetaTrackIndex, buffer);
+    Status ret = mediaMuxer_->WriteSample(timedMetaTrackIndex, buffer);
+    return ret;
 }
 } // namespace Pipeline
 } // namespace MEDIA

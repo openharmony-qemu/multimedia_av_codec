@@ -3260,7 +3260,7 @@ bool MediaDemuxer::GetBufferFromUserQueue(int32_t queueIndex, int32_t size)
         FALSE_RETURN_V(IsSubtitleQueueStale(queueIndex), false);
     }
     AVBufferConfig avBufferConfig;
-    if (isTranscoderMode_ && isSkippingAudioDecAndEnc_ && queueIndex == audioTrackId_) {
+    if (isMovingPhotoConvertMode_ || (isTranscoderMode_ && isSkippingAudioDecAndEnc_ && queueIndex == audioTrackId_)) {
         avBufferConfig.memoryType = MemoryType::SHARED_MEMORY;
     }
     avBufferConfig.capacity = size;
@@ -5114,6 +5114,13 @@ Status MediaDemuxer::SetMetadataMode()
 Status MediaDemuxer::SetSkippingAudioDecAndEnc()
 {
     isSkippingAudioDecAndEnc_ = true;
+    return Status::OK;
+}
+
+Status MediaDemuxer::SetMovingPhotoConvertMode()
+{
+    isTranscoderMode_ = true;
+    isMovingPhotoConvertMode_ = true;
     return Status::OK;
 }
 

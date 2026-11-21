@@ -237,6 +237,7 @@ public:
     Status SetPlayerMode();
     Status SetMetadataMode();
     Status SetSkippingAudioDecAndEnc();
+    Status SetMovingPhotoConvertMode();
     void SetCacheLimit(uint32_t limitSize);
     void SetEnableOnlineFdCache(bool isEnableFdCache);
     void WaitForBufferingEnd();
@@ -726,6 +727,7 @@ private:
     bool isPlayerMode_ {false};
     bool isMetadataMode_ {false};
     bool isSkippingAudioDecAndEnc_ {false};
+    bool isMovingPhotoConvertMode_ {false};
     bool perfRecEnabled_ { false };
     PerfRecorder perfRecorder_ {};
     int32_t apiVersion_ {0};

@@ -70,8 +70,8 @@ public:
     void EventCompleteStopAsync();
     void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys);
     void SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName);
-    void AddTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<Meta>& trackDesc);
-    void WriteFixedDataToTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<AVBuffer>& buffer);
+    Status AddTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<Meta>& trackDesc);
+    Status WriteFixedDataToTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<AVBuffer>& buffer);
 
 private:
     void HandleTransCoderComplete();
