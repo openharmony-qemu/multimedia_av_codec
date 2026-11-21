@@ -125,12 +125,16 @@ bool HasCodecCapabilityOnEmulator(const char *value, OH_AVCodecType codecType, b
     if (value == nullptr) {
         return false;
     }
+    size_t valueLength = strnlen(value, MAX_LENGTH);
+    if (valueLength == 0 || valueLength == MAX_LENGTH) {
+        return false;
+    }
     uint32_t count = 0;
     OH_AVCapability **capabilities = OH_AVCodec_GetCapabilityList(codecType, &count);
     for (uint32_t i = 0; capabilities != nullptr && i < count; ++i) {
         const char *supportedValue = byName ? OH_AVCapability_GetName(capabilities[i]) :
             OH_AVCapability_GetMimeType(capabilities[i]);
-        if (supportedValue != nullptr && strcmp(value, supportedValue) == 0) {
+        if (supportedValue != nullptr && strncmp(value, supportedValue, MAX_LENGTH) == 0) {
             return true;
         }
     }
