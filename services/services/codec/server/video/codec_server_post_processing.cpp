@@ -22,6 +22,8 @@
 #include "meta/meta_key.h"
 
 namespace {
+constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "CodecServer"};
+
 struct PostProcessingCallbackUserData {
     std::shared_ptr<OHOS::MediaAVCodec::CodecServer> codecServer;
 };

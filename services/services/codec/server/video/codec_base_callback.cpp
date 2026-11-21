@@ -20,6 +20,9 @@
 
 namespace OHOS {
 namespace MediaAVCodec {
+namespace {
+constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "CodecServer"};
+} // namespace
 using OHOS::HiviewDFX::XperfServiceClient;
 using OHOS::HiviewDFX::DomainId;
 
