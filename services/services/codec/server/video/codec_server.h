@@ -186,6 +186,7 @@ private:
     bool isLpp_ = false;
     std::shared_ptr<TemporalScalability> temporalScalability_ = nullptr;
     std::shared_ptr<CodecDrmDecrypt> drmDecryptor_ = nullptr;
+    std::mutex decryptVideoBufsMutex_;
     std::unordered_map<uint32_t, DrmDecryptVideoBuf> decryptVideoBufs_;
     std::shared_mutex freeMutex_;
     bool isFree_ = false;
