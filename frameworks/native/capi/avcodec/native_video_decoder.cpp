@@ -30,6 +30,9 @@
 #include "native_window.h"
 #include "hiappevent_util.h"
 #include "api_metrics_util.h"
+#ifdef EMULATOR_ENABLED
+#include "native_avcapability_utils.h"
+#endif
 
 #ifdef SUPPORT_DRM
 #include "native_drm_object.h"
@@ -474,6 +477,11 @@ struct OH_AVCodec *OH_VideoDecoder_CreateByMime(const char *mime)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoDecoder_CreateByMime", appEventReporter);
 
     std::shared_ptr<AVCodecVideoDecoder> videoDecoder = VideoDecoderFactory::CreateByMime(mime);
+#ifdef EMULATOR_ENABLED
+    if (videoDecoder == nullptr && !HasCodecCapabilityOnEmulator(mime, OH_AVCODEC_TYPE_VIDEO_DECODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoDecoder != nullptr, nullptr, "Video decoder create by mime failed!");
 
     struct VideoDecoderObject *object = new (std::nothrow) VideoDecoderObject(videoDecoder);
@@ -492,6 +500,11 @@ struct OH_AVCodec *OH_VideoDecoder_CreateByName(const char *name)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoDecoder_CreateByName", appEventReporter);
 
     std::shared_ptr<AVCodecVideoDecoder> videoDecoder = VideoDecoderFactory::CreateByName(name);
+#ifdef EMULATOR_ENABLED
+    if (videoDecoder == nullptr && !HasCodecCapabilityOnEmulator(name, OH_AVCODEC_TYPE_VIDEO_DECODER, true)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoDecoder != nullptr, nullptr, "Video decoder create by name failed!");
 
     struct VideoDecoderObject *object = new (std::nothrow) VideoDecoderObject(videoDecoder);

@@ -21,6 +21,9 @@
 #include "avcodec_errors.h"
 #include "securec.h"
 #include "native_avcapability.h"
+#ifdef EMULATOR_ENABLED
+#include "native_avcapability_utils.h"
+#endif
 #include "common/native_mfmagic.h"
 #include "hiappevent_util.h"
 
@@ -115,6 +118,29 @@ OH_AVCapability **OH_AVCodec_GetCapabilityList(OH_AVCodecType codecType, uint32_
                  *count, codecType);
     return g_caches[typeIndex].array;
 }
+
+#ifdef EMULATOR_ENABLED
+bool HasCodecCapabilityOnEmulator(const char *value, OH_AVCodecType codecType, bool byName)
+{
+    if (value == nullptr) {
+        return false;
+    }
+    size_t valueLength = strnlen(value, MAX_LENGTH);
+    if (valueLength == 0 || valueLength == MAX_LENGTH) {
+        return false;
+    }
+    uint32_t count = 0;
+    OH_AVCapability **capabilities = OH_AVCodec_GetCapabilityList(codecType, &count);
+    for (uint32_t i = 0; capabilities != nullptr && i < count; ++i) {
+        const char *supportedValue = byName ? OH_AVCapability_GetName(capabilities[i]) :
+            OH_AVCapability_GetMimeType(capabilities[i]);
+        if (supportedValue != nullptr && strncmp(value, supportedValue, MAX_LENGTH) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 OH_AVCapability *OH_AVCodec_GetCapabilityByCategory(const char *mime, bool isEncoder, OH_AVCodecCategory category)
 {
