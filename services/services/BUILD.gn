@@ -139,6 +139,8 @@ ohos_shared_library("av_codec_service") {
       "codec/server/video/codec_param_checker.cpp",
       "codec/server/video/codec_server.cpp",
       "codec/server/video/codec_server_decoded_buffer.cpp",
+      "codec/server/video/codec_base_callback.cpp",
+      "codec/server/video/codec_server_post_processing.cpp",
       "codec/server/video/post_processing/dynamic_controller.cpp",
       "codec/server/video/post_processing/dynamic_interface.cpp",
       "codec/server/video/post_processing/state_machine.cpp",

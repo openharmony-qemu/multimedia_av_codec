@@ -111,6 +111,8 @@ ohos_unittest("video_codec_server_coverage_unit_test") {
     "$av_codec_root_dir/services/services/codec/server/video/codec_param_checker.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_server.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_server_decoded_buffer.cpp",
+    "$av_codec_root_dir/services/services/codec/server/video/codec_base_callback.cpp",
+    "$av_codec_root_dir/services/services/codec/server/video/codec_server_post_processing.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_controller.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_interface.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/state_machine.cpp",
