@@ -295,6 +295,14 @@ int CodecListenerStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Messa
         case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_OUTPUT_BUFFER_AVAILABLE): {
             return HandleOnOutputBufferAvailable(data, needNotify);
         }
+        case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM): {
+            SetNeedListen(false);
+            std::shared_ptr<MediaCodecCallback> mediaCb = callback_.lock();
+            if (mediaCb != nullptr) {
+                mediaCb->OnReclaim();
+            }
+            return AVCS_ERR_OK;
+        }
         default: {
             AVCODEC_LOGE_WITH_TAG("Default case, please check codec listener stub");
             return IPCObjectStub::OnRemoteRequest(code, data, reply, option);
@@ -305,14 +313,6 @@ int CodecListenerStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Messa
 bool CodecListenerStub::OnRequestExtras(uint32_t code, MessageParcel &data)
 {
     switch (code) {
-        case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM): {
-            SetNeedListen(false);
-            std::shared_ptr<MediaCodecCallback> mediaCb = callback_.lock();
-            if (mediaCb != nullptr) {
-                mediaCb->OnReclaim();
-            }
-            return true;
-        }
         case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_OUTPUT_BUFFER_BINDED): {
             (void)data.ReadUint64();
             OnOutputBufferBinded(data);

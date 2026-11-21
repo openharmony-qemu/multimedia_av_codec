@@ -334,6 +334,7 @@ int32_t CodecClient::Reset()
 
 int32_t CodecClient::Release()
 {
+    std::atomic_store(&reclaimListener_, nullptr);
     std::scoped_lock lock(mutex_, *syncMutex_);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecProxy_ != nullptr, AVCS_ERR_NO_MEMORY, "Server not exist");
 

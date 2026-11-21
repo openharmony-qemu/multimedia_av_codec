@@ -381,11 +381,7 @@ void AVCodecVideoDecoderImpl::OnReclaim()
         AVCODEC_LOGI_WITH_TAG("OnReclaim callback is null");
         return;
     }
-    int32_t ret = ThreadUtils::StartDetachedTask([self, cb] {
-        (void)pthread_setname_np(pthread_self(), "AvcodecReclaim");
-        (*cb)();
-    });
-    CHECK_AND_RETURN_LOG_WITH_TAG(ret == 0, "OnReclaim create thread failed, error: %{public}d", ret);
+    (*cb)();
 }
 } // namespace MediaAVCodec
 } // namespace OHOS
