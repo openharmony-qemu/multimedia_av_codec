@@ -59,6 +59,7 @@ constexpr int32_t RECLAIM_SETTLE_MS = 100;
 constexpr int32_t THREAD_NAME_LEN = 16;
 constexpr int32_t CONCURRENT_RECLAIM_THREADS = 8;
 constexpr const char *RECLAIM_THREAD_NAME = "AvcodecReclaim";
+constexpr int32_t RECLAIM_REPEAT_COUNT = 2;  // two reclaim requests, one dispatch each
 
 // ReserveVictim() / ClearVictimReservation() / IsVictimReserved()
 constexpr int32_t INVALID_VICTIM_INSTANCE_ID = -1;
@@ -73,14 +74,35 @@ constexpr uint32_t KILL_BY_PID_DMA_USAGE = 900;
 constexpr uint32_t KILL_BY_PID_UNTOUCHED_FREED_MEM = 1234;
 constexpr char KILL_BY_PID_BUNDLE_NAME[] = "com.avcodec.reclaim.kill";
 constexpr int32_t KILL_BY_PID_VICTIM_PRIORITY = 500;  // above KILL_PRIORITY_THRESHOLD (250)
+constexpr uint32_t KILL_BY_PID_INSTANCE_COUNT = 2;   // external instances held by the victim
 
 // AVCodecServerManager::SetReclaimSubscribed() / UpdateInstanceDmaUsage() / UpdateInstanceInitInfo()
 constexpr pid_t SERVER_MANAGER_TEST_PID = 7990;
 constexpr int32_t SERVER_MANAGER_FIRST_INSTANCE_ID = 97700;
 constexpr int32_t SERVER_MANAGER_UNKNOWN_INSTANCE_ID = 99999;
+constexpr int32_t SERVER_MANAGER_SECOND_INSTANCE_ID = 97701;
+constexpr int32_t SERVER_MANAGER_THIRD_INSTANCE_ID = 97702;
+constexpr int32_t SERVER_MANAGER_FOURTH_INSTANCE_ID = 97703;
+constexpr int32_t SERVER_MANAGER_FIFTH_INSTANCE_ID = 97704;
+constexpr int32_t SERVER_MANAGER_SIXTH_INSTANCE_ID = 97705;
+constexpr uint32_t SERVER_MANAGER_DMA_LOW = 100;
+constexpr uint32_t SERVER_MANAGER_DMA_MID = 200;
+constexpr uint32_t SERVER_MANAGER_DMA_HIGH = 300;
+constexpr uint32_t SERVER_MANAGER_DMA_OTHER = 400;
+constexpr uint32_t SERVER_MANAGER_DMA_UNUSED = 500;   // dma ignored by the unknown instance id scan
+constexpr uint32_t SERVER_MANAGER_DMA_UPDATED = 600;
+constexpr pid_t SERVER_MANAGER_CALLER_PID = 7001;
+constexpr uid_t SERVER_MANAGER_CALLER_UID = 1001;
+constexpr pid_t SERVER_MANAGER_FORWARD_CALLER_PID = 7002;
+constexpr uid_t SERVER_MANAGER_FORWARD_CALLER_UID = 1002;
 
 // AVCodecServerManager::RemoveExternalHwDecoderInstances()
-constexpr pid_t EXTERNAL_INSTANCE_PID_BASE = 7970;
+constexpr pid_t EXTERNAL_INSTANCE_PID_A = 7970;
+constexpr pid_t EXTERNAL_INSTANCE_PID_B = 7971;
+constexpr pid_t EXTERNAL_INSTANCE_PID_C = 7972;
+constexpr uint32_t EXTERNAL_INSTANCE_COUNT_A = 2;
+constexpr uint32_t EXTERNAL_INSTANCE_COUNT_B = 3;
+constexpr uint32_t EXTERNAL_INSTANCE_COUNT_C = 4;
 constexpr char EXTERNAL_BUNDLE_A[] = "com.avcodec.reclaim.external.a";
 constexpr char EXTERNAL_BUNDLE_B[] = "com.avcodec.reclaim.external.b";
 constexpr char EXTERNAL_BUNDLE_UNKNOWN[] = "com.avcodec.reclaim.external.unknown";
@@ -94,10 +116,33 @@ constexpr int32_t KILL_OWNER_FIRST_INSTANCE_ID = 97950;
 constexpr int32_t KILL_OWNER_APP_INDEX = 4;
 constexpr char KILL_OWNER_BUNDLE_A[] = "com.avcodec.reclaim.killowner.a";
 constexpr char KILL_OWNER_BUNDLE_B[] = "com.avcodec.reclaim.killowner.b";
+constexpr int32_t KILL_OWNER_SECOND_INSTANCE_ID = 97951;
+constexpr int32_t KILL_OWNER_THIRD_INSTANCE_ID = 97952;
+constexpr int32_t KILL_OWNER_FOURTH_INSTANCE_ID = 97953;
+constexpr uint32_t KILL_OWNER_DMA_A1 = 100;
+constexpr uint32_t KILL_OWNER_DMA_A2 = 300;
+constexpr uint32_t KILL_OWNER_DMA_B1 = 500;
+constexpr uint32_t KILL_OWNER_DMA_B2 = 700;
+constexpr uint32_t KILL_OWNER_INSTANCE_COUNT = 2;  // two instances per owner and two owners
 
 // AVCodecServerManager::AppendExternalKillCandidates()
 constexpr pid_t EXT_KILL_TRIGGER_PID = 7930;
 constexpr int32_t EXT_KILL_TRIGGER_PRIO = 0;
+constexpr pid_t EXT_KILL_PID_SAME_CLONE = 7932;
+constexpr pid_t EXT_KILL_PID_CLONE_CREATOR = 7933;
+constexpr pid_t EXT_KILL_PID_CLONE_TAKER = 7934;
+constexpr pid_t EXT_KILL_PID_IGNORED = 7935;
+constexpr pid_t EXT_KILL_PID_WITHOUT_PRIORITY = 7936;
+constexpr pid_t EXT_KILL_PID_BELOW_THRESHOLD = 7937;
+constexpr pid_t EXT_KILL_PID_EQUAL_TRIGGER = 7938;
+constexpr int32_t EXT_KILL_APP_INDEX_ONE = 1;
+constexpr int32_t EXT_KILL_APP_INDEX_TWO = 2;
+constexpr int32_t EXT_KILL_APP_INDEX_THREE = 3;
+constexpr int32_t EXT_KILL_APP_INDEX_FOUR = 4;
+constexpr int32_t EXT_KILL_PRIO_CLONE = 500;            // above KILL_PRIORITY_THRESHOLD (250)
+constexpr int32_t EXT_KILL_PRIO_TAKER = 400;            // owns the clone
+constexpr int32_t EXT_KILL_PRIO_IGNORED = 600;          // loses the clone
+constexpr int32_t EXT_KILL_PRIO_BELOW_THRESHOLD = 100;  // below KILL_PRIORITY_THRESHOLD (250)
 
 // CodecServer::Init() create-time reclaim gate
 constexpr char HW_DECODER_NAME[] = "video.H.Decoder.Name.00";
@@ -110,6 +155,8 @@ constexpr uint32_t CREATE_HW_TEST_LOW_WATERMARK = 8;  // static_cast<uint32_t>(1
 constexpr uint32_t CREATE_HW_TEST_DMA_BASE = 100;     // distinct dma: the larger dma is reclaimed first
 constexpr int32_t CREATE_HW_TEST_ASYNC_TIMEOUT_MS = 2000;
 constexpr int32_t CREATE_HW_TEST_SETTLE_MS = 300;
+constexpr int32_t CREATE_HW_TEST_TOP_DMA_OFFSET = 9;         // the two largest dma go first
+constexpr int32_t CREATE_HW_TEST_SECOND_TOP_DMA_OFFSET = 8;
 
 // ReclaimManager / AVCodecServerManager::SortReclaimCandidates() and SortKillCandidates()
 constexpr pid_t SORT_TRIGGER_PID = 7985;
@@ -156,6 +203,25 @@ constexpr char KILL_SORT_BUNDLE_2[] = "com.avcodec.reclaim.kill.two";
 constexpr char KILL_SORT_BUNDLE_3[] = "com.avcodec.reclaim.kill.three";
 constexpr char KILL_SORT_BUNDLE_4[] = "com.avcodec.reclaim.kill.four";
 constexpr char KILL_SORT_BUNDLE_LOCAL[] = "com.avcodec.reclaim.kill.local";
+constexpr uint32_t KILL_SORT_DMA_A = 300;
+constexpr uint32_t KILL_SORT_DMA_B = 400;
+constexpr uint32_t KILL_SORT_DMA_C = 200;
+constexpr uint32_t KILL_SORT_DMA_D = 150;
+constexpr uint32_t KILL_SORT_DMA_E = 250;
+constexpr uint32_t KILL_SORT_DMA_F = 50;
+constexpr uint32_t KILL_SORT_DMA_L = 300;
+constexpr int32_t KILL_SORT_INSTANCE_ID_B = 98001;
+constexpr int32_t KILL_SORT_INSTANCE_ID_C = 98002;
+constexpr int32_t KILL_SORT_INSTANCE_ID_D = 98003;
+constexpr int32_t KILL_SORT_INSTANCE_ID_E = 98004;
+constexpr int32_t KILL_SORT_INSTANCE_ID_F = 98005;
+constexpr int32_t KILL_SORT_INSTANCE_ID_L = 98010;
+constexpr int32_t KILL_SORT_APP_INDEX_EX5 = 2;
+constexpr int32_t KILL_SORT_APP_INDEX_EX6 = 3;
+constexpr int32_t KILL_SORT_APP_INDEX_EX7 = 4;
+constexpr uint32_t KILL_SORT_CANDIDATE_COUNT_ALL = 4;
+constexpr uint32_t KILL_SORT_CANDIDATE_COUNT_NONZERO_DMA = 2;
+constexpr uint32_t KILL_SORT_CANDIDATE_COUNT_LOCAL_AND_CLONE = 2;
 
 class VideoDecReclaimCoverageTest : public testing::Test {
 public:
@@ -391,8 +457,8 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_RepeatedReclaim_00
     EXPECT_TRUE(decoder->IsReclaimed());
     decoder->OnReclaim();
 
-    EXPECT_TRUE(WaitUntil([&]() { return invokedCount.load() == 2; }, RECLAIM_CALLBACK_TIMEOUT_MS));
-    EXPECT_EQ(2, ReclaimTestMock::GetDetachedTaskStartCount());
+    EXPECT_TRUE(WaitUntil([&]() { return invokedCount.load() == RECLAIM_REPEAT_COUNT; }, RECLAIM_CALLBACK_TIMEOUT_MS));
+    EXPECT_EQ(RECLAIM_REPEAT_COUNT, ReclaimTestMock::GetDetachedTaskStartCount());
     EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskDroppedCount());
 }
 
@@ -718,8 +784,8 @@ HWTEST_F(ReclaimKillByPidTest, ReclaimManager_KillExternalSuccess_019, TestSize.
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     uint32_t beforeCount = mgr.CountTotalHwDec();
-    AddExternalInstance(2);
-    ASSERT_EQ(beforeCount + 2, mgr.CountTotalHwDec());
+    AddExternalInstance(KILL_BY_PID_INSTANCE_COUNT);
+    ASSERT_EQ(beforeCount + KILL_BY_PID_INSTANCE_COUNT, mgr.CountTotalHwDec());
 
     AAFwk::AbilityManagerClientTest::SetKillProcessResult(AAFwk::AbilityManagerClientTest::KILL_PROCESS_OK);
     KillCandidate victim = MakeExternalVictim();
@@ -746,8 +812,8 @@ HWTEST_F(ReclaimKillByPidTest, ReclaimManager_KillExternalFailed_020, TestSize.L
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     uint32_t beforeCount = mgr.CountTotalHwDec();
-    AddExternalInstance(2);
-    ASSERT_EQ(beforeCount + 2, mgr.CountTotalHwDec());
+    AddExternalInstance(KILL_BY_PID_INSTANCE_COUNT);
+    ASSERT_EQ(beforeCount + KILL_BY_PID_INSTANCE_COUNT, mgr.CountTotalHwDec());
 
     AAFwk::AbilityManagerClientTest::SetKillProcessResult(AAFwk::AbilityManagerClientTest::KILL_PROCESS_FAILED);
     KillCandidate victim = MakeExternalVictim();
@@ -755,7 +821,7 @@ HWTEST_F(ReclaimKillByPidTest, ReclaimManager_KillExternalFailed_020, TestSize.L
     EXPECT_FALSE(ReclaimManager::GetInstance().KillByPid(victim, ReclaimManager::Trigger::MEM_INSUFFICIENT,
                                                          freedMem));
     EXPECT_EQ(KILL_BY_PID_UNTOUCHED_FREED_MEM, freedMem);
-    EXPECT_EQ(beforeCount + 2, mgr.CountTotalHwDec());
+    EXPECT_EQ(beforeCount + KILL_BY_PID_INSTANCE_COUNT, mgr.CountTotalHwDec());
     EXPECT_EQ(1, AAFwk::AbilityManagerClientTest::GetKillProcessCallCount());
     EXPECT_EQ(0, AAFwk::AbilityManagerClientTest::GetKillProcessWithReasonCallCount());
 }
@@ -854,19 +920,19 @@ protected:
 /**
  * @tc.name: ServerManager_SetReclaimSubscribed_Branches_023
  * @tc.desc: 1. an unknown instance id makes the scan skip every entry and report not found
- *           2. the matching entry is marked as subscribed, the other instance is untouched
+ *           2. the matching entry follows the requested state, the other instance is untouched
  * @tc.type: FUNC
  */
 HWTEST_F(ServerManagerInstanceInfoTest, ServerManager_SetReclaimSubscribed_Branches_023, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     constexpr int32_t targetInstanceId = SERVER_MANAGER_FIRST_INSTANCE_ID;
-    constexpr int32_t otherInstanceId = SERVER_MANAGER_FIRST_INSTANCE_ID + 1;
-    AddInstance(targetInstanceId, 100, false);
-    AddInstance(otherInstanceId, 200, false);
+    constexpr int32_t otherInstanceId = SERVER_MANAGER_SECOND_INSTANCE_ID;
+    AddInstance(targetInstanceId, SERVER_MANAGER_DMA_LOW, false);
+    AddInstance(otherInstanceId, SERVER_MANAGER_DMA_MID, false);
 
     // instanceId differs for every entry: continue on each of them and no instance is subscribed
-    int32_t ret = mgr.SetReclaimSubscribed(SERVER_MANAGER_UNKNOWN_INSTANCE_ID);
+    int32_t ret = mgr.SetReclaimSubscribed(SERVER_MANAGER_UNKNOWN_INSTANCE_ID, true);
     EXPECT_EQ(ret, AVCS_ERR_INVALID_OPERATION);
     auto targetInfo = mgr.GetInstanceInfoByInstanceId(targetInstanceId);
     ASSERT_TRUE(targetInfo.has_value());
@@ -876,7 +942,7 @@ HWTEST_F(ServerManagerInstanceInfoTest, ServerManager_SetReclaimSubscribed_Branc
     EXPECT_FALSE(otherInfo->isReclaimSubscribed);
 
     // instanceId matches: the instance is marked as subscribed, the other instance stays untouched
-    ret = mgr.SetReclaimSubscribed(targetInstanceId);
+    ret = mgr.SetReclaimSubscribed(targetInstanceId, true);
     EXPECT_EQ(ret, AVCS_ERR_OK);
     targetInfo = mgr.GetInstanceInfoByInstanceId(targetInstanceId);
     ASSERT_TRUE(targetInfo.has_value());
@@ -884,6 +950,13 @@ HWTEST_F(ServerManagerInstanceInfoTest, ServerManager_SetReclaimSubscribed_Branc
     otherInfo = mgr.GetInstanceInfoByInstanceId(otherInstanceId);
     ASSERT_TRUE(otherInfo.has_value());
     EXPECT_FALSE(otherInfo->isReclaimSubscribed);
+
+    // the same entry can be unsubscribed again, e.g. when the instance is released
+    ret = mgr.SetReclaimSubscribed(targetInstanceId, false);
+    EXPECT_EQ(ret, AVCS_ERR_OK);
+    targetInfo = mgr.GetInstanceInfoByInstanceId(targetInstanceId);
+    ASSERT_TRUE(targetInfo.has_value());
+    EXPECT_FALSE(targetInfo->isReclaimSubscribed);
 }
 
 /**
@@ -896,16 +969,16 @@ HWTEST_F(ServerManagerInstanceInfoTest, ServerManager_SetReclaimSubscribed_Branc
 HWTEST_F(ServerManagerInstanceInfoTest, ServerManager_UpdateInstanceDmaUsage_Branches_024, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
-    constexpr int32_t targetInstanceId = SERVER_MANAGER_FIRST_INSTANCE_ID + 2;
-    constexpr int32_t otherInstanceId = SERVER_MANAGER_FIRST_INSTANCE_ID + 3;
-    constexpr uint32_t targetDma = 300;
-    constexpr uint32_t otherDma = 400;
-    constexpr uint32_t updatedDma = 600;
+    constexpr int32_t targetInstanceId = SERVER_MANAGER_THIRD_INSTANCE_ID;
+    constexpr int32_t otherInstanceId = SERVER_MANAGER_FOURTH_INSTANCE_ID;
+    constexpr uint32_t targetDma = SERVER_MANAGER_DMA_HIGH;
+    constexpr uint32_t otherDma = SERVER_MANAGER_DMA_OTHER;
+    constexpr uint32_t updatedDma = SERVER_MANAGER_DMA_UPDATED;
     AddInstance(targetInstanceId, targetDma, true);
     AddInstance(otherInstanceId, otherDma, true);
 
     // instanceId differs for every entry: continue on each of them and no instance is updated
-    mgr.UpdateInstanceDmaUsage(SERVER_MANAGER_UNKNOWN_INSTANCE_ID, 500);
+    mgr.UpdateInstanceDmaUsage(SERVER_MANAGER_UNKNOWN_INSTANCE_ID, SERVER_MANAGER_DMA_UNUSED);
     auto targetInfo = mgr.GetInstanceInfoByInstanceId(targetInstanceId);
     ASSERT_TRUE(targetInfo.has_value());
     EXPECT_EQ(targetInfo->dmaUsage, targetDma);
@@ -992,15 +1065,16 @@ HWTEST_F(ServerManagerExternalInstanceTest, ServerManager_RemoveExternalHwDecode
 
     // two holders of bundle A with different app indexes, plus one holder of bundle B
     SetExternalInstances({
-        {EXTERNAL_INSTANCE_PID_BASE, EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_A, 2},
-        {EXTERNAL_INSTANCE_PID_BASE + 1, EXTERNAL_BUNDLE_B, EXTERNAL_APP_INDEX_A, 3},
-        {EXTERNAL_INSTANCE_PID_BASE + 2, EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_B, 4},
+        {EXTERNAL_INSTANCE_PID_A, EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_A, EXTERNAL_INSTANCE_COUNT_A},
+        {EXTERNAL_INSTANCE_PID_B, EXTERNAL_BUNDLE_B, EXTERNAL_APP_INDEX_A, EXTERNAL_INSTANCE_COUNT_B},
+        {EXTERNAL_INSTANCE_PID_C, EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_B, EXTERNAL_INSTANCE_COUNT_C},
     });
-    ASSERT_EQ(beforeCount + 9, mgr.CountTotalHwDec());
+    ASSERT_EQ(beforeCount + EXTERNAL_INSTANCE_COUNT_A + EXTERNAL_INSTANCE_COUNT_B + EXTERNAL_INSTANCE_COUNT_C,
+              mgr.CountTotalHwDec());
 
     // bundle name and app index both match: only the holder with 2 instances is erased
     mgr.RemoveExternalHwDecoderInstances(EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_A);
-    EXPECT_EQ(beforeCount + 7, mgr.CountTotalHwDec());
+    EXPECT_EQ(beforeCount + EXTERNAL_INSTANCE_COUNT_B + EXTERNAL_INSTANCE_COUNT_C, mgr.CountTotalHwDec());
     {
         std::lock_guard<std::shared_mutex> lock(mgr.mutex_);
         EXPECT_EQ(2u, mgr.externalHwDecoderInstances_.size());
@@ -1008,15 +1082,15 @@ HWTEST_F(ServerManagerExternalInstanceTest, ServerManager_RemoveExternalHwDecode
 
     // no holder uses this bundle name: nothing is erased
     mgr.RemoveExternalHwDecoderInstances(EXTERNAL_BUNDLE_UNKNOWN, EXTERNAL_APP_INDEX_A);
-    EXPECT_EQ(beforeCount + 7, mgr.CountTotalHwDec());
+    EXPECT_EQ(beforeCount + EXTERNAL_INSTANCE_COUNT_B + EXTERNAL_INSTANCE_COUNT_C, mgr.CountTotalHwDec());
 
     // bundle name matches but the app index differs: nothing is erased
     mgr.RemoveExternalHwDecoderInstances(EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_B + 1);
-    EXPECT_EQ(beforeCount + 7, mgr.CountTotalHwDec());
+    EXPECT_EQ(beforeCount + EXTERNAL_INSTANCE_COUNT_B + EXTERNAL_INSTANCE_COUNT_C, mgr.CountTotalHwDec());
 
     // the remaining holders can still be erased one by one
     mgr.RemoveExternalHwDecoderInstances(EXTERNAL_BUNDLE_B, EXTERNAL_APP_INDEX_A);
-    EXPECT_EQ(beforeCount + 4, mgr.CountTotalHwDec());
+    EXPECT_EQ(beforeCount + EXTERNAL_INSTANCE_COUNT_C, mgr.CountTotalHwDec());
     mgr.RemoveExternalHwDecoderInstances(EXTERNAL_BUNDLE_A, EXTERNAL_APP_INDEX_B);
     EXPECT_EQ(beforeCount, mgr.CountTotalHwDec());
     {
@@ -1083,14 +1157,18 @@ HWTEST_F(ServerManagerKillOwnerTest, ServerManager_CollectKillOwners_Branches_02
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     uint32_t beforeCount = mgr.CountTotalHwDec();
-    AddLocalInstance(KILL_OWNER_PID_A, KILL_OWNER_FIRST_INSTANCE_ID, VideoCodecType::DECODER_HARDWARE, 100);
-    AddLocalInstance(KILL_OWNER_PID_A, KILL_OWNER_FIRST_INSTANCE_ID + 1, VideoCodecType::DECODER_HARDWARE, 300);
-    AddLocalInstance(KILL_OWNER_PID_B, KILL_OWNER_FIRST_INSTANCE_ID + 2, VideoCodecType::DECODER_SOFTWARE, 500);
-    AddLocalInstance(KILL_OWNER_PID_B, KILL_OWNER_FIRST_INSTANCE_ID + 3, VideoCodecType::ENCODER_HARDWARE, 700);
-    ASSERT_EQ(beforeCount + 2, mgr.CountTotalHwDec());
+    AddLocalInstance(KILL_OWNER_PID_A, KILL_OWNER_FIRST_INSTANCE_ID, VideoCodecType::DECODER_HARDWARE,
+                     KILL_OWNER_DMA_A1);
+    AddLocalInstance(KILL_OWNER_PID_A, KILL_OWNER_SECOND_INSTANCE_ID, VideoCodecType::DECODER_HARDWARE,
+                     KILL_OWNER_DMA_A2);
+    AddLocalInstance(KILL_OWNER_PID_B, KILL_OWNER_THIRD_INSTANCE_ID, VideoCodecType::DECODER_SOFTWARE,
+                     KILL_OWNER_DMA_B1);
+    AddLocalInstance(KILL_OWNER_PID_B, KILL_OWNER_FOURTH_INSTANCE_ID, VideoCodecType::ENCODER_HARDWARE,
+                     KILL_OWNER_DMA_B2);
+    ASSERT_EQ(beforeCount + KILL_OWNER_INSTANCE_COUNT, mgr.CountTotalHwDec());
 
     SetExternalInstances({
-        {KILL_OWNER_PID_A, KILL_OWNER_BUNDLE_A, KILL_OWNER_APP_INDEX, 2},
+        {KILL_OWNER_PID_A, KILL_OWNER_BUNDLE_A, KILL_OWNER_APP_INDEX, KILL_OWNER_INSTANCE_COUNT},
         {KILL_OWNER_PID_B, KILL_OWNER_BUNDLE_B, KILL_OWNER_APP_INDEX, 1},
     });
 
@@ -1146,24 +1224,24 @@ HWTEST_F(ServerManagerExternalKillCandidateTest, ServerManager_AppendExternalKil
         return owner;
     };
     std::vector<KillCandidate> owners = {
-        makeOwner(EXT_KILL_TRIGGER_PID + 1, "", -1, false),              // local owner: not handled here
-        makeOwner(EXT_KILL_TRIGGER_PID, "bundle.trigger", 0, true),      // clone of the trigger process
-        makeOwner(EXT_KILL_TRIGGER_PID + 2, "bundle.trigger", 0, true),  // same clone as the trigger
-        makeOwner(EXT_KILL_TRIGGER_PID + 3, "bundle.one", 1, true),      // creates the clone
-        makeOwner(EXT_KILL_TRIGGER_PID + 4, "bundle.one", 1, true),      // higher priority: takes the clone
-        makeOwner(EXT_KILL_TRIGGER_PID + 5, "bundle.one", 1, true),      // lower priority: ignored
-        makeOwner(EXT_KILL_TRIGGER_PID + 6, "bundle.two", 2, true),      // no priority entry
-        makeOwner(EXT_KILL_TRIGGER_PID + 7, "bundle.three", 3, true),    // below the kill threshold (250)
-        makeOwner(EXT_KILL_TRIGGER_PID + 8, "bundle.four", 4, true),     // equals the trigger priority
+        makeOwner(EXT_KILL_TRIGGER_PID + 1, "", -1, false),  // local owner: not handled here
+        makeOwner(EXT_KILL_TRIGGER_PID, "bundle.trigger", 0, true),  // clone of the trigger process
+        makeOwner(EXT_KILL_PID_SAME_CLONE, "bundle.trigger", 0, true),  // same clone as the trigger
+        makeOwner(EXT_KILL_PID_CLONE_CREATOR, "bundle.one", EXT_KILL_APP_INDEX_ONE, true),  // creates the clone
+        makeOwner(EXT_KILL_PID_CLONE_TAKER, "bundle.one", EXT_KILL_APP_INDEX_ONE, true),  // holds the clone
+        makeOwner(EXT_KILL_PID_IGNORED, "bundle.one", EXT_KILL_APP_INDEX_ONE, true),  // ignored
+        makeOwner(EXT_KILL_PID_WITHOUT_PRIORITY, "bundle.two", EXT_KILL_APP_INDEX_TWO, true),  // no priority entry
+        makeOwner(EXT_KILL_PID_BELOW_THRESHOLD, "bundle.three", EXT_KILL_APP_INDEX_THREE, true),  // below threshold
+        makeOwner(EXT_KILL_PID_EQUAL_TRIGGER, "bundle.four", EXT_KILL_APP_INDEX_FOUR, true),  // trigger priority
     };
     std::unordered_map<pid_t, int32_t> prioMap = {
         {EXT_KILL_TRIGGER_PID, EXT_KILL_TRIGGER_PRIO},
-        {EXT_KILL_TRIGGER_PID + 2, 500},
-        {EXT_KILL_TRIGGER_PID + 3, 500},
-        {EXT_KILL_TRIGGER_PID + 4, 400},
-        {EXT_KILL_TRIGGER_PID + 5, 600},
-        {EXT_KILL_TRIGGER_PID + 7, 100},
-        {EXT_KILL_TRIGGER_PID + 8, EXT_KILL_TRIGGER_PRIO},
+        {EXT_KILL_PID_SAME_CLONE, EXT_KILL_PRIO_CLONE},
+        {EXT_KILL_PID_CLONE_CREATOR, EXT_KILL_PRIO_CLONE},
+        {EXT_KILL_PID_CLONE_TAKER, EXT_KILL_PRIO_TAKER},
+        {EXT_KILL_PID_IGNORED, EXT_KILL_PRIO_IGNORED},
+        {EXT_KILL_PID_BELOW_THRESHOLD, EXT_KILL_PRIO_BELOW_THRESHOLD},
+        {EXT_KILL_PID_EQUAL_TRIGGER, EXT_KILL_TRIGGER_PRIO},
     };
     auto &mgr = AVCodecServerManager::GetInstance();
 
@@ -1171,8 +1249,8 @@ HWTEST_F(ServerManagerExternalKillCandidateTest, ServerManager_AppendExternalKil
     std::vector<KillCandidate> cands;
     mgr.AppendExternalKillCandidates(EXT_KILL_TRIGGER_PID, EXT_KILL_TRIGGER_PRIO, owners, prioMap, false, cands);
     ASSERT_EQ(1u, cands.size());
-    EXPECT_EQ(EXT_KILL_TRIGGER_PID + 4, cands[0].pid);
-    EXPECT_EQ(400, cands[0].priority);
+    EXPECT_EQ(EXT_KILL_PID_CLONE_TAKER, cands[0].pid);
+    EXPECT_EQ(EXT_KILL_PRIO_TAKER, cands[0].priority);
     EXPECT_TRUE(cands[0].isExternal);
     EXPECT_EQ(std::string("bundle.one"), cands[0].bundleName);
     EXPECT_EQ(1, cands[0].appIndex);
@@ -1193,18 +1271,18 @@ HWTEST_F(ServerManagerExternalKillCandidateTest, ServerManager_AppendExternalKil
 HWTEST_F(ServerManagerInstanceInfoTest, ServerManager_UpdateInstanceInitInfo_Branches_028, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
-    constexpr int32_t targetInstanceId = SERVER_MANAGER_FIRST_INSTANCE_ID + 4;
-    constexpr int32_t otherInstanceId = SERVER_MANAGER_FIRST_INSTANCE_ID + 5;
-    AddInstance(targetInstanceId, 100, false);
-    AddInstance(otherInstanceId, 200, false);
+    constexpr int32_t targetInstanceId = SERVER_MANAGER_FIFTH_INSTANCE_ID;
+    constexpr int32_t otherInstanceId = SERVER_MANAGER_SIXTH_INSTANCE_ID;
+    AddInstance(targetInstanceId, SERVER_MANAGER_DMA_LOW, false);
+    AddInstance(otherInstanceId, SERVER_MANAGER_DMA_MID, false);
 
     CallerInfo caller;
-    caller.pid = 7001;
-    caller.uid = 1001;
+    caller.pid = SERVER_MANAGER_CALLER_PID;
+    caller.uid = SERVER_MANAGER_CALLER_UID;
     caller.processName = "reclaim.caller";
     CallerInfo forwardCaller;
-    forwardCaller.pid = 7002;
-    forwardCaller.uid = 1002;
+    forwardCaller.pid = SERVER_MANAGER_FORWARD_CALLER_PID;
+    forwardCaller.uid = SERVER_MANAGER_FORWARD_CALLER_UID;
     forwardCaller.processName = "reclaim.forward.caller";
     const std::string codecName = "video.H.Decoder.Name.03";
 
@@ -1403,8 +1481,8 @@ HWTEST_F(ReclaimCreateOverLimitTest, ReclaimCreate_HwDecoderInitTriggersReclaim_
 
     EXPECT_TRUE(WaitTotalHwDec(CREATE_HW_TEST_LOW_WATERMARK));
     // Candidates are sorted by process priority then dma usage: the two largest dma go first
-    EXPECT_FALSE(HasInstance(CREATE_HW_TEST_FIRST_INSTANCE_ID + CREATE_HW_TEST_HW_CAP - 1));
-    EXPECT_FALSE(HasInstance(CREATE_HW_TEST_FIRST_INSTANCE_ID + CREATE_HW_TEST_HW_CAP - 2));
+    EXPECT_FALSE(HasInstance(CREATE_HW_TEST_FIRST_INSTANCE_ID + CREATE_HW_TEST_TOP_DMA_OFFSET));
+    EXPECT_FALSE(HasInstance(CREATE_HW_TEST_FIRST_INSTANCE_ID + CREATE_HW_TEST_SECOND_TOP_DMA_OFFSET));
     EXPECT_TRUE(HasInstance(CREATE_HW_TEST_FIRST_INSTANCE_ID));
 }
 
@@ -1686,7 +1764,7 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Ga
     EXPECT_TRUE(mgr.SortKillCandidates(KILL_SORT_TRIGGER_PID).empty());
 
     // one local hardware decoder owner
-    AddLocalInstance(KILL_SORT_PID_A, KILL_SORT_FIRST_INSTANCE_ID, 300);
+    AddLocalInstance(KILL_SORT_PID_A, KILL_SORT_FIRST_INSTANCE_ID, KILL_SORT_DMA_A);
     ASSERT_EQ(1u, mgr.CountTotalHwDec());
 
     // priority query failure: killing is suspended
@@ -1722,12 +1800,12 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Ga
 HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_LocalFilter_050, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
-    AddLocalInstance(KILL_SORT_PID_A, KILL_SORT_FIRST_INSTANCE_ID, 400);
-    AddLocalInstance(KILL_SORT_PID_B, KILL_SORT_FIRST_INSTANCE_ID + 1, 0);
-    AddLocalInstance(KILL_SORT_PID_C, KILL_SORT_FIRST_INSTANCE_ID + 2, 200);
-    AddLocalInstance(KILL_SORT_PID_D, KILL_SORT_FIRST_INSTANCE_ID + 3, 150);
-    AddLocalInstance(KILL_SORT_PID_E, KILL_SORT_FIRST_INSTANCE_ID + 4, 250);
-    AddLocalInstance(KILL_SORT_PID_F, KILL_SORT_FIRST_INSTANCE_ID + 5, 50);
+    AddLocalInstance(KILL_SORT_PID_A, KILL_SORT_FIRST_INSTANCE_ID, KILL_SORT_DMA_B);
+    AddLocalInstance(KILL_SORT_PID_B, KILL_SORT_INSTANCE_ID_B, 0);
+    AddLocalInstance(KILL_SORT_PID_C, KILL_SORT_INSTANCE_ID_C, KILL_SORT_DMA_C);
+    AddLocalInstance(KILL_SORT_PID_D, KILL_SORT_INSTANCE_ID_D, KILL_SORT_DMA_D);
+    AddLocalInstance(KILL_SORT_PID_E, KILL_SORT_INSTANCE_ID_E, KILL_SORT_DMA_E);
+    AddLocalInstance(KILL_SORT_PID_F, KILL_SORT_INSTANCE_ID_F, KILL_SORT_DMA_F);
     SetExternalInstances({{KILL_SORT_PID_EX1, KILL_SORT_BUNDLE_LOCAL, 0, 1}});
 
     // C is below KILL_PRIORITY_THRESHOLD, D equals the trigger priority and E has no priority entry at all
@@ -1742,9 +1820,9 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Lo
 
     auto cands = mgr.SortKillCandidates(KILL_SORT_TRIGGER_PID);
     // A, B and the external holder share the highest priority, F follows with the lower one
-    ASSERT_EQ(4u, cands.size());
+    ASSERT_EQ(KILL_SORT_CANDIDATE_COUNT_ALL, cands.size());
     EXPECT_EQ(KILL_SORT_PID_A, cands[0].pid);
-    EXPECT_EQ(400u, cands[0].dmaUsage);
+    EXPECT_EQ(KILL_SORT_DMA_B, cands[0].dmaUsage);
     EXPECT_EQ(KILL_SORT_KILLABLE_PRIORITY, cands[0].priority);
     EXPECT_EQ(KILL_SORT_PID_B, cands[1].pid);
     EXPECT_EQ(KILL_SORT_PID_EX1, cands[2].pid);
@@ -1754,7 +1832,7 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Lo
 
     // requireNonZeroDma: the zero dma owner and every external holder are dropped
     cands = mgr.SortKillCandidates(KILL_SORT_TRIGGER_PID, true);
-    ASSERT_EQ(2u, cands.size());
+    ASSERT_EQ(KILL_SORT_CANDIDATE_COUNT_NONZERO_DMA, cands.size());
     EXPECT_EQ(KILL_SORT_PID_A, cands[0].pid);
     EXPECT_EQ(KILL_SORT_PID_F, cands[1].pid);
 }
@@ -1770,7 +1848,7 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Lo
 HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_ExternalFilter_051, TestSize.Level1)
 {
     auto &mgr = AVCodecServerManager::GetInstance();
-    AddLocalInstance(KILL_SORT_PID_L, KILL_SORT_FIRST_INSTANCE_ID + 10, 300);
+    AddLocalInstance(KILL_SORT_PID_L, KILL_SORT_INSTANCE_ID_L, KILL_SORT_DMA_L);
     // the trigger process holds an external holder itself, EX1 shares its clone, EX2..EX4 share one clone,
     // EX5 has no priority entry, EX6 is below the threshold and EX7 equals the trigger priority
     SetExternalInstances({
@@ -1779,9 +1857,9 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Ex
         {KILL_SORT_PID_EX2, KILL_SORT_BUNDLE_1, 1, 1},
         {KILL_SORT_PID_EX3, KILL_SORT_BUNDLE_1, 1, 1},
         {KILL_SORT_PID_EX4, KILL_SORT_BUNDLE_1, 1, 1},
-        {KILL_SORT_PID_EX5, KILL_SORT_BUNDLE_2, 2, 1},
-        {KILL_SORT_PID_EX6, KILL_SORT_BUNDLE_3, 3, 1},
-        {KILL_SORT_PID_EX7, KILL_SORT_BUNDLE_4, 4, 1},
+        {KILL_SORT_PID_EX5, KILL_SORT_BUNDLE_2, KILL_SORT_APP_INDEX_EX5, 1},
+        {KILL_SORT_PID_EX6, KILL_SORT_BUNDLE_3, KILL_SORT_APP_INDEX_EX6, 1},
+        {KILL_SORT_PID_EX7, KILL_SORT_BUNDLE_4, KILL_SORT_APP_INDEX_EX7, 1},
     });
 
     Memory::MemMgrClientTest::SetProcessPriorities({
@@ -1795,11 +1873,11 @@ HWTEST_F(ServerManagerSortKillCandidateTest, ServerManager_SortKillCandidates_Ex
         {KILL_SORT_PID_EX7, KILL_SORT_TRIGGER_PRIORITY}});
 
     auto cands = mgr.SortKillCandidates(KILL_SORT_TRIGGER_PID);
-    ASSERT_EQ(2u, cands.size());
+    ASSERT_EQ(KILL_SORT_CANDIDATE_COUNT_LOCAL_AND_CLONE, cands.size());
     // the local owner comes first, then the clone of EX2..EX4 represented by the highest priority owner EX3
     EXPECT_EQ(KILL_SORT_PID_L, cands[0].pid);
     EXPECT_EQ(KILL_SORT_KILLABLE_PRIORITY, cands[0].priority);
-    EXPECT_EQ(300u, cands[0].dmaUsage);
+    EXPECT_EQ(KILL_SORT_DMA_L, cands[0].dmaUsage);
     EXPECT_FALSE(cands[0].isExternal);
     EXPECT_EQ(KILL_SORT_PID_EX3, cands[1].pid);
     EXPECT_EQ(KILL_SORT_LOWER_PRIORITY, cands[1].priority);
