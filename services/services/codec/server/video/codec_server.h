@@ -17,8 +17,11 @@
 #define CODEC_SERVER_H
 
 #include <atomic>
+#include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 #include "avcodec_sysevent.h"
 #include "codecbase.h"
 #include "i_codec_service.h"
@@ -64,6 +67,8 @@ public:
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;
+    int32_t SetReclaimCallback(const std::function<void()> &onReclaim) override;
+    bool IsReclaimRegistered();
     int32_t Release() override;
     int32_t GetChannelId(int32_t &channelId) override;
     int32_t NotifyEos() override;
@@ -75,6 +80,7 @@ public:
     int32_t QueueInputBuffer(uint32_t index) override;
     int32_t QueueInputParameter(uint32_t index) override;
     int32_t GetOutputFormat(Format &format) override;
+    int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer) override;
     int32_t ReleaseOutputBuffer(uint32_t index, bool render) override;
     int32_t RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs) override;
     int32_t SetParameter(const Format &format) override;
@@ -85,6 +91,7 @@ public:
     int32_t GetInputFormat(Format &format) override;
     int32_t GetCodecInfo(Format &format) override;
     void SetDumpInfo(bool isDump, uint64_t instanceId) override;
+    bool HasUserHeldBuffers() const;
 #ifdef SUPPORT_DRM
     int32_t SetDecryptConfig(const sptr<DrmStandard::IMediaKeySessionService> &keySession,
         const bool svpFlag) override;
@@ -96,6 +103,7 @@ public:
 
     void OnError(int32_t errorType, int32_t errorCode);
     void OnOutputFormatChanged(const Format &format);
+    void OnMemoryChanged(uint32_t dmaSize);
     void OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     int32_t CalculateLayerIdByTemporalInfo(int32_t poc);
@@ -130,9 +138,11 @@ private:
     int32_t ConfigureCodecScenario(Format &config, int32_t &paramCheckRet);
     void UpdateConfiguredFramerate(const Format &format);
     void UpdateCodecParamsFromFormat(const Format &format);
+    int32_t CheckOnlyIFrameConfig(const Format &config);
     void ConfigureSfdManager(Format &config);
     void ReportResolutionInfo(const Format &config);
     int32_t CodecScenarioInit(Format &config);
+    int32_t StartCodecBaseWithReclaim(uint32_t &lackSize);
     void StartInputParamTask();
     const std::string &GetStatusDescription(OHOS::MediaAVCodec::CodecServer::CodecStatus status);
     void StatusChanged(CodecStatus newStatus, bool printLog = true);
@@ -152,6 +162,9 @@ private:
     void UpdateInstanceInfo(int32_t codecWidth, int32_t codecHeight, int32_t codecBitrate, int32_t codecLowpower);
 
     CodecStatus status_ = UNINITIALIZED;
+    bool reclaimRegistered_ = false;
+    std::atomic<uint32_t> inflightInputBuffers_ = 0;
+    std::atomic<uint32_t> inflightOutputBuffers_ = 0;
 
     std::shared_ptr<CodecBase> codecBase_;
     std::shared_ptr<MediaCodecCallback> videoCb_;
@@ -173,6 +186,7 @@ private:
     bool isLpp_ = false;
     std::shared_ptr<TemporalScalability> temporalScalability_ = nullptr;
     std::shared_ptr<CodecDrmDecrypt> drmDecryptor_ = nullptr;
+    std::mutex decryptVideoBufsMutex_;
     std::unordered_map<uint32_t, DrmDecryptVideoBuf> decryptVideoBufs_;
     std::shared_mutex freeMutex_;
     bool isFree_ = false;
@@ -188,6 +202,23 @@ private:
     bool isLocalReleaseMode_ = false;
     std::shared_ptr<TaskThread> releaseBufferTask_{nullptr};
     void HandleOutputBufferAvailability(uint32_t index, std::shared_ptr<AVBuffer> buffer);
+    void InitDecodedOutputPublishing();
+    void InvalidateDecodedOutputs(bool closePublication, bool clearBindings);
+    static std::shared_ptr<AVBuffer> CreateDecodedSnapshot(const std::shared_ptr<AVBuffer> &attributes,
+        const sptr<SurfaceBuffer> &surface);
+    sptr<SurfaceBuffer> ResolveDecodedSurface(const std::shared_ptr<AVBuffer> &buffer, uint64_t generation);
+    void CacheDecodedOutput(uint32_t index, const std::shared_ptr<AVBuffer> &buffer,
+        const sptr<SurfaceBuffer> &surface, uint64_t generation);
+    struct DecodedSurfaceBinding {
+        std::weak_ptr<AVBuffer> source;
+        sptr<SurfaceBuffer> surface;
+    };
+    std::mutex decodedOutputMutex_;
+    std::unordered_map<uint64_t, DecodedSurfaceBinding> decodedSurfaceBindings_;
+    // A null value denotes a published output with no exportable image.
+    std::unordered_map<uint32_t, std::shared_ptr<AVBuffer>> decodedOutputFrames_;
+    uint64_t decodedOutputGeneration_ = 0;
+    bool decodedOutputPublishing_ = false;
     void ReleaseBuffer();
 
     // post processing, video decoder and surface mode only
@@ -236,7 +267,7 @@ private:
     // smart flency decoding, video decoder only
     void InitSfdManager();
     std::unique_ptr<SFD::SmartFluencyDecodingManager> sfdManager_ = nullptr;
-    
+
     bool isSVC_ = false;
     int32_t temporalGopSize_ = 0;
     int32_t temporalGopReferenceMode_ = 0;
@@ -249,6 +280,7 @@ public:
 
     void OnError(AVCodecErrorType errorType, int32_t errorCode) override;
     void OnOutputFormatChanged(const Format &format) override;
+    void OnMemoryChanged(uint32_t dmaSize) override;
     void OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;

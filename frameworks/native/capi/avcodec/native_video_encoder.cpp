@@ -35,6 +35,9 @@
 #include "api_metrics_util.h"
 #include "preprocessor_encoder.h"
 #include "video_encoder_object.h"
+#ifdef EMULATOR_ENABLED
+#include "native_avcapability_utils.h"
+#endif
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "NativeVideoEncoder"};
@@ -63,6 +66,11 @@ struct OH_AVCodec *OH_VideoEncoder_CreateByMime(const char *mime)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoEncoder_CreateByMime", appEventReporter);
 
     std::shared_ptr<AVCodecVideoEncoder> videoEncoder = VideoEncoderFactory::CreateByMime(mime);
+#ifdef EMULATOR_ENABLED
+    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(mime, OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, nullptr, "Video encoder create by mime failed");
 
     struct VideoEncoderObject *object = new (std::nothrow) VideoEncoderObject(videoEncoder);
@@ -81,6 +89,11 @@ struct OH_AVCodec *OH_VideoEncoder_CreateByName(const char *name)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoEncoder_CreateByName", appEventReporter);
 
     std::shared_ptr<AVCodecVideoEncoder> videoEncoder = VideoEncoderFactory::CreateByName(name);
+#ifdef EMULATOR_ENABLED
+    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(name, OH_AVCODEC_TYPE_VIDEO_ENCODER, true)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, nullptr, "Video encoder create by name failed");
 
     struct VideoEncoderObject *object = new (std::nothrow) VideoEncoderObject(videoEncoder);
@@ -299,6 +312,8 @@ OH_AVErrCode OH_VideoEncoder_GetSurface(OH_AVCodec *codec, OHNativeWindow **wind
 
     struct VideoEncoderObject *videoEncObj = reinterpret_cast<VideoEncoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOG(videoEncObj->videoEncoder_ != nullptr, AV_ERR_INVALID_VAL, "Video encoder is nullptr!");
+    CHECK_AND_RETURN_RET_LOG(!videoEncObj->isInputSurfaceMode_, AV_ERR_OPERATE_NOT_PERMIT,
+                             "Already in surface mode");
 
     OHOS::sptr<OHOS::Surface> surface = videoEncObj->videoEncoder_->CreateInputSurface();
     CHECK_AND_RETURN_RET_LOG(surface != nullptr, AV_ERR_OPERATE_NOT_PERMIT, "Video encoder get surface failed!");
@@ -607,6 +622,7 @@ OH_AVErrCode OH_VideoEncoder_QueryInputBuffer(struct OH_AVCodec *codec, uint32_t
         "Synchronous mode is not supported for preprocessor encoders!");
     CHECK_AND_RETURN_RET_LOGD(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_ENCODER, AV_ERR_INVALID_VAL,
         "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOGD(index != nullptr, AV_ERR_INVALID_VAL, "Index is nullptr!");
 
     ApiMetricsReporter apiTimeReporter("AVCodecKit.OH_VideoEncoder_QueryInputBuffer.Time", TIMES);
     struct VideoEncoderObject *videoEncObj = reinterpret_cast<VideoEncoderObject *>(codec);
@@ -630,6 +646,7 @@ OH_AVErrCode OH_VideoEncoder_QueryOutputBuffer(struct OH_AVCodec *codec, uint32_
         "Synchronous mode is not supported for preprocessor encoders!");
     CHECK_AND_RETURN_RET_LOGD(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_ENCODER, AV_ERR_INVALID_VAL,
         "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOGD(index != nullptr, AV_ERR_INVALID_VAL, "Index is nullptr!");
 
     struct VideoEncoderObject *videoEncObj = reinterpret_cast<VideoEncoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOGD(videoEncObj->videoEncoder_ != nullptr, AV_ERR_INVALID_VAL, "Video encoder is nullptr!");

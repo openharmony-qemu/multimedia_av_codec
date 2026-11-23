@@ -14,6 +14,7 @@
  */
 #include "hls_media_downloader_unit_test.h"
 #include "http_server_demo.h"
+#include "test_http_port.h"
 #include "source_callback.h"
 
 using namespace OHOS;
@@ -31,7 +32,7 @@ const std::map<std::string, std::string> httpHeader = {
     {"User-Agent", "ABC"},
     {"Referer", "DEF"},
 };
-const std::string TEST_URI_PATH = "http://127.0.0.1:46666/";
+const std::string TEST_URI_PATH = "http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/";
 const std::string M3U8_PATH_1 = "test_hls/testHLSEncode.m3u8";
 const std::string M3U8_PATH_2 = "test_hls/testHLSEncode_session_key.m3u8";
 const std::string M3U8_PATH_3 = "test_hls/testHLSEncode_session_key_01.m3u8";
@@ -1172,6 +1173,52 @@ HWTEST_F(HlsMediaDownloaderTest, ON_MASTER_READY_004, TestSize.Level1)
     EXPECT_TRUE(downloader->subtitlesSegManager_);
 }
 
+HWTEST_F(HlsMediaDownloaderTest, UPDATE_STREAM_STATISTICS_001, TestSize.Level1)
+{
+    std::shared_ptr<HlsMediaDownloader> downloader = std::make_shared<HlsMediaDownloader>(MAX_CACHE_BUFFER_SIZE_UT,
+        true, header_);
+    downloader->Init();
+    auto reportInfo = std::make_shared<OHOS::MediaAVCodec::SourceStatisticsReportInfo>();
+    downloader->SetSourceStatisticsDfx(reportInfo);
+
+    downloader->OnMasterReady(false, false);
+    EXPECT_EQ(downloader->reportInfo_->videoStreamCnt_, 0u);
+    EXPECT_EQ(downloader->reportInfo_->audioStreamCnt_, 0u);
+    EXPECT_EQ(downloader->reportInfo_->subtitleCnt_, 0u);
+
+    downloader->Close(true);
+    downloader = nullptr;
+}
+
+HWTEST_F(HlsMediaDownloaderTest, UPDATE_STREAM_STATISTICS_002, TestSize.Level1)
+{
+    std::shared_ptr<HlsMediaDownloader> downloader = std::make_shared<HlsMediaDownloader>(MAX_CACHE_BUFFER_SIZE_UT,
+        true, header_);
+    downloader->Init();
+    downloader->OnMasterReady(true, true);
+    EXPECT_NO_FATAL_FAILURE(downloader->OnMasterReady(true, true));
+
+    downloader->Close(true);
+    downloader = nullptr;
+}
+
+HWTEST_F(HlsMediaDownloaderTest, UPDATE_STREAM_STATISTICS_003, TestSize.Level1)
+{
+    std::shared_ptr<HlsMediaDownloader> downloader = std::make_shared<HlsMediaDownloader>(MAX_CACHE_BUFFER_SIZE_UT,
+        true, header_);
+    downloader->Init();
+    auto reportInfo = std::make_shared<OHOS::MediaAVCodec::SourceStatisticsReportInfo>();
+    downloader->SetSourceStatisticsDfx(reportInfo);
+
+    downloader->videoSegManager_ = nullptr;
+    downloader->OnMasterReady(true, true);
+    EXPECT_EQ(downloader->reportInfo_->videoStreamCnt_, 0u);
+    EXPECT_EQ(downloader->reportInfo_->audioStreamCnt_, 0u);
+    EXPECT_EQ(downloader->reportInfo_->subtitleCnt_, 0u);
+
+    downloader = nullptr;
+}
+
 HWTEST_F(HlsMediaDownloaderTest, CACHE_BUFFER_FULL_LOOP_001, TestSize.Level1)
 {
     auto downloader = OpenHlsDetachAudioVideo();
@@ -1457,7 +1504,7 @@ HWTEST_F(HlsMediaDownloaderTest, LIVE_ENDLIST_MEDIA_PLAYLIST, TestSize.Level1)
 {
     std::map<std::string, int64_t> mediaPlaylistArr = {
         {"test_detach_hls/cmaf/avc/540p_2000/avc_540p_2000_live_endlist.m3u8", 60060000000},
-        {"test_detach_hls/cmaf/aac/lc_192/aac_lc_192_live_endlist.m3u8", 60097999999},
+        {"test_detach_hls/cmaf/aac/lc_192/aac_lc_192_live_endlist.m3u8", 60098000000},
         {"test_detach_hls/subtitles/eng/prog_index_live_endlist.m3u8", 66066000000}
     };
     for (const auto &[playlist, duration]: mediaPlaylistArr) {

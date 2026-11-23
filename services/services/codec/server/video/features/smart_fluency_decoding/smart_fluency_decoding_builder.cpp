@@ -71,7 +71,7 @@ SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::UpdatePlaybackSpeed(do
     return *this;
 }
 
-SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Format& format)
+SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Format& format, bool updateSubFeature)
 {
     int32_t width = 0;
     if (format.GetIntValue(Tag::VIDEO_WIDTH, width) && width > 0) {
@@ -86,6 +86,13 @@ SmartFluencyDecodingBuilder& SmartFluencyDecodingBuilder::SetFromFormat(const Fo
     SmartFluencyDecoding::ParseRetentionConfig(format, parsedMode, parsedRatio);
     config_.initMode = parsedMode;
     config_.retentionRatio = parsedRatio;
+    if (updateSubFeature) {
+        int32_t onlyIFrame = 0;
+        config_.subFeature = (format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) &&
+            onlyIFrame != 0) ? SfdSubFeature::IFRAME_ONLY : SfdSubFeature::RATIO;
+        AVCODEC_LOGI("Current SFD feature: %{public}s",
+                     config_.subFeature == SfdSubFeature::IFRAME_ONLY ? "IFRAME_ONLY" : "RATIO");
+    }
     double speed = DEFAULT_PLAYBACK_SPEED;
     if (format.GetDoubleValue(Tag::VIDEO_DECODER_SPEED, speed)) {
         UpdatePlaybackSpeed(speed);
@@ -98,12 +105,17 @@ std::unique_ptr<SmartFluencyDecoding> SmartFluencyDecodingBuilder::Build()
     if (!ValidateParams()) {
         return nullptr;
     }
-    if (config_.initMode == RetentionStrategyType::INVALID) {
+    if (config_.subFeature != SfdSubFeature::IFRAME_ONLY &&
+        config_.initMode == RetentionStrategyType::INVALID) {
         return nullptr;
     }
     auto instance = std::make_unique<SmartFluencyDecoding>();
     CHECK_AND_RETURN_RET_LOG(instance != nullptr, nullptr, "Failed to create SmartFluencyDecoding instance");
     int32_t ret = instance->Initialize(config_);
+    if (ret == AVCS_ERR_UNSUPPORT) {
+        AVCODEC_LOGW("I-frame-only unavailable and no SFD config configured, SFD is not created");
+        return nullptr;
+    }
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, nullptr, "Failed to initialize SmartFluencyDecoding"
         ",ret=%{public}d", ret);
     if (playbackSpeed_.has_value()) {

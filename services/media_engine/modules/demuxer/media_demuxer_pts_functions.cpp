@@ -52,18 +52,31 @@ constexpr int64_t INVALID_PTS_DATA = -1; // The invalid pts data -1.
 constexpr int64_t PTS_MICRO_ADJUSTMENT_US = 1000;
 constexpr int64_t LOG_INTERVAL_MS_COUNT = 2000; // 2s
 constexpr uint32_t LOG_MAX_PRINTS_COUNT = 10; // 10 times
+// Hard cap for the closest-seek fast consume window (SeekAgent waits 4s; add margin).
+constexpr int64_t CLOSEST_SEEK_WINDOW_MAX_MS = 4500;
 
-void MediaDemuxer::HandleAutoMaintainPts(int32_t trackId, std::shared_ptr<AVBuffer> sample)
+void MediaDemuxer::HandleFmp4PassthroughPts(int32_t trackId, std::shared_ptr<AVBuffer> sample,
+    std::shared_ptr<MaintainBaseInfo> baseInfo, int64_t curPacketPts)
 {
-    if (!isAutoMaintainPts_.load()) {
-        return;
+    int64_t fmp4Diff = curPacketPts - baseInfo->lastPts;
+    baseInfo->lastPts = curPacketPts;
+    if (fmp4Diff < 0 && fmp4Diff < -MAX_PTS_DIFFER_THRESHOLD_US) {
+        MEDIA_LOG_I("fmp4 pts backward jump, track:" PUBLIC_LOG_D32 ", orgPts:" PUBLIC_LOG_D64
+            ", lastPts:" PUBLIC_LOG_D64, trackId, curPacketPts, fmp4Diff + curPacketPts);
     }
-    int64_t curPacketPts = sample->pts_;
-    std::shared_ptr<MaintainBaseInfo> baseInfo = maintainBaseInfos_[trackId];
-    FALSE_RETURN_MSG(baseInfo != nullptr, "BaseInfo is nullptr, track " PUBLIC_LOG_D32, trackId);
+    sample->pts_ = curPacketPts + mediaStartPts_;
+    baseInfo->lastPtsModifyedMax = std::max(sample->pts_, baseInfo->lastPtsModifyedMax);
+    AVCODEC_LOG_LIMIT_IN_TIME(AVCODEC_LOGI, LOG_INTERVAL_MS_COUNT, LOG_MAX_PRINTS_COUNT,
+        "fmp4 pts passthrough, track:" PUBLIC_LOG_D32 ", orgPts:" PUBLIC_LOG_D64
+        ", pts:" PUBLIC_LOG_D64, trackId, curPacketPts, sample->pts_);
+}
+
+void MediaDemuxer::HandleSegmentPtsReanchor(int32_t trackId, std::shared_ptr<AVBuffer> sample,
+    std::shared_ptr<MaintainBaseInfo> baseInfo, int64_t curPacketPts)
+{
     int64_t diff = 0;
     diff = curPacketPts - baseInfo->lastPts;
-    auto oldPts =  baseInfo->lastPts;
+    auto oldPts = baseInfo->lastPts;
     baseInfo->lastPts = curPacketPts;
     if (diff < 0) {
         diff = 0 - diff;
@@ -105,6 +118,74 @@ void MediaDemuxer::HandleAutoMaintainPts(int32_t trackId, std::shared_ptr<AVBuff
         "Success, track:" PUBLIC_LOG_D32 ", orgPts:"
         PUBLIC_LOG_D64 ", pts:" PUBLIC_LOG_D64 ", basePts:" PUBLIC_LOG_D64, trackId,
         curPacketPts, sample->pts_, baseInfo->basePts);
+}
+
+void MediaDemuxer::HandleAutoMaintainPts(int32_t trackId, std::shared_ptr<AVBuffer> sample)
+{
+    if (!isAutoMaintainPts_.load()) {
+        return;
+    }
+    int64_t curPacketPts = sample->pts_;
+    std::lock_guard<std::mutex> lock(maintainBaseMutex_);
+    auto it = maintainBaseInfos_.find(trackId);
+    FALSE_RETURN_MSG(it != maintainBaseInfos_.end() && it->second != nullptr,
+        "BaseInfo is nullptr, track " PUBLIC_LOG_D32, trackId);
+    std::shared_ptr<MaintainBaseInfo> baseInfo = it->second;
+    if (isHlsFmp4_.load() && trackId != subtitleTrackId_) {
+        HandleFmp4PassthroughPts(trackId, sample, baseInfo, curPacketPts);
+    } else {
+        HandleSegmentPtsReanchor(trackId, sample, baseInfo, curPacketPts);
+    }
+}
+
+void MediaDemuxer::MarkSeekBegin(int64_t seekTime, Plugins::SeekMode mode)
+{
+    seekFirstFramePending_ = true;
+    bool isClosestSeek = mode == Plugins::SeekMode::SEEK_CLOSEST_INNER;
+    isInClosestSeekWindow_.store(isClosestSeek);
+    constexpr int64_t MS_TO_US = 1000; // ms -> us
+    closestSeekTargetPts_.store(isClosestSeek ? seekTime * MS_TO_US : Plugins::HST_TIME_NONE);
+    closestSeekStartTimeMs_.store(isClosestSeek ? GetCurrentTimeMs() : 0);
+    if (sampleQueueController_ != nullptr) {
+        sampleQueueController_->SetFastConsumeMode(isClosestSeek);
+    }
+    MEDIA_LOG_I("Seek begin, seekTime " PUBLIC_LOG_D64 " ms, mode " PUBLIC_LOG_D32,
+        seekTime, static_cast<int32_t>(mode));
+}
+
+void MediaDemuxer::ReportFirstVideoFrameIfPending(int32_t trackId, int64_t samplePts)
+{
+    if (trackId != videoTrackId_ || !IsValidTrackId(videoTrackId_)) {
+        return;
+    }
+    if (startupFirstFramePending_) {
+        startupFirstFramePending_ = false;
+        MEDIA_LOG_I("Startup first video frame");
+    }
+    if (seekFirstFramePending_) {
+        seekFirstFramePending_ = false;
+        MEDIA_LOG_I("Seek first video frame");
+    }
+    if (!isInClosestSeekWindow_.load()) {
+        return;
+    }
+    // Keep fast consume mode until the video track rolls past the seek target,
+    // not merely until the first (pre-roll key) frame shows up.
+    int64_t targetPts = closestSeekTargetPts_.load();
+    int64_t startMs = closestSeekStartTimeMs_.load();
+    bool targetReached = targetPts != Plugins::HST_TIME_NONE && samplePts >= targetPts;
+    bool windowExpired = startMs != 0 && (GetCurrentTimeMs() - startMs) > CLOSEST_SEEK_WINDOW_MAX_MS;
+    if (targetReached || windowExpired) {
+        isInClosestSeekWindow_.store(false);
+        closestSeekTargetPts_.store(Plugins::HST_TIME_NONE);
+        closestSeekStartTimeMs_.store(0);
+        if (sampleQueueController_ != nullptr) {
+            sampleQueueController_->SetFastConsumeMode(false);
+        }
+        MEDIA_LOG_I("Closest seek window end, targetReached: " PUBLIC_LOG_D32 ", windowExpired: " PUBLIC_LOG_D32
+            ", samplePts: " PUBLIC_LOG_D64 ", targetPts: " PUBLIC_LOG_D64, static_cast<int32_t>(targetReached),
+            static_cast<int32_t>(windowExpired), samplePts, targetPts);
+    }
 }
 
 void MediaDemuxer::InitPtsInfo()

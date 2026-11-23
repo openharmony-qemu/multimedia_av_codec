@@ -288,7 +288,7 @@ void DecoderSurfaceFilter::OnError(MediaAVCodec::AVCodecErrorType errorType, int
     bool needToSwDecoder = !hasToSwDecoder_ && eventReceiver_ != nullptr &&
         errorCode == OHOS::MediaAVCodec::AVCodecServiceErrCode::AVCS_ERR_UNSUPPORTED_CODEC_SPECIFICATION &&
         videoDecoder_->IsHwDecoder();
-    if (needToSwDecoder) {
+    if (needToSwDecoder && !isFirstFrameWrite_) {
         hasReceiveUnsupportError_ = true;
         eventReceiver_->OnEvent({"DecoderSurfaceFilter", EventType::EVENT_HW_DECODER_UNSUPPORT_CAP, 0});
         return;
@@ -547,7 +547,7 @@ Status DecoderSurfaceFilter::DoStart()
 
 Status DecoderSurfaceFilter::DoPause()
 {
-    MEDIA_LOG_I("Pause");
+    MEDIA_LOG_D("Pause enter.");
     if (state_ == FilterState::FROZEN) {
         MEDIA_LOG_I("current state is frozen");
         state_ = FilterState::PAUSED;
@@ -1075,7 +1075,7 @@ void DecoderSurfaceFilter::HandleRender(
     int64_t lastRenderTimeNs = lastRenderTimeNs_.load();
     int64_t minRendererTime = std::max(currentSysTimeNs, lastRenderTimeNs == HST_TIME_NONE ? 0 : lastRenderTimeNs);
     renderTime = renderTime < minRendererTime ? minRendererTime : renderTime;
-    MEDIA_LOG_I("HandleRender index " PUBLIC_LOG_U32 " renderTime " PUBLIC_LOG_D64 " curTime " PUBLIC_LOG_D64
+    MEDIA_LOG_D("HandleRender index " PUBLIC_LOG_U32 " renderTime " PUBLIC_LOG_D64 " curTime " PUBLIC_LOG_D64
         " lastRenderTimeNs " PUBLIC_LOG_D64, index, renderTime, currentSysTimeNs, lastRenderTimeNs);
 
     RenderAtTimeDfx(renderTime, currentSysTimeNs, lastRenderTimeNs);
@@ -1727,6 +1727,7 @@ Status DecoderSurfaceFilter::InitPostProcessor()
     postProcessor_->SetEventReceiver(eventReceiver_);
     postProcessor_->SetVideoWindowSize(postProcessorTargetWidth_, postProcessorTargetHeight_);
     postProcessor_->SetPostProcessorOn(isPostProcessorOn_);
+    postProcessor_->SetTransparentVideoLayoutMode(alphaVideoMode_);
     postProcessor_->SetParameter(configFormat_);
     if (fdsanFd_) {
         postProcessor_->SetFd(fdsanFd_->Get());
@@ -1772,6 +1773,16 @@ Status DecoderSurfaceFilter::SetPostProcessorOn(bool isPostProcessorOn)
     FALSE_RETURN_V(postProcessor_ != nullptr, Status::OK);
 
     postProcessor_->SetPostProcessorOn(isPostProcessorOn);
+    return Status::OK;
+}
+
+Status DecoderSurfaceFilter::SetTransparentVideoLayoutMode(int32_t mode)
+{
+    MEDIA_LOG_I("DecoderSurfaceFilter SetTransparentVideoLayoutMode in, mode: %{public}d", mode);
+    alphaVideoMode_ = mode; // 后处理器未创建时缓存, 创建时(InitPostProcessor)下发; 已创建则即时转发
+    FALSE_RETURN_V(isPostProcessorSupported_, Status::ERROR_UNSUPPORTED_FORMAT);
+    FALSE_RETURN_V(postProcessor_ != nullptr, Status::OK);
+    postProcessor_->SetTransparentVideoLayoutMode(mode);
     return Status::OK;
 }
 

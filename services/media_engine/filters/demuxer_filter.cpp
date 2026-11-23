@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025 Huawei Device Co., Ltd.
+ * Copyright (c) 2023-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -16,6 +16,8 @@
 #define MEDIA_PIPELINE
 #define HST_LOG_TAG "DemuxerFilter"
 
+#include <algorithm>
+#include <optional>
 #include <utility>
 #include "avcodec_common.h"
 #include "avcodec_list.h"
@@ -176,8 +178,9 @@ void DemuxerFilter::Init(const std::shared_ptr<EventReceiver> &receiver,
     if (interruptMonitor_) {
         interruptMonitor_->RegisterListener(demuxer_);
     }
-    std::shared_ptr<MediaAVCodec::AVCodecList> codecList = MediaAVCodec::AVCodecListFactory::CreateAVCodecList();
-    demuxer_->SetCodecList(codecList);
+    demuxer_->SetCodecListCreator([]() {
+        return MediaAVCodec::AVCodecListFactory::CreateAVCodecList();
+    });
 }
 
 Status DemuxerFilter::SetTranscoderMode()
@@ -203,6 +206,30 @@ Status DemuxerFilter::SetSkippingAudioDecAndEnc()
 {
     FALSE_RETURN_V(demuxer_ != nullptr, Status::ERROR_NULL_POINTER);
     return demuxer_->SetSkippingAudioDecAndEnc();
+}
+
+Status DemuxerFilter::SetTimeRange(int64_t startTimeMs, int64_t endTimeMs)
+{
+    MEDIA_LOG_I("SetTimeRange, startTimeMs: " PUBLIC_LOG_D64 ", endTimeMs: " PUBLIC_LOG_D64, startTimeMs, endTimeMs);
+    startTimeMs_ = startTimeMs;
+    endTimeMs_ = endTimeMs;
+    return Status::OK;
+}
+
+Status DemuxerFilter::SeekToClipStartTime()
+{
+    MEDIA_LOG_I("SeekToClipStartTime, time: " PUBLIC_LOG_D64, startTimeMs_);
+    FALSE_RETURN_V_MSG_E(demuxer_ != nullptr, Status::ERROR_UNKNOWN, "demuxer_ is nullptr");
+    FALSE_RETURN_V_MSG_E(startTimeMs_ > 0, Status::ERROR_TIME_RANGE_INVALID, "startTimeMs_ <= 0");
+    int64_t realSeekTime = 0;
+    return demuxer_->SeekTo(startTimeMs_, Plugins::SeekMode::SEEK_PREVIOUS_SYNC, realSeekTime);
+}
+
+int64_t DemuxerFilter::GetTranscoderStartPts() const
+{
+    // 获取转码模式下起始pts
+    FALSE_RETURN_V(demuxer_ != nullptr, 0);
+    return demuxer_->GetTranscoderStartPtsValue();
 }
 
 Status DemuxerFilter::SetDataSource(const std::shared_ptr<MediaSource> source)
@@ -302,7 +329,9 @@ Status DemuxerFilter::HandleTrackInfos(const std::vector<std::shared_ptr<Meta>> 
     bool hasInvalidVideo = false;
     bool hasInvalidAudio = false;
     bool hasAudioTrack = false;
+    bool hasAudioMeta = false;
     FALSE_RETURN_V_MSG(callback_ != nullptr, Status::OK, "callback is nullptr");
+    int32_t audioTrackId = MediaDemuxer::TRACK_ID_INVALID;
     for (size_t index = 0; index < trackInfos.size(); index++) {
         std::shared_ptr<Meta> meta = trackInfos[index];
         FALSE_RETURN_V_MSG_E(meta != nullptr, Status::ERROR_INVALID_PARAMETER, "meta is invalid, index: %zu", index);
@@ -320,9 +349,16 @@ Status DemuxerFilter::HandleTrackInfos(const std::vector<std::shared_ptr<Meta>> 
             continue;
         }
         FALSE_CONTINUE_NOLOG(!ShouldTrackSkipped(mediaType, mime, index));
+        if (mediaType == Plugins::MediaType::AUDIO) {
+            hasAudioMeta = true;
+        }
 
         StreamType streamType;
         FALSE_RETURN_V_NOLOG(FindStreamType(streamType, mediaType, mime, index, meta), Status::ERROR_INVALID_PARAMETER);
+        if (IsDsdFormat(mime)) {
+            MEDIA_LOG_I("DSD audio format detected, treated as invalid, index: %{public}zu", index);
+            mime = MimeType::INVALID_TYPE;
+        }
         bool isTrackInvalid = mime.find("invalid") == 0;
         hasInvalidVideo |= (isTrackInvalid && streamType == StreamType::STREAMTYPE_ENCODED_VIDEO);
         hasInvalidAudio |= (isTrackInvalid && streamType == StreamType::STREAMTYPE_ENCODED_AUDIO);
@@ -332,19 +368,32 @@ Status DemuxerFilter::HandleTrackInfos(const std::vector<std::shared_ptr<Meta>> 
         hasVideoFilter |= (streamType == StreamType::STREAMTYPE_ENCODED_VIDEO && isEnableReselectVideoTrack_);
         FALSE_CONTINUE_NOLOG(mediaType != Plugins::MediaType::AUDIO || !hasAudioTrack);
         ret = callback_->OnCallback(shared_from_this(), FilterCallBackCommand::NEXT_FILTER_NEEDED, streamType);
+        FALSE_CONTINUE_LOGI(!isPlayerMode_ || ret == Status::OK || streamType != StreamType::STREAMTYPE_ENCODED_AUDIO,
+            "Audio track link failed, trackId: " PUBLIC_LOG_D32 ", will try next audio track", trackIndex);
         FALSE_RETURN_V_MSG_E(ret == Status::OK || FaultDemuxerEventInfoWrite(streamType) != Status::OK, ret,
             "OnCallback Link Filter Fail.");
         if (mediaType == Plugins::MediaType::AUDIO) {
             hasAudioTrack = true;
+            audioTrackId = trackIndex;
         }
         successNodeCount++;
     }
-    if (IsAVTrackInvalid(hasInvalidVideo, hasInvalidAudio, hasVideoFilter, hasAudioTrack)) {
+    FALSE_GOON_NOEXEC(isPlayerMode_, UpdateAudioTrack(audioTrackId));
+    bool isAudioDisabled = !disabledMediaTracks_.empty() &&
+        disabledMediaTracks_.find(Plugins::MediaType::AUDIO) != disabledMediaTracks_.end();
+    bool audioExistsButUnlinked = hasAudioMeta && !hasAudioTrack && !isAudioDisabled;
+    if (isPlayerMode_ && successNodeCount > 0 && audioExistsButUnlinked) {
+        // Player mode: report warning so video-only playback can continue.
+        // successNodeCount == 0 is handled by caller DoPrepare.
+        MEDIA_LOG_E("Audio track exists but none linked successfully, degrade to video-only");
+        receiver_->OnEvent({"demuxer_filter", EventType::EVENT_WARN,
+            static_cast<int32_t>(MSERR_UNSUPPORT_AUD_DEC_TYPE), GetOriginalCodecName()});
+    } else if (IsAVTrackInvalid(hasInvalidVideo, hasInvalidAudio, hasVideoFilter, hasAudioTrack)) {
         MEDIA_LOG_E("Only has invalid video or invalid audio track");
         receiver_->OnEvent({"demuxer_filter", EventType::EVENT_ERROR,
  	        static_cast<int32_t>(MSERR_NO_VALID_TRACK_FOUND), GetOriginalCodecName()});
     }
-    return ret;
+    return Status::OK;
 }
 
 bool DemuxerFilter::IsMimeInDolbyList(const std::string& mime)
@@ -355,6 +404,13 @@ bool DemuxerFilter::IsMimeInDolbyList(const std::string& mime)
         dolbyList_.assign(rawList.begin(), rawList.end());
     }
     return std::find(dolbyList_.begin(), dolbyList_.end(), mime) != dolbyList_.end();
+}
+
+bool DemuxerFilter::IsAudioSupportedOnDevice(const std::string& mime)
+{
+    MEDIA_LOG_I("IsAudioSupportedOnDevice mime: " PUBLIC_LOG_S, mime.c_str());
+    FALSE_RETURN_V_MSG(demuxer_ != nullptr, true, "demuxer_ is nullptr, assume supported");
+    return demuxer_->IsAudioSupport(mime);
 }
 
 void DemuxerFilter::OnNewTrackRender(uint64_t renderSeqNum)
@@ -410,6 +466,11 @@ bool DemuxerFilter::IsAudioMime(const std::string& mime)
     return mime.find("audio/") == 0;
 }
 
+bool DemuxerFilter::IsDsdFormat(const std::string& mime)
+{
+    return mime == MimeType::AUDIO_DSD;
+}
+
 void DemuxerFilter::UpdateTrackIdMap(StreamType streamType, int32_t index)
 {
     AutoLock lock(mapMutex_);
@@ -420,6 +481,12 @@ void DemuxerFilter::UpdateTrackIdMap(StreamType streamType, int32_t index)
         std::vector<int32_t> vec = {index};
         track_id_map_.insert({streamType, vec});
     }
+}
+
+void DemuxerFilter::ClearTrackIdMap(StreamType streamType)
+{
+    AutoLock lock(mapMutex_);
+    track_id_map_.erase(streamType);
 }
 
 Status DemuxerFilter::PrepareBeforeStart()
@@ -708,6 +775,13 @@ void DemuxerFilter::SetDumpFlag(bool isDump)
     }
 }
 
+void DemuxerFilter::SetDisableMedia(OHOS::Media::MediaType disableMedia)
+{
+    if (demuxer_ != nullptr) {
+        demuxer_->SetDisableMedia(disableMedia);
+    }
+}
+
 std::map<int32_t, sptr<AVBufferQueueProducer>> DemuxerFilter::GetBufferQueueProducerMap()
 {
     return demuxer_->GetBufferQueueProducerMap();
@@ -724,6 +798,7 @@ Status DemuxerFilter::SeekTo(int64_t seekTime, Plugins::SeekMode mode, int64_t& 
     MediaAVCodec::AVCodecTrace trace("DemuxerFilter::SeekTo");
     MEDIA_LOG_D("SeekTo in");
     FALSE_RETURN_V_MSG_E(demuxer_ != nullptr, Status::ERROR_UNKNOWN, "demuxer_ is nullptr");
+    demuxer_->ResetForSeek(seekTime);
 
     if (interstitialController_ && interstitialController_->IsPlayingInterstitial()) {
         MEDIA_LOG_I("SeekTo: seeking within ad, seekTime=%{public}lld", static_cast<long long>(seekTime));
@@ -832,9 +907,6 @@ Status DemuxerFilter::LinkNext(const std::shared_ptr<Filter> &nextFilter, Stream
     MEDIA_LOG_I("LinkNext NextFilter, mimeType " PUBLIC_LOG_S " filterType " PUBLIC_LOG_D32,
         mimeType.c_str(), nextFilter->GetFilterType());
 
-    nextFilter_ = nextFilter;
-    nextFiltersMap_[outType].push_back(nextFilter_);
-
     if (ptsManagedFileTypes.find(fileType_) != ptsManagedFileTypes.end()) {
         MEDIA_LOG_I("File type needs PTS management: " PUBLIC_LOG_D32, static_cast<int32_t>(fileType_));
         meta->SetData(Tag::MEDIA_FILE_TYPE, fileType_);
@@ -852,7 +924,12 @@ Status DemuxerFilter::LinkNext(const std::shared_ptr<Filter> &nextFilter, Stream
     }
     std::shared_ptr<FilterLinkCallback> filterLinkCallback
         = std::make_shared<DemuxerFilterLinkCallback>(shared_from_this());
-    return nextFilter->OnLinked(outType, meta, filterLinkCallback);
+    Status ret = nextFilter->OnLinked(outType, meta, filterLinkCallback);
+    FALSE_RETURN_V_NOLOG(!isPlayerMode_ || ret == Status::OK, ret);
+
+    nextFilter_ = nextFilter;
+    nextFiltersMap_[outType].push_back(nextFilter_);
+    return ret;
 }
 
 Status DemuxerFilter::GetBitRates(std::vector<uint32_t>& bitRates)
@@ -933,6 +1010,12 @@ bool DemuxerFilter::FindStreamType(StreamType &streamType, MediaType mediaType, 
     return true;
 }
 
+bool DemuxerFilter::GetAudioStreamType(StreamType &streamType, const std::string& mime,
+    size_t index, std::shared_ptr<Meta> &meta)
+{
+    return FindStreamType(streamType, Plugins::MediaType::AUDIO, mime, index, meta);
+}
+
 bool DemuxerFilter::CheckIsBigendian(std::shared_ptr<Meta> &meta)
 {
     AudioSampleFormat sampleFormat = SAMPLE_U8;
@@ -969,6 +1052,14 @@ Status DemuxerFilter::UpdateNext(const std::shared_ptr<Filter> &nextFilter, Stre
 
 Status DemuxerFilter::UnLinkNext(const std::shared_ptr<Filter> &nextFilter, StreamType outType)
 {
+    MEDIA_LOG_I("DemuxerFilter::UnLinkNext, outType: %{public}d", static_cast<int32_t>(outType));
+    FALSE_RETURN_V(nextFilter != nullptr, Status::ERROR_INVALID_OPERATION);
+    std::shared_ptr<FilterLinkCallback> filterLinkCallback
+        = std::make_shared<DemuxerFilterLinkCallback>(shared_from_this());
+    UnLinkNextInternal(nextFilter, outType, filterLinkCallback);
+    if (nextFilter_ == nextFilter) {
+        nextFilter_ = nullptr;
+    }
     return Status::OK;
 }
 
@@ -1139,6 +1230,12 @@ int32_t DemuxerFilter::GetCurrentAudioTrackId()
 {
     FALSE_RETURN_V_MSG_E(demuxer_ != nullptr, -1, "demuxer_ is nullptr");
     return demuxer_->GetCurrentAudioTrackId();
+}
+
+void DemuxerFilter::UpdateAudioTrack(int32_t trackId)
+{
+    FALSE_RETURN_MSG(demuxer_ != nullptr, "demuxer_ is nullptr");
+    demuxer_->UpdateAudioTrack(trackId);
 }
 
 void DemuxerFilter::SetIsNotPrepareBeforeStart(bool isNotPrepareBeforeStart)

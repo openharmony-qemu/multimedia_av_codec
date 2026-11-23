@@ -80,6 +80,10 @@ declare_args() {
   if (defined(global_parts_info) && defined(global_parts_info.UtilityApplication_FAST)) {
     av_codec_support_video_encoder_preprocessing = true
   }
+  av_codec_support_process_priority = false
+  if (defined(global_parts_info) && defined(global_parts_info.resourceschedule_memmgr_override)) {
+    av_codec_support_process_priority = true
+  }
 }
 av_codec_sanitize = {
   boundary_sanitize = true
@@ -133,6 +137,10 @@ if (av_codec_support_hcodec) {
   av_codec_defines += [ "SUPPORT_HCODEC" ]
 } else {
   av_codec_defines += [ "UNSUPPORT_HCODEC" ]
+}
+
+if (av_codec_support_process_priority) {
+  av_codec_defines += [ "SUPPORT_PRIORITY" ]
 }
 
 if (av_codec_support_demuxer) {

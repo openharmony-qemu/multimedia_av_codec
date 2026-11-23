@@ -50,8 +50,10 @@ std::unordered_map<HDecoder*, HDecoder::DecoderInst> g_insts;
 std::mutex g_vpeLock;
 std::vector<std::string> g_aihdrSupportList{};
 std::vector<std::string> g_srSupportList{};
+std::vector<std::string> g_autoEffectSupportList{};
 bool g_isAihdrSupportListInit{false};
 bool g_isSrSupportListInit{false};
+bool g_isAutoEffectSupportListInit{false};
 #endif
 
 HDecoder::HDecoder(CodecHDI::CodecCompCapability caps, OMX_VIDEO_CODINGTYPE codingType)
@@ -131,6 +133,10 @@ int32_t HDecoder::OnConfigure(const Format &format)
         return ret;
     }
     ret = SetLowLatency(format);
+    if (ret != AVCS_ERR_OK) {
+        return ret;
+    }
+    ret = SetDecModeI(format);
     if (ret != AVCS_ERR_OK) {
         return ret;
     }
@@ -234,6 +240,7 @@ int32_t HDecoder::UpdateInPortFormat()
         return AVCS_ERR_UNKNOWN;
     }
     PrintPortDefinition(def);
+    InitBufferAllocStats(def);
     if (inputFormat_ == nullptr) {
         inputFormat_ = make_shared<Format>();
     }
@@ -267,6 +274,7 @@ int32_t HDecoder::UpdateOutPortFormat()
         return AVCS_ERR_UNKNOWN;
     }
     PrintPortDefinition(def);
+    InitBufferAllocStats(def);
     if (def.nBufferCountActual == 0 || def.nBufferCountActual > MAX_BUFFER_COUNT) {
         HLOGE("output buffer count %u is invalid", def.nBufferCountActual);
         return AVCS_ERR_UNKNOWN;
@@ -507,11 +515,43 @@ int32_t HDecoder::SetScaleMode()
     return AVCS_ERR_OK;
 }
 
+int32_t HDecoder::SetDecModeI(const Format &format)
+{
+    int32_t isDecModeI = 0;
+    if (!format.GetIntValue(OHOS::Media::Tag::VIDEO_DECODER_ONLY_I_FRAME, isDecModeI) || isDecModeI != 1) {
+        HLOGD("I dec mode disabled");
+        return AVCS_ERR_OK;
+    }
+
+    CodecHDI::VideoFeature feature =
+        HCodecList::FindFeature(caps_.port.video.features,
+            static_cast<CodecHDI::VideoFeatureKey>(CODEC_VIDEO_FEATURE_ONLY_I_FRAME));
+    if (!feature.support) {
+        HLOGE("this device do not support I frame only dec");
+        return AVCS_ERR_UNSUPPORT;
+    }
+
+    OMX_CONFIG_BOOLEANTYPE param {};
+    InitOMXParam(param);
+    param.bEnabled = OMX_TRUE;
+    if (!SetParameter(OMX_IndexParamDecModeI, param)) {
+        HLOGW("set I dec mode failed");
+        return AVCS_ERR_UNKNOWN;
+    }
+    isDecModeI_ = isDecModeI;
+    HLOGI("set I dec mode succ");
+    return AVCS_ERR_OK;
+}
+
 void HDecoder::SetIsMvUpload(const Format &format)
 {
     int32_t isMvUpload = 0;
     if (!format.GetIntValue(OHOS::Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, isMvUpload) || isMvUpload != 1) {
         HLOGD("isMvUpload disabled");
+        return;
+    }
+    if (isDecModeI_) {
+        HLOGW("isMvUpload shall be disabled under I-frame dec mode (no MV available)");
         return;
     }
 
@@ -536,6 +576,15 @@ int32_t HDecoder::SetVrrEnable(const Format &format)
         HLOGD("VRR disabled");
         return AVCS_ERR_OK;
     }
+
+    if (isDecModeI_) {
+        HLOGE("VRR not supported under I-frame dec mode (no MV available)");
+#ifdef USE_VIDEO_PROCESSING_ENGINE
+        vrrDynamicSwitch_ = false;
+#endif
+        return AVCS_ERR_UNSUPPORT;
+    }
+
 #ifdef USE_VIDEO_PROCESSING_ENGINE
     if (isVrrInitialized_) {
         vrrDynamicSwitch_ = true;
@@ -762,6 +811,18 @@ int32_t HDecoder::AllocateBuffersOnPort(OMX_DIRTYPE portIndex)
     return ret;
 }
 
+void HDecoder::OnGetInputBuffers(const MsgInfo &msg)
+{
+    std::map<uint32_t, std::shared_ptr<AVBuffer>> inputBuffers;
+    for (const BufferInfo& info : inputBufferPool_) {
+        inputBuffers[info.bufferId] = info.avBuffer;
+    }
+    ParamSP reply = make_shared<ParamBundle>();
+    reply->SetValue<int32_t>("err", AVCS_ERR_OK);
+    reply->SetValue("inputBuffers", inputBuffers);
+    PostReply(msg.id, reply);
+}
+
 void HDecoder::ProcSurfaceBufferToUser(const sptr<SurfaceBuffer>& buffer)
 {
     if (buffer == nullptr) {
@@ -967,6 +1028,28 @@ bool HDecoder::SetUsageToVendor(uint64_t usage)
 }
 
 #ifdef USE_VIDEO_PROCESSING_ENGINE
+void HDecoder::InitVpeSupportList(const VpeVideoGetSupportedListByType& getSupportedListByTypeFunc)
+{
+    auto initList = [this, &getSupportedListByTypeFunc](
+        uint32_t type, std::vector<std::string>& list, bool& isInit, const char* errMsg) {
+        if (isInit) {
+            return;
+        }
+        if (!getSupportedListByTypeFunc(type, list)) {
+            HLOGE("%s", errMsg);
+        } else {
+            isInit = true;
+        }
+    };
+    initList(Media::VideoProcessingEngine::VIDEO_TYPE_AIHDR_ENHANCER, g_aihdrSupportList,
+        g_isAihdrSupportListInit, "get VPE list failed");
+    initList(Media::VideoProcessingEngine::VIDEO_TYPE_DETAIL_ENHANCER, g_srSupportList,
+        g_isSrSupportListInit, "get sr list failed");
+    initList(Media::VideoProcessingEngine::VIDEO_TYPE_AUTO_EFFECT_AISR, g_autoEffectSupportList,
+        g_isAutoEffectSupportListInit, "get auto effect list failed");
+    HLOGD("VPE init support list ok");
+}
+
 void HDecoder::CombineConsumerUsageByVpe(uint64_t& consumerUsage)
 {
     SCOPED_TRACE();
@@ -975,7 +1058,7 @@ void HDecoder::CombineConsumerUsageByVpe(uint64_t& consumerUsage)
         return;
     }
     HLOGD("VPE CombineUsage app=%s", caller_.app.processName.c_str());
-    if (!g_isAihdrSupportListInit || !g_isSrSupportListInit) {
+    if (!g_isAihdrSupportListInit || !g_isSrSupportListInit || !g_isAutoEffectSupportListInit) {
         shared_ptr<void> vpeHandle = shared_ptr<void>(dlopen("libvideoprocessingengine.z.so", RTLD_NOW), dlclose);
         if (vpeHandle == nullptr) {
             HLOGE("dlopen libvideoprocessingengine.z.so failed, dlerror: %s", dlerror());
@@ -987,24 +1070,7 @@ void HDecoder::CombineConsumerUsageByVpe(uint64_t& consumerUsage)
             HLOGE("dlsym failed");
             return;
         }
-        if (!g_isAihdrSupportListInit) {
-            if (!getSupportedListByTypeFunc(Media::VideoProcessingEngine::VIDEO_TYPE_AIHDR_ENHANCER,
-                g_aihdrSupportList)) {
-                HLOGE("get VPE list failed");
-            } else {
-                g_isAihdrSupportListInit = true;
-            }
-        }
-
-        if (!g_isSrSupportListInit) {
-            if (!getSupportedListByTypeFunc(Media::VideoProcessingEngine::VIDEO_TYPE_DETAIL_ENHANCER,
-                g_srSupportList)) {
-                HLOGE("get sr list failed");
-            } else {
-                g_isSrSupportListInit = true;
-            }
-        }
-        HLOGD("VPE init support list ok");
+        InitVpeSupportList(getSupportedListByTypeFunc);
     }
     if (std::find(g_aihdrSupportList.cbegin(), g_aihdrSupportList.cend(), caller_.app.processName) !=
         g_aihdrSupportList.cend()) {
@@ -1015,6 +1081,11 @@ void HDecoder::CombineConsumerUsageByVpe(uint64_t& consumerUsage)
         g_srSupportList.cend()) {
         consumerUsage |= (BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA);
         HLOGI("VPE sr update usage = 0x%" PRIx64 "", consumerUsage);
+    }
+    if (std::find(g_autoEffectSupportList.cbegin(), g_autoEffectSupportList.cend(), caller_.app.processName) !=
+        g_autoEffectSupportList.cend()) {
+        consumerUsage |= (BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA);
+        HLOGI("VPE auto effect update usage = 0x%" PRIx64 "", consumerUsage);
     }
 }
 #endif
@@ -1089,11 +1160,14 @@ int32_t HDecoder::AllocateOutputBuffersFromSurface()
         GSError err = surfaceBuffer->Alloc(requestCfg_);
         if (err != GSERROR_OK) {
             HLOGE("Alloc surfacebuffer %u failed, GSError=%d", i, err);
+            UpdateBufferAllocFailStats();
             if (isSecure_ && !isEncoder_) {
                 ReportStatisticsEvent(StatisticsEventType::SECURE_DEC_ALLOC_BUF_FAILED_INFO);
             }
             return err == GSERROR_NO_MEM ? AVCS_ERR_NO_MEMORY : AVCS_ERR_UNKNOWN;
         }
+        UpdateBufferAllocSuccStats(OMX_DirOutput, surfaceBuffer->GetSize());
+
         shared_ptr<OmxCodecBuffer> omxBuffer = SurfaceBufferToOmxBuffer(surfaceBuffer);
         IF_TRUE_RETURN_VAL(omxBuffer == nullptr, AVCS_ERR_UNKNOWN);
         if (isLpp_) {
@@ -1103,7 +1177,11 @@ int32_t HDecoder::AllocateOutputBuffersFromSurface()
         }
         shared_ptr<OmxCodecBuffer> outBuffer = make_shared<OmxCodecBuffer>();
         int32_t hdfRet = compNode_->UseBuffer(OMX_DirOutput, *omxBuffer, *outBuffer);
-        IF_TRUE_RETURN_VAL_WITH_MSG(hdfRet != HDF_SUCCESS, AVCS_ERR_NO_MEMORY, "Failed to UseBuffer with output port");
+        if (hdfRet != HDF_SUCCESS) {
+            HLOGE("Failed to UseBuffer with output port");
+            UpdateBufferAllocFailStats();
+            return AVCS_ERR_NO_MEMORY;
+        }
 
         SetCallerToBuffer(surfaceBuffer->GetFileDescriptor(),
                           static_cast<uint32_t>(surfaceBuffer->GetWidth()),
@@ -1139,13 +1217,11 @@ int32_t HDecoder::AllocateOutputBuffersFromOmx()
         int32_t ret = compNode_->AllocateBuffer(OMX_DirOutput, *omxBuffer, *outBuffer);
         if (ret != HDF_SUCCESS || outBuffer->bufferhandle == nullptr) {
             HLOGE("Failed to AllocateBuffer on output port");
-            return AVCS_ERR_INVALID_VAL;
+            UpdateBufferAllocFailStats();
+            return AVCS_ERR_NO_MEMORY;
         }
         BufferHandle* handle = outBuffer->bufferhandle->Move();
-        if (handle == nullptr) {
-            HLOGE("null BufferHandle");
-            return AVCS_ERR_INVALID_VAL;
-        }
+        IF_TRUE_RETURN_VAL_WITH_MSG(handle == nullptr, AVCS_ERR_INVALID_VAL, "null BufferHandle");
         sptr<SurfaceBuffer> surfaceBuffer = SurfaceBuffer::Create();
         surfaceBuffer->SetBufferHandle(handle);
         requestCfg_.width = surfaceBuffer->GetWidth();
@@ -1153,6 +1229,7 @@ int32_t HDecoder::AllocateOutputBuffersFromOmx()
         requestCfg_.format = surfaceBuffer->GetFormat();
         requestCfg_.usage = surfaceBuffer->GetUsage();
         surfaceBuffer->SetBufferRequestConfig(requestCfg_);
+        UpdateBufferAllocSuccStats(OMX_DirOutput, surfaceBuffer->GetSize());
         if (currSurface_.surface_) {
             GSError err = currSurface_.surface_->AttachBufferToQueue(surfaceBuffer);
             IF_TRUE_RETURN_VAL_WITH_MSG(err != GSERROR_OK, AVCS_ERR_UNKNOWN,
@@ -1273,6 +1350,7 @@ void HDecoder::DynamicModeSubmitBufferToSlot(std::vector<BufferInfo>::iterator n
     IF_TRUE_RETURN_VOID_WITH_MSG(buffer == nullptr, "CreateSurfaceBuffer failed");
     GSError err = buffer->Alloc(requestCfg_);
     IF_TRUE_RETURN_VOID_WITH_MSG(err != GSERROR_OK, "AllocSurfaceBuffer failed");
+    UpdateBufferAllocSuccStats(OMX_DirOutput, buffer->GetSize());
     DynamicModeSubmitBufferToSlot(buffer, nullSlot);
 }
 

@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include <arpa/inet.h>
 #include <sys/time.h>
 #include <utility>
@@ -23,9 +24,6 @@ namespace {
 constexpr int64_t NANOS_IN_SECOND = 1000000000L;
 constexpr int64_t NANOS_IN_MICRO = 1000L;
 
-constexpr int32_t EIGHT = 8;
-constexpr int32_t SIXTEEN = 16;
-constexpr int32_t TWENTY_FOUR = 24;
 constexpr uint32_t START_CODE_SIZE = 4;
 constexpr uint8_t START_CODE[START_CODE_SIZE] = {0, 0, 0, 1};
 VDecFuzzSample *g_decSample = nullptr;
@@ -319,17 +317,23 @@ int32_t VDecFuzzSample::ReadData(uint32_t index, OH_AVBuffer *buffer)
 
 uint32_t VDecFuzzSample::SendData(uint32_t bufferSize, uint32_t index, OH_AVBuffer *buffer)
 {
-    OH_AVCodecBufferAttr attr;
-    uint8_t *frameBuffer = nullptr;
-    if (bufferSize <= 0) {
+    constexpr uint32_t maxBufferSize = 4 * 1024 * 1024;
+    if (bufferSize == 0 || bufferSize > maxBufferSize) {
+        cout << "ERROR: Invalid buffer size " << bufferSize << endl;
         return 0;
     }
-    frameBuffer = new uint8_t[bufferSize];
+    uint8_t *frameBuffer = new uint8_t[bufferSize];
     (void)inFile_->read(reinterpret_cast<char *>(frameBuffer), bufferSize);
-    attr.flags = (bufferSize != 0) ?
+    uint32_t readSize = static_cast<uint32_t>(inFile_->gcount());
+    // Only the bytes actually read from the file are valid input data.
+    OH_AVCodecBufferAttr attr = {};
+    attr.pts = GetSystemTimeUs();
+    attr.size = readSize;
+    attr.offset = 0;
+    attr.flags = (readSize != 0) ?
      (AVCODEC_BUFFER_FLAGS_SYNC_FRAME + AVCODEC_BUFFER_FLAGS_CODEC_DATA) : AVCODEC_BUFFER_FLAGS_EOS;
     int32_t size = OH_AVBuffer_GetCapacity(buffer);
-    if (size < attr.size) {
+    if (size < static_cast<int32_t>(attr.size)) {
         delete[] frameBuffer;
         cout << "ERROR:AVBuffer not enough, buffer size" << attr.size << "   AVBuffer Size " << size << endl;
         isRunning_.store(false);
@@ -343,9 +347,7 @@ uint32_t VDecFuzzSample::SendData(uint32_t bufferSize, uint32_t index, OH_AVBuff
         return 1;
     }
     delete[] frameBuffer;
-    attr.pts = GetSystemTimeUs();
-    attr.size = bufferSize;
-    attr.offset = 0;
+    (void)OH_AVBuffer_SetBufferAttr(buffer, &attr);
     int32_t ret = OH_VideoDecoder_PushInputBuffer(vdec_, index);
     if (ret != AV_ERR_OK) {
         errCount++;
@@ -409,15 +411,19 @@ OH_AVErrCode VDecFuzzSample::InputFuncFUZZ(const uint8_t *data, size_t size)
     signal_->inBufferQueue_.pop();
     lock.unlock();
     int32_t bufferSize = OH_AVBuffer_GetCapacity(buffer);
+    if (bufferSize <= 0) {
+        return AV_ERR_NO_MEMORY;
+    }
+    // Feed only the valid fuzz input bytes, not the whole buffer capacity.
+    uint32_t readSize = static_cast<uint32_t>(std::min(size, static_cast<size_t>(bufferSize)));
     uint8_t *bufferAddr = OH_AVBuffer_GetAddr(buffer);
-
-    if (memcpy_s(bufferAddr, bufferSize, data, size) != EOK) {
+    if (readSize != 0 && memcpy_s(bufferAddr, bufferSize, data, readSize) != EOK) {
         cout << "Fatal: memcpy fail" << endl;
         return AV_ERR_NO_MEMORY;
     }
-    OH_AVCodecBufferAttr attr;
+    OH_AVCodecBufferAttr attr = {};
     attr.pts = GetSystemTimeUs();
-    attr.size = bufferSize;
+    attr.size = readSize;
     attr.offset = 0;
     attr.flags = AVCODEC_BUFFER_FLAGS_NONE;
     OH_AVBuffer_SetBufferAttr(buffer, &attr);

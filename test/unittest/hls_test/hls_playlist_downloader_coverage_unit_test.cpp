@@ -15,6 +15,7 @@
 
 #include "hls_playlist_downloader_coverage_unit_test.h"
 #include "http_server_demo.h"
+#include "test_http_port.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <cstring>
@@ -36,7 +37,7 @@ public:
     }
 };
 
-const static std::string TEST_URI_PATH = "http://127.0.0.1:46666/";
+const static std::string TEST_URI_PATH = "http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/";
 const static std::string M3U8_PATH_HLS = "test_hls/";
 const static std::map<std::string, std::string> httpHeader = {
     {"User-Agent", "userAgent"},
@@ -79,7 +80,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, TEST_ENCRYPTION, TestSize.Level1
     downloader->Open(testUrl, httpHeader);
     OSAL::SleepFor(100);
     
-    std::list<std::shared_ptr<M3U8Fragment>> files;
+    std::vector<M3U8Segment> files;
     std::ignore = downloader->KeyChange(files);
     ASSERT_FALSE(files.empty());
     
@@ -145,7 +146,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, TEST_SESSION_KEY, TestSize.Level
     
     EXPECT_FALSE(downloader->GetMaster()->isDecryptAble_);
     
-    std::list<std::shared_ptr<M3U8Fragment>> files;
+    std::vector<M3U8Segment> files;
     auto sessionKeyIndex = downloader->KeyChange(files);
     ASSERT_TRUE(sessionKeyIndex > 0);
 }
@@ -406,7 +407,8 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_PARSE_URI_VA
     std::string uri = "fd://" + std::to_string(fd);
     ASSERT_EQ(downloader->ParseUriInfo(uri), true);
     ASSERT_EQ(downloader->fd_, fd);
-    ASSERT_EQ(downloader->fileSize_, static_cast<uint64_t>(strlen(content)));
+    ASSERT_EQ(downloader->size_, static_cast<uint64_t>(strlen(content)));
+    ASSERT_EQ(downloader->offset_, 0);
     close(fd);
     remove(path);
 }
@@ -460,8 +462,11 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_PARSE_URI_NE
     std::string uri = "fd://" + std::to_string(fd) + "?offset=0&size=-1";
     ASSERT_EQ(downloader->ParseUriInfo(uri), true);
     ASSERT_EQ(downloader->fd_, fd);
+    EXPECT_EQ(downloader->offset_, 0);
+    auto parsedSize = downloader->size_;
     close(fd);
     remove(path);
+    EXPECT_EQ(parsedSize, 0u);
 }
 
 /**
@@ -489,11 +494,11 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_NATI
 }
 
 /**
- * @tc.name: PLAYLIST_DOWNLOADER_GET_FILE_SIZE
- * @tc.desc: test GetFileSize with valid and invalid fd
+ * @tc.name: PLAYLIST_DOWNLOADER_PARSE_FD_RANGE_BOUNDS
+ * @tc.desc: test shared fd parsing with clamped ranges and invalid fd
  * @tc.type: FUNC
  */
-HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_GET_FILE_SIZE, TestSize.Level2)
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_PARSE_FD_RANGE_BOUNDS, TestSize.Level2)
 {
     const char* path = "/data/test/media/test_filesize.m3u8";
     int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -503,8 +508,15 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_GET_FILE_SIZ
 
     auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader->Init();
-    ASSERT_EQ(downloader->GetFileSize(fd), 8u);
-    ASSERT_EQ(downloader->GetFileSize(-1), 0u);
+    auto uri = "fd://" + std::to_string(fd);
+    // An eight-byte file: offset 3 leaves five bytes; an offset beyond EOF clamps to eight and zero bytes.
+    EXPECT_TRUE(downloader->ParseUriInfo(uri + "?offset=3&size=99"));
+    EXPECT_EQ(downloader->offset_, 3);
+    EXPECT_EQ(downloader->size_, 5u);
+    EXPECT_TRUE(downloader->ParseUriInfo(uri + "?offset=99&size=8"));
+    EXPECT_EQ(downloader->offset_, 8);
+    EXPECT_EQ(downloader->size_, 0u);
+    EXPECT_FALSE(downloader->ParseUriInfo("fd://-1"));
     close(fd);
     remove(path);
 }
@@ -730,7 +742,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_NULL
     auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader->Init();
     downloader->downloader_ = nullptr;
-    downloader->DoOpen("http://127.0.0.1:46666/test.m3u8");
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test.m3u8");
     ASSERT_EQ(downloader->GetPlayListDownloadStatus(), false);
 }
 
@@ -903,8 +915,11 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_PARSE_URI_IN
     std::string uri = "fd://" + std::to_string(fd) + "?offset=abc&size=xyz";
     ASSERT_EQ(downloader->ParseUriInfo(uri), true);
     ASSERT_EQ(downloader->fd_, fd);
+    EXPECT_EQ(downloader->offset_, 0);
+    auto parsedSize = downloader->size_;
     close(fd);
     remove(path);
+    EXPECT_EQ(parsedSize, 0u);
 }
 
 /**
@@ -958,7 +973,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_REAL
     auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader->Init();
     downloader->downloader_ = nullptr;
-    downloader->DoOpen("http://127.0.0.1:46666/test_cb.m3u8");
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_cb.m3u8");
 
     auto req = downloader->downloadRequest_;
     ASSERT_NE(req, nullptr);
@@ -978,7 +993,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_REAL
     auto downloader2 = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader2->Init();
     downloader2->downloader_ = nullptr;
-    downloader2->DoOpen("http://127.0.0.1:46666/test_cb2.m3u8");
+    downloader2->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_cb2.m3u8");
     auto req2 = downloader2->downloadRequest_;
     ASSERT_NE(req2, nullptr);
     std::shared_ptr<Downloader> dl2 = nullptr;
@@ -997,7 +1012,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_410_
     auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader->Init();
     downloader->downloader_ = nullptr;
-    downloader->DoOpen("http://127.0.0.1:46666/test_410.m3u8");
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_410.m3u8");
 
     auto req = downloader->downloadRequest_;
     ASSERT_NE(req, nullptr);
@@ -1018,7 +1033,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_DONE
     auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader->Init();
     downloader->downloader_ = nullptr;
-    downloader->DoOpen("http://127.0.0.1:46666/test_done.m3u8");
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_done.m3u8");
 
     auto req = downloader->downloadRequest_;
     ASSERT_NE(req, nullptr);
@@ -1038,7 +1053,7 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_RETR
     auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
     downloader->Init();
     downloader->downloader_ = nullptr;
-    downloader->DoOpen("http://127.0.0.1:46666/test_retry_timeout.m3u8");
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_retry_timeout.m3u8");
 
     auto req = downloader->downloadRequest_;
     ASSERT_NE(req, nullptr);
@@ -1066,5 +1081,125 @@ HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_UPDATE_TASK_
     OSAL::SleepFor(200);
     downloader->Close();
     ASSERT_EQ(downloader->IsLive(), true);
+}
+
+/**
+ * @tc.name: PLAYLIST_DOWNLOADER_DATA_SAVE_AFTER_DESTROY
+ * @tc.desc: test dataSave_ lambda after downloader destroyed (weak_ptr expired)
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DATA_SAVE_AFTER_DESTROY, TestSize.Level2)
+{
+    auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
+    downloader->Init();
+    auto dataSave = downloader->dataSave_;
+    downloader.reset();
+    uint8_t data[] = {0x23, 0x45, 0x67};
+    uint32_t ret = dataSave(data, 3, true);
+    ASSERT_EQ(ret, 0u);
+}
+
+/**
+ * @tc.name: PLAYLIST_DOWNLOADER_STATUS_CB_AFTER_DESTROY
+ * @tc.desc: test statusCallback_ lambda after downloader destroyed (weak_ptr expired)
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_STATUS_CB_AFTER_DESTROY, TestSize.Level2)
+{
+    auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
+    downloader->Init();
+    auto statusCb = downloader->statusCallback_;
+    downloader.reset();
+    std::shared_ptr<Downloader> dl = nullptr;
+    DataSaveFunc saveFunc = [](uint8_t*, uint32_t, bool) -> uint32_t { return 0; };
+    StatusCallbackFunc dummyCb = [](DownloadStatus, std::shared_ptr<Downloader>&,
+        std::shared_ptr<DownloadRequest>&) {};
+    auto req = std::make_shared<DownloadRequest>(saveFunc, dummyCb, RequestInfo{}, true);
+    std::shared_ptr<DownloadRequest> reqPtr = req;
+    statusCb(DownloadStatus::PARTTAL_DOWNLOAD, dl, reqPtr);
+    ASSERT_EQ(req->GetClientError(), 0);
+}
+
+/**
+ * @tc.name: PLAYLIST_DOWNLOADER_DO_OPEN_REAL_STATUS_NULL_REQ
+ * @tc.desc: test realStatusCallback with null request (FALSE_RETURN early)
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_REAL_STATUS_NULL_REQ, TestSize.Level2)
+{
+    auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
+    downloader->Init();
+    downloader->downloader_ = nullptr;
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_null_req_cb.m3u8");
+    auto req = downloader->downloadRequest_;
+    ASSERT_NE(req, nullptr);
+    std::shared_ptr<Downloader> dl = nullptr;
+    downloader->retryStartTime_ = 42;
+    std::shared_ptr<DownloadRequest> nullReq = nullptr;
+    req->statusCallback_(DownloadStatus::PARTTAL_DOWNLOAD, dl, nullReq);
+    ASSERT_EQ(downloader->retryStartTime_, 42);
+}
+
+/**
+ * @tc.name: PLAYLIST_DOWNLOADER_REAL_STATUS_CB_AFTER_DESTROY
+ * @tc.desc: test realStatusCallback after downloader destroyed (weak_ptr expired)
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_REAL_STATUS_CB_AFTER_DESTROY, TestSize.Level2)
+{
+    auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
+    downloader->Init();
+    downloader->downloader_ = nullptr;
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_destroy_status.m3u8");
+    auto req = downloader->downloadRequest_;
+    ASSERT_NE(req, nullptr);
+    auto statusCb = req->statusCallback_;
+    downloader.reset();
+    std::shared_ptr<Downloader> dl = nullptr;
+    req->serverError_ = 0;
+    std::shared_ptr<DownloadRequest> reqPtr = req;
+    statusCb(DownloadStatus::PARTTAL_DOWNLOAD, dl, reqPtr);
+    ASSERT_EQ(req->GetServerError(), 0);
+}
+
+/**
+ * @tc.name: PLAYLIST_DOWNLOADER_DONE_CB_AFTER_DESTROY
+ * @tc.desc: test downloadDoneCallback after downloader destroyed (weak_ptr expired)
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DONE_CB_AFTER_DESTROY, TestSize.Level2)
+{
+    auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
+    downloader->Init();
+    downloader->downloader_ = nullptr;
+    downloader->DoOpen("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/test_destroy_done.m3u8");
+    auto req = downloader->downloadRequest_;
+    ASSERT_NE(req, nullptr);
+    auto doneCb = req->downloadDoneCallback_;
+    downloader.reset();
+    req->serverError_ = 0;
+    doneCb("url", "location");
+    ASSERT_EQ(req->GetServerError(), 0);
+}
+
+/**
+ * @tc.name: PLAYLIST_DOWNLOADER_DO_OPEN_NATIVE_WRONLY_FD
+ * @tc.desc: test DoOpenNative with write-only fd causing read failure
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderCoverageUnitTest, PLAYLIST_DOWNLOADER_DO_OPEN_NATIVE_WRONLY_FD, TestSize.Level2)
+{
+    const char* path = "/data/test/media/test_wronly.m3u8";
+    int fd = open(path, O_CREAT | O_WRONLY, 0644);
+    ASSERT_NE(fd, -1);
+    write(fd, "data", 4);
+    fsync(fd);
+    auto downloader = std::make_shared<HlsPlayListDownloader>(httpHeader, nullptr);
+    downloader->Init();
+    std::string uri = "fd://" + std::to_string(fd);
+    downloader->DoOpenNative(uri);
+    ASSERT_EQ(downloader->playList_.empty(), true);
+    close(fd);
+    remove(path);
 }
 }

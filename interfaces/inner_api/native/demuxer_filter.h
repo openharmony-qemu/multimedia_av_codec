@@ -66,6 +66,9 @@ public:
     Status SetTranscoderMode();
     Status SetPlayerMode();
     Status SetSkippingAudioDecAndEnc();
+    Status SetTimeRange(int64_t startTimeMs, int64_t endTimeMs);
+    Status SeekToClipStartTime();
+    int64_t GetTranscoderStartPts() const;
     Status SetDataSource(const std::shared_ptr<MediaSource> source);
     Status SetSubtitleSource(const std::shared_ptr<MediaSource> source);
     void SetBundleName(const std::string& bundleName);
@@ -120,6 +123,7 @@ public:
     Status OptimizeDecodeSlow(bool isDecodeOptimizationEnabled);
     Status SetSpeed(float speed);
     void SetDumpFlag(bool isdump);
+    void SetDisableMedia(OHOS::Media::MediaType disableMedia);
     void OnDumpInfo(int32_t fd);
     void SetCallerInfo(uint64_t instanceId, const std::string& appName);
     bool IsVideoEos();
@@ -131,6 +135,8 @@ public:
     Status PauseDemuxerReadLoop();
     void WaitForBufferingEnd();
     int32_t GetCurrentVideoTrackId();
+    int32_t GetCurrentAudioTrackId();
+    void UpdateAudioTrack(int32_t trackId);
     Status AddAdsMediaSource(const std::shared_ptr<MediaSource>& source, int64_t startMs, bool isLive,
         std::string& outId);
     Status RemoveAdsMediaSource(const std::string& id);
@@ -138,7 +144,6 @@ public:
     Status SkipCurrentAdsMediaSource();
     using SpeedChangeCallback = std::function<void(float speed)>;
     void SetSpeedChangeCallback(SpeedChangeCallback cb);
-    int32_t GetCurrentAudioTrackId();
 
     void SetSyncCenter(std::shared_ptr<MediaSyncManager> syncCenter);
     void SetIsNotPrepareBeforeStart(bool isNotPrepareBeforeStart);
@@ -156,12 +161,23 @@ public:
     Status NotifyResumeUnMute();
     std::shared_ptr<Meta> GetGlobalInfo();
     bool IsMimeInDolbyList(const std::string& mime);
+    bool IsAudioSupportedOnDevice(const std::string& mime);
+    bool GetAudioStreamType(StreamType &streamType, const std::string& mime,
+        size_t index, std::shared_ptr<Meta> &meta);
     void OnNewTrackRender(uint64_t renderSeqNum);
     bool IsBuffering();
     void SetTrackSelectionFilter(TrackSelectionFilter &filter);
     Status SetPlayStrategy(std::shared_ptr<PlayStrategy> playStrategy);
     bool IsNeedSelectTrack(int32_t trackId);
     int32_t GetBuiltInSubtitleNum();
+    void UpdateTrackIdMap(StreamType streamType, int32_t index);
+    // Clear stale track_id_map_ entries for the given stream type. Needed before
+    // UpdateTrackIdMap during audio pipeline rebuild: the initial pipeline
+    // construction populates entries for all audio tracks, and FindTrackId
+    // consumes them via pop_front. If a track was muted (never linked), its
+    // entry remains stale and would be consumed first on the next rebuild,
+    // causing LinkNext to use the wrong track's metadata.
+    void ClearTrackIdMap(StreamType streamType);
 
 protected:
     Status OnLinked(StreamType inType, const std::shared_ptr<Meta> &meta,
@@ -177,10 +193,10 @@ private:
     bool FindStreamType(StreamType &streamType, Plugins::MediaType mediaType, std::string mime,
         size_t index, std::shared_ptr<Meta> &meta);
     bool ShouldTrackSkipped(Plugins::MediaType mediaType, std::string mime, size_t index);
-    void UpdateTrackIdMap(StreamType streamType, int32_t index);
     Status FaultDemuxerEventInfoWrite(StreamType& streamType);
     bool IsVideoMime(const std::string& mime);
     bool IsAudioMime(const std::string& mime);
+    bool IsDsdFormat(const std::string& mime);
     bool CheckIsBigendian(std::shared_ptr<Meta> &meta);
     Status HandleTrackInfos(const std::vector<std::shared_ptr<Meta>> &trackInfos, int32_t &successNodeCount);
     std::string CollectVideoAndAudioMime();
@@ -200,6 +216,8 @@ private:
     std::shared_ptr<FilterLinkCallback> onLinkedResultCallback_;
     bool isTransCoderMode_ {false};
     bool isPlayerMode_ {false};
+    int64_t startTimeMs_ = -1;
+    int64_t endTimeMs_ = -1;
 
     std::map<StreamType, std::vector<int32_t>> track_id_map_;
     Mutex mapMutex_ {};

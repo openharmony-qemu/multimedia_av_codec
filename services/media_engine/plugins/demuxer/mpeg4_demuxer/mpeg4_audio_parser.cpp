@@ -48,6 +48,7 @@ constexpr int32_t MPEG_AUDIO_MONO_CHANNELS = 1;
 constexpr int32_t MPEG_AUDIO_STEREO_CHANNELS = 2;
 constexpr uint8_t AAC_ELEMENT_TYPE_SCE = 0;
 constexpr uint8_t AAC_ELEMENT_TYPE_CPE = 1;
+constexpr uint8_t AAC_ELEMENT_TYPE_LFE = 3;
 constexpr uint8_t AAC_ELEMENT_TYPE_FIL = 6;
 constexpr uint8_t AAC_ELEMENT_TYPE_END = 7;
 constexpr uint8_t AAC_EXTENSION_TYPE_SBR = 0x0D;
@@ -65,6 +66,7 @@ constexpr uint8_t AAC_EXTENSION_TYPE_BITS = 4;
 constexpr uint8_t AAC_PADDING_BITS_MAX = 7;
 constexpr uint8_t AAC_SBR_SAMPLE_RATE_MULTIPLIER = 2;
 constexpr int32_t AAC_DEFAULT_SAMPLES_PER_FRAME = 1024;
+constexpr int32_t AAC_MONO_CHANNELS = 1;
 constexpr int32_t AAC_STEREO_CHANNELS = 2;
 constexpr uint8_t AAC_AUDIO_OBJECT_TYPE_BITS = 5;
 constexpr uint8_t AAC_AUDIO_OBJECT_TYPE_ESCAPE = 0x1F;
@@ -465,6 +467,11 @@ bool DetectAacSbrFillElement(const uint8_t* data, uint32_t size, AacRawDataBlock
 bool ParseAacRawDataBlockChannels(const uint8_t* data, uint32_t size, int32_t& channels, AudioChannelLayout& layout,
     AacRawDataBlockInfo& info)
 {
+    // The demuxer has no AAC decoder, so the raw-frame probe observes only the
+    // first channel element and returns its channel count as a lower bound of
+    // the real frame channels (a channel element's Huffman-coded payload cannot
+    // be skipped to count further elements). SCE/LFE prove at least one channel
+    // and CPE at least two; fill elements are skipped and do not affect it.
     if (data == nullptr || size == 0) {
         return false;
     }
@@ -477,8 +484,14 @@ bool ParseAacRawDataBlockChannels(const uint8_t* data, uint32_t size, int32_t& c
         }
         FALSE_RETURN_V(bitReader.HasBits(AAC_ELEMENT_INSTANCE_TAG_BITS), false);
         bitReader.SkipBits(AAC_ELEMENT_INSTANCE_TAG_BITS);
-        if (elementType == AAC_ELEMENT_TYPE_SCE) {
-            return false;
+        if (elementType == AAC_ELEMENT_TYPE_SCE || elementType == AAC_ELEMENT_TYPE_LFE) {
+            channels = AAC_MONO_CHANNELS;
+            // LFE is not a mono front channel; the probe only proves a channel
+            // count, so an LFE-only first element keeps the layout UNKNOWN.
+            if (elementType == AAC_ELEMENT_TYPE_SCE) {
+                layout = AudioChannelLayout::MONO;
+            }
+            return true;
         }
         if (elementType == AAC_ELEMENT_TYPE_CPE) {
             channels = AAC_STEREO_CHANNELS;
@@ -570,30 +583,28 @@ Status MPEG4AudioParser::ParseAacAudio(MediaInfo& mediaInfo)
         return Status::OK;
     }
 
-    std::vector<uint8_t> codecConfig;
-    AacSbrSignalState sbrSignalState = AacSbrSignalState::UNSPECIFIED;
-    if (mediaInfo.tracks[index_].Get<Tag::MEDIA_CODEC_CONFIG>(codecConfig)) {
-        sbrSignalState = ParseAacSbrSignalState(codecConfig);
-    }
-    if (frameInfo.hasSbr && sbrSignalState != AacSbrSignalState::ABSENT) {
-        int32_t sampleRate = 0;
-        int32_t samplesPerFrame = 0;
-        if (mediaInfo.tracks[index_].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate) && sampleRate > 0 &&
-            mediaInfo.tracks[index_].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame) &&
-            samplesPerFrame == AAC_DEFAULT_SAMPLES_PER_FRAME &&
-            sampleRate <= std::numeric_limits<int32_t>::max() / AAC_SBR_SAMPLE_RATE_MULTIPLIER) {
-            sampleRate *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
-            samplesPerFrame *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
-            mediaInfo.tracks[index_].Set<Tag::AUDIO_SAMPLE_RATE>(sampleRate);
-            mediaInfo.tracks[index_].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame);
-            MEDIA_LOG_I("AAC raw frame SBR extension detected, output sample rate=" PUBLIC_LOG_D32
-                ", samples per frame=" PUBLIC_LOG_D32, sampleRate, samplesPerFrame);
-        }
+    if (frameInfo.hasSbr) {
+        ApplyImplicitAacSbr(mediaInfo, index_);
     }
 
     int32_t parsedChannels = 0;
-    if (mediaInfo.tracks[index_].Get<Tag::AUDIO_CHANNEL_COUNT>(parsedChannels) && parsedChannels > 0 &&
-        channels <= parsedChannels) {
+    const bool hasDeclaredChannels = mediaInfo.tracks[index_].Get<Tag::AUDIO_CHANNEL_COUNT>(parsedChannels);
+    // FFmpeg's stream-info probing overrides container/ASC channel metadata with
+    // the exact value decoded from a real frame (avcodec_parameters_from_context
+    // copies the decoder ch_layout unconditionally). This demuxer has no AAC
+    // decoder; ParseAacRawDataBlockChannels yields only a lower bound of the real
+    // channel count (first channel element only). With one-sided evidence the
+    // probe may only correct metadata upward: a frame that proves more channels
+    // (e.g. ASC says mono, frame is CPE stereo) raises the declared count, while
+    // a declared count above the lower bound is kept because the probe cannot
+    // disprove it (e.g. a multi-CPE 5.1 frame whose first element looks stereo).
+    // A declared count of zero (container channelcount=0 and no usable ASC) is invalid
+    // evidence: FFmpeg's AAC decoder cannot initialize and ParseAudioTrackInfo never
+    // exports channels, so a raw-frame lower bound must not invent one either.
+    if (hasDeclaredChannels && parsedChannels <= 0) {
+        return Status::OK;
+    }
+    if (hasDeclaredChannels && channels <= parsedChannels) {
         return Status::OK;
     }
     mediaInfo.tracks[index_].Set<Tag::AUDIO_CHANNEL_COUNT>(channels);
@@ -601,6 +612,39 @@ Status MPEG4AudioParser::ParseAacAudio(MediaInfo& mediaInfo)
     mediaInfo.tracks[index_].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
     mediaInfo.tracks[index_].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
     return Status::OK;
+}
+
+bool MPEG4AudioParser::HasAacInbandSbr(const uint8_t* data, uint32_t size)
+{
+    AacRawDataBlockInfo frameInfo;
+    return DetectAacSbrFillElement(data, size, frameInfo) && frameInfo.hasSbr;
+}
+
+void MPEG4AudioParser::ApplyImplicitAacSbr(MediaInfo& mediaInfo, uint32_t trackIndex)
+{
+    if (static_cast<size_t>(trackIndex) >= mediaInfo.tracks.size()) {
+        return;
+    }
+    std::vector<uint8_t> codecConfig;
+    if (mediaInfo.tracks[trackIndex].Get<Tag::MEDIA_CODEC_CONFIG>(codecConfig) &&
+        ParseAacSbrSignalState(codecConfig) == AacSbrSignalState::ABSENT) {
+        // ASC explicitly signals "SBR not present" -> keep the signalled rate.
+        return;
+    }
+    int32_t sampleRate = 0;
+    int32_t samplesPerFrame = 0;
+    if (!mediaInfo.tracks[trackIndex].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate) || sampleRate <= 0 ||
+        !mediaInfo.tracks[trackIndex].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame) ||
+        samplesPerFrame != AAC_DEFAULT_SAMPLES_PER_FRAME ||
+        sampleRate > std::numeric_limits<int32_t>::max() / AAC_SBR_SAMPLE_RATE_MULTIPLIER) {
+        return;
+    }
+    sampleRate *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
+    samplesPerFrame *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
+    mediaInfo.tracks[trackIndex].Set<Tag::AUDIO_SAMPLE_RATE>(sampleRate);
+    mediaInfo.tracks[trackIndex].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame);
+    MEDIA_LOG_I("AAC raw frame SBR extension detected, output sample rate=" PUBLIC_LOG_D32
+        ", samples per frame=" PUBLIC_LOG_D32, sampleRate, samplesPerFrame);
 }
 } // namespace MPEG4
 } // namespace Plugins

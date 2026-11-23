@@ -18,12 +18,16 @@
 
 #include "downloader.h"
 #include <cstdint>
+#include <cstring>
+#include <cmath>
 #include <limits>
 #include "avcodec_trace.h"
 #include "securec.h"
 #include "plugin/plugin_time.h"
 #include "syspara/parameter.h"
 #include "utils/string_utils.h"
+#include "utils/time_utils.h"
+#include "safe_arithmetic.h"
 
 namespace OHOS {
 namespace Media {
@@ -32,6 +36,7 @@ namespace HttpPlugin {
 namespace {
 constexpr int32_t PER_REQUEST_SIZE = 2 * 1024 * 1024;
 constexpr int32_t BITRATE_REQUEST_SIZE = 4;
+constexpr uint64_t BYTES_TO_BIT = 8;                 // byte to bit
 constexpr unsigned int SLEEP_TIME = 5;    // Sleep 5ms
 constexpr size_t RETRY_TIMES = 6000;  // Retry 6000 times
 constexpr int32_t CLIENT_RETRY_TIME_LIMIT = 4; // 3, 15, 75, 375
@@ -100,7 +105,7 @@ DownloadRequest::DownloadRequest(const std::string& url, DataSaveFunc saveData, 
 }
 
 DownloadRequest::DownloadRequest(const std::string& url,
-                                 double duration,
+                                 uint64_t duration,
                                  DataSaveFunc saveData,
                                  StatusCallbackFunc statusCallback,
                                  bool requestWholeFile)
@@ -124,7 +129,7 @@ DownloadRequest::DownloadRequest(DataSaveFunc saveData, StatusCallbackFunc statu
     httpHeader_ = requestInfo.httpHeader;
 }
 
-DownloadRequest::DownloadRequest(double duration,
+DownloadRequest::DownloadRequest(uint64_t duration,
                                  DataSaveFunc saveData,
                                  StatusCallbackFunc statusCallback,
                                  RequestInfo requestInfo,
@@ -238,7 +243,7 @@ void DownloadRequest::WaitHeaderUpdated() const
     isHeaderUpdating_ = false;
 }
 
-double DownloadRequest::GetDuration() const
+uint64_t DownloadRequest::GetDuration() const
 {
     return duration_;
 }
@@ -255,6 +260,24 @@ void DownloadRequest::SetRangePos(int64_t startPos, int64_t endPos)
 {
     startPos_ = startPos;
     endPos_ = endPos;
+}
+
+int64_t DownloadRequest::GetRangeLength() const
+{
+    if (endPos_ <= 0 || startPos_ < 0) {
+        return -1;  // 整文件模式或非法范围
+    }
+    // 不拦截 endPos_ < startPos_：范围已完成时算术结果为 0，下游依赖 0 触发 EOS。
+    // SafeSub/SafeAdd 对 int64_t 不溢出（差值在 int64 值域内），自然返回 0。
+    int64_t sub = 0;
+    if (!SafeSub(endPos_, startPos_, sub)) {
+        return -1;
+    }
+    int64_t total = 0;
+    if (!SafeAdd<int64_t>(sub, 1, total)) {
+        return std::numeric_limits<int32_t>::max();  // 加法溢出,用业务上限(INT32_MAX,requestSize_ 是 int)
+    }
+    return std::min(total, static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
 }
 
 void DownloadRequest::SetDownloadDoneCb(DownloadDoneCbFunc downloadDoneCallback)
@@ -277,8 +300,16 @@ uint32_t DownloadRequest::GetBitRate() const
     if (timeGap == 0) {
         return 0;
     }
-    uint32_t bitRate = static_cast<uint32_t>(realRecvContentLen_ * 1000 *
-                        1 * 8 / timeGap); // 1000:ms to sec 1:weight 8:byte to bit
+    int64_t mulResult = 0;
+    if (!SafeMul(realRecvContentLen_, static_cast<int64_t>(BYTES_TO_BIT * S_2_MS), mulResult)) {
+        MEDIA_LOG_W("GetDownloadBitRate SafeMul overflow, return 0");
+        return 0;
+    }
+    int64_t bitRateVal = mulResult / timeGap;
+    if (bitRateVal > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        bitRateVal = std::numeric_limits<uint32_t>::max();
+    }
+    uint32_t bitRate = static_cast<uint32_t>(bitRateVal);
     return bitRate;
 }
 
@@ -330,16 +361,76 @@ void DownloadRequest::SetBitRateToRequestSize(const int32_t videoBitrate)
     bitRateToRequestSize_ = videoBitrate / BITRATE_REQUEST_SIZE;
 }
 
-Downloader::Downloader(const std::string& name) noexcept : name_(std::move(name))
+Downloader::Downloader(const std::string& name) noexcept : Downloader(name, nullptr)
+{
+}
+
+Downloader::Downloader(const std::string& name, std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader) noexcept
+    : name_(name), sourceLoader_(std::move(sourceLoader))
 {
     shouldStartNextRequest_ = true;
-
-    client_ = NetworkClient::GetInstance(&RxHeaderData, &RxBodyData, this);
+    isNotBlock_ = sourceLoader_ != nullptr;
+    auto client = sourceLoader_ != nullptr ? NetworkClient::GetAppInstance(&RxHeaderData, &RxBodyData, this) :
+        NetworkClient::GetInstance(&RxHeaderData, &RxBodyData, this);
+    if (sourceLoader_ != nullptr) {
+        client->SetLoader(sourceLoader_->loader_);
+    }
+    SetClient(std::move(client));
 }
- 
+
+std::shared_ptr<NetworkClient> Downloader::GetClient() const
+{
+    std::shared_lock<std::shared_mutex> lock(clientMutex_);
+    return client_;
+}
+
+void Downloader::SetClient(std::shared_ptr<NetworkClient> client)
+{
+    {
+        std::unique_lock<std::shared_mutex> lock(clientMutex_);
+        client_.swap(client);
+    }
+    // The replaced client is released after the pointer lock is unlocked.
+}
+
+void Downloader::ForceClose()
+{
+    if (forceClosed_) {
+        return;
+    }
+    auto client = GetClient();
+    isDestructor_.store(true);
+    if (requestQue_ != nullptr) {
+        requestQue_->SetActive(false, true);
+    }
+    if (client != nullptr) {
+        client->Close(true);
+        client->Deinit();
+    }
+    if (task_ != nullptr) {
+        task_->Stop();
+    }
+    // No download job or transport callback can now touch the request or loader.
+    if (sourceLoader_ != nullptr) {
+        AutoLock lock(closeMutex_);
+        if (sourceId_ != 0) {
+            sourceLoader_->Close(sourceId_);
+        }
+        sourceId_ = 0;
+        sourceLoader_.reset();
+    }
+    if (currentRequest_ != nullptr) {
+        currentRequest_->Close();
+    }
+    SetClient(nullptr);
+    forceClosed_ = true;
+}
+
 void Downloader::Init()
 {
-    client_->Init();
+    auto client = GetClient();
+    FALSE_RETURN_MSG(client != nullptr, "client is null");
+    client->Init();
     requestQue_ = std::make_shared<BlockingQueue<std::shared_ptr<DownloadRequest>>>(name_ + "RequestQue",
         REQUEST_QUEUE_SIZE);
     task_ = std::make_shared<Task>(std::string("OS_" + name_ + "Downloader"));
@@ -361,24 +452,9 @@ void Downloader::Init()
     MEDIA_LOG_I("%{public}" PRIu64 " Downloader ctor", avcodecUniqueId_);
 }
 
-Downloader::Downloader(const std::string& name, std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader) noexcept
-{
-    name_ = name;
-    shouldStartNextRequest_ = true;
-    if (sourceLoader != nullptr) {
-        isNotBlock_ = true;
-        sourceLoader_ = sourceLoader;
-        client_ = NetworkClient::GetAppInstance(&RxHeaderData, &RxBodyData, this);
-        client_->SetLoader(sourceLoader->loader_);
-        MEDIA_LOG_I("%{public}" PRIu64 "Get app instance success", avcodecUniqueId_);
-    } else {
-        MEDIA_LOG_I("%{public}" PRIu64 "Get libcurl instance success", avcodecUniqueId_);
-        client_ = NetworkClient::GetInstance(&RxHeaderData, &RxBodyData, this);
-    }
-}
-
 Downloader::~Downloader()
 {
+    auto client = GetClient();
     isDestructor_ = true;
     MEDIA_LOG_I("~Downloader In");
     {
@@ -392,9 +468,9 @@ Downloader::~Downloader()
     if (task_ != nullptr) {
         task_ = nullptr;
     }
-    if (client_ != nullptr) {
-        client_->Deinit();
-        client_ = nullptr;
+    if (client != nullptr) {
+        client->Deinit();
+        SetClient(nullptr);
     }
     MEDIA_LOG_I("%{public}" PRIu64 " ~Downloader dtor", avcodecUniqueId_);
 }
@@ -405,8 +481,8 @@ bool Downloader::Download(const std::shared_ptr<DownloadRequest>& request, int32
     if (isInterruptNeeded_) {
         request->isInterruptNeeded_ = true;
     }
-    if (isCancelling_.load()) {
-        MEDIA_LOG_W("Dwonload skipped, cancelling in progress");
+    if (isDestructor_.load() || isCancelling_.load()) {
+        MEDIA_LOG_W("Download skipped, stopped or cancelling");
         return false;
     }
     requestQue_->SetActive(true);
@@ -437,8 +513,8 @@ void Downloader::Start()
 {
     MediaAVCodec::AVCodecTrace trace("Downloader::Start");
     MEDIA_LOG_I("start Begin");
-    if (isCancelling_.load()) {
-        MEDIA_LOG_W("Start skipped, cancelling in progress");
+    if (isDestructor_.load() || isCancelling_.load()) {
+        MEDIA_LOG_W("Start skipped, stopped or cancelling");
         return;
     }
     requestQue_->SetActive(true);
@@ -454,14 +530,15 @@ void Downloader::ReStart()
 
 void Downloader::Pause(bool isAsync)
 {
+    auto client = GetClient();
     MediaAVCodec::AVCodecTrace trace("Downloader::Pause");
     MEDIA_LOG_I("%{public}" PRIu64 " Pause Begin", avcodecUniqueId_);
     requestQue_->SetActive(false, false);
-    if (client_ != nullptr) {
+    if (client != nullptr) {
         isClientClose_ = true;
         int retryCount = 0;
         int retryTime = CLIENT_RETRY_TIME;
-        while (client_->Close(isAsync) != Status::OK && retryCount < CLIENT_RETRY_TIME_LIMIT) {
+        while (client->Close(isAsync) != Status::OK && retryCount < CLIENT_RETRY_TIME_LIMIT) {
             MEDIA_LOG_W("client close failed, retry count: %{public}d, delay: %{public}d", retryCount, retryTime);
             if (!isAsync) {
                 Task::SleepInTask(retryTime);
@@ -483,6 +560,7 @@ void Downloader::Pause(bool isAsync)
 
 void Downloader::Cancel()
 {
+    auto client = GetClient();
     MEDIA_LOG_I("%{public}" PRIu64 " Cancel Begin", avcodecUniqueId_);
     isCancelling_.store(true);
     if (currentRequest_ != nullptr && currentRequest_->retryTimes_.load() > 0) {
@@ -490,8 +568,8 @@ void Downloader::Cancel()
     }
     requestQue_->SetActive(false, true);
     shouldStartNextRequest_ = true;
-    if (client_ != nullptr) {
-        client_->Close(false);
+    if (client != nullptr) {
+        client->Close(false);
     }
     PauseLoop(true);
     WaitLoopPause();
@@ -502,14 +580,15 @@ void Downloader::Cancel()
 
 void Downloader::Resume()
 {
+    auto client = GetClient();
     MediaAVCodec::AVCodecTrace trace("Downloader::Resume");
     FALSE_RETURN_MSG(!isDestructor_ && !isInterruptNeeded_, "not Resume. is Destructor or InterruptNeeded");
     {
         AutoLock lock(operatorMutex_);
         MEDIA_LOG_I("resume Begin");
-        if (isClientClose_ && client_ != nullptr && currentRequest_ != nullptr) {
+        if (isClientClose_ && client != nullptr && currentRequest_ != nullptr) {
             isClientClose_ = false;
-            client_->Open(currentRequest_->url_, currentRequest_->httpHeader_, currentRequest_->requestInfo_.timeoutMs);
+            client->Open(currentRequest_->url_, currentRequest_->httpHeader_, currentRequest_->requestInfo_.timeoutMs);
         }
         requestQue_->SetActive(true);
         if (currentRequest_ != nullptr) {
@@ -533,6 +612,7 @@ void Downloader::Resume()
 
 void Downloader::Stop(bool isAsync)
 {
+    auto client = GetClient();
     MediaAVCodec::AVCodecTrace trace("Downloader::Stop");
     MEDIA_LOG_I("Stop Begin");
     isDestructor_ = true;
@@ -543,10 +623,10 @@ void Downloader::Stop(bool isAsync)
         currentRequest_->isInterruptNeeded_ = true;
         currentRequest_->Close();
     }
-    if (client_ != nullptr) {
-        client_->Close(isAsync);
+    if (client != nullptr) {
+        client->Close(isAsync);
         if (!isAsync) {
-            client_->Deinit();
+            client->Deinit();
         }
     }
     shouldStartNextRequest_ = true;
@@ -594,29 +674,31 @@ void Downloader::SetRequestSize(size_t downloadRequestSize)
 
 void Downloader::GetIp(std::string &ip)
 {
-    if (client_ != nullptr) {
-        client_->GetIp(ip);
+    auto client = GetClient();
+    if (client != nullptr) {
+        client->GetIp(ip);
     }
 }
 
 // Pause download thread before use currentRequest_
 bool Downloader::RetryCore(const std::shared_ptr<DownloadRequest>& request)
 {
+    auto client = GetClient();
     AutoLock lock(operatorMutex_);
-    FALSE_RETURN_V(client_ != nullptr && !shouldStartNextRequest_ && !isDestructor_ && !isInterruptNeeded_, false);
-    client_->Close(false);
+    FALSE_RETURN_V(client != nullptr && !shouldStartNextRequest_ && !isDestructor_ && !isInterruptNeeded_, false);
+    client->Close(false);
     if (currentRequest_ != nullptr) {
         if (currentRequest_->IsSame(request) && !shouldStartNextRequest_) {
             currentRequest_->retryTimes_.fetch_add(1);
             currentRequest_->retryOnGoing_ = true;
             currentRequest_->dropedDataLen_ = 0;
         }
-        client_->Open(currentRequest_->url_, currentRequest_->httpHeader_, currentRequest_->requestInfo_.timeoutMs);
+        client->Open(currentRequest_->url_, currentRequest_->httpHeader_, currentRequest_->requestInfo_.timeoutMs);
         requestQue_->SetActive(true);
         currentRequest_->isEos_.store(false);
-        if (currentRequest_->endPos_ > 0 && currentRequest_->startPos_ >= 0 &&
-            currentRequest_->endPos_ >= currentRequest_->startPos_) {
-            currentRequest_->requestSize_ = currentRequest_->endPos_ - currentRequest_->startPos_ + 1;
+        int64_t rangeLen = currentRequest_->GetRangeLength();
+        if (rangeLen > 0) {
+            currentRequest_->requestSize_ = static_cast<int>(rangeLen);
         }
     }
     return true;
@@ -624,7 +706,8 @@ bool Downloader::RetryCore(const std::shared_ptr<DownloadRequest>& request)
 
 bool Downloader::Retry(const std::shared_ptr<DownloadRequest>& request)
 {
-    FALSE_RETURN_V_MSG(client_ != nullptr && !isDestructor_ && !isInterruptNeeded_, false,
+    auto client = GetClient();
+    FALSE_RETURN_V_MSG(client != nullptr && !isDestructor_ && !isInterruptNeeded_, false,
         "not Retry, client null or isDestructor or isInterruptNeeded");
     if (isAppBackground_) {
         Pause(true);
@@ -634,7 +717,7 @@ bool Downloader::Retry(const std::shared_ptr<DownloadRequest>& request)
     {
         AutoLock lock(operatorMutex_);
         MEDIA_LOG_I("%{public}" PRIu64 " Retry Begin", avcodecUniqueId_);
-        FALSE_RETURN_V(client_ != nullptr && !shouldStartNextRequest_ && !isDestructor_ && !isInterruptNeeded_, false);
+        FALSE_RETURN_V(client != nullptr && !shouldStartNextRequest_ && !isDestructor_ && !isInterruptNeeded_, false);
         requestQue_->SetActive(false, false);
     }
     PauseLoop(true);
@@ -672,6 +755,7 @@ std::string Downloader::GetCertIssuerNames()
 
 bool Downloader::BeginDownload()
 {
+    auto client = GetClient();
     MEDIA_LOG_I("BeginDownload %{public}s", name_.c_str());
     currentRequest_->downloaderName_ = name_;
     std::string url = currentRequest_->url_;
@@ -685,16 +769,19 @@ bool Downloader::BeginDownload()
     
     int32_t timeoutMs = currentRequest_->requestInfo_.timeoutMs;
     FALSE_RETURN_V(!url.empty(), false);
-    if (client_) {
-        client_->Open(url, httpHeader, timeoutMs);
+    if (client) {
+        client->Open(url, httpHeader, timeoutMs);
     }
 
     if (currentRequest_->endPos_ <= 0) {
         currentRequest_->startPos_ = 0;
         currentRequest_->requestSize_ = FIRST_REQUEST_SIZE;
     } else {
-        int64_t temp = currentRequest_->endPos_ - currentRequest_->startPos_ + 1;
-        currentRequest_->requestSize_ = static_cast<int>(std::min(temp,
+        int64_t rangeLen = currentRequest_->GetRangeLength();
+        if (rangeLen < 0) {
+            rangeLen = std::numeric_limits<int32_t>::max();  // 非法范围,用业务上限兜底
+        }
+        currentRequest_->requestSize_ = static_cast<int>(std::min(rangeLen,
             static_cast<int64_t>(std::max(currentRequest_->bitRateToRequestSize_, PER_REQUEST_SIZE))));
     }
     currentRequest_->isEos_.store(false);
@@ -708,6 +795,7 @@ bool Downloader::BeginDownload()
 
 void Downloader::HttpDownloadLoop()
 {
+    auto client = GetClient();
     AutoLock lock(operatorMutex_);
     MEDIA_LOGI_LIMIT(LOOP_LOG_FEQUENCE, "Downloader loop shouldStartNextRequest %{public}d",
         shouldStartNextRequest_.load());
@@ -729,9 +817,9 @@ void Downloader::HttpDownloadLoop()
         BeginDownload();
         shouldStartNextRequest_ = currentRequest_->IsClosed();
     }
-    if (currentRequest_ == nullptr || client_ == nullptr) {
-        MEDIA_LOG_I("currentRequest_ %{public}d client_ %{public}d nullptr",
-                    currentRequest_ != nullptr, client_ != nullptr);
+    if (currentRequest_ == nullptr || client == nullptr) {
+        MEDIA_LOG_I("currentRequest_ %{public}d client %{public}d nullptr",
+                    currentRequest_ != nullptr, client != nullptr);
         PauseLoop(true);
         return;
     }
@@ -741,6 +829,8 @@ void Downloader::HttpDownloadLoop()
 
 void Downloader::OpenAppUri()
 {
+    auto client = GetClient();
+    FALSE_RETURN_MSG(client != nullptr, "client is null");
     {
         AutoLock lock(closeMutex_);
         if (currentRequest_ != nullptr) {
@@ -755,7 +845,7 @@ void Downloader::OpenAppUri()
 
             int64_t uuid = 0;
             for (int i = 0; i < APP_OPEN_RETRY_TIMES; i++) {
-                uuid = sourceLoader_->Open(appPreviousRequestUrl_, currentRequest_->GetHttpHeader(), client_);
+                uuid = sourceLoader_->Open(appPreviousRequestUrl_, currentRequest_->GetHttpHeader(), client);
                 if (uuid > 0) {
                     break;
                 }
@@ -765,7 +855,7 @@ void Downloader::OpenAppUri()
             MEDIA_LOG_I("%{public}" PRIu64 "LoaderCombinations Open uuid " PUBLIC_LOG_D64,
                 avcodecUniqueId_, uuid);
             if (uuid != 0) {
-                client_->SetUuid(uuid);
+                client->SetUuid(uuid);
                 sourceId_ = uuid;
             } else {
                 MEDIA_LOG_E("%{public}" PRIu64 "Open faild, uuid " PUBLIC_LOG_D64,
@@ -789,6 +879,8 @@ void Downloader::HandleRedirect(Status& ret)
         currentRequest_->location_ = resolvedUrl;
         currentRequest_->haveRedirectRetry_.store(true);
         currentRequest_->headerInfo_.contentLen = 0;
+        MEDIA_LOG_I("downloader=%{public}" PRIu64 " event=explicit_redirect server=%{public}d",
+            avcodecUniqueId_, REDIRECT_CODE);
     }
 }
 
@@ -826,6 +918,10 @@ void Downloader::HandleResponseCb(int32_t clientCode, int32_t serverCode, const 
             ", request queue size: " PUBLIC_LOG_U64, static_cast<int32_t>(ret),
             static_cast<int32_t>(clientCode), static_cast<int64_t>(requestQue_->Size()));
         HandleRetErrorCode();
+        if (isCancelling_.load()) {
+            MEDIA_LOG_I("Client request aborted by cancel, skip partial-download callback");
+            return;
+        }
         std::shared_ptr<Downloader> unused;
         currentRequest_->statusCallback_(DownloadStatus::PARTTAL_DOWNLOAD, unused, currentRequest_);
     }
@@ -833,6 +929,8 @@ void Downloader::HandleResponseCb(int32_t clientCode, int32_t serverCode, const 
 
 void Downloader::RequestData()
 {
+    auto client = GetClient();
+    FALSE_RETURN_MSG(client != nullptr, "client is null");
     MediaAVCodec::AVCodecTrace trace("Downloader::HttpDownloadLoop, startPos: "
         + std::to_string(currentRequest_->startPos_) + ", reqSize: " + std::to_string(currentRequest_->requestSize_));
     int64_t startPos = currentRequest_->startPos_;
@@ -870,7 +968,7 @@ void Downloader::RequestData()
     if (downloadCallback_ != nullptr) {
         downloadCallback_->UpdateTotalDownloadCount();
     }
-    client_->RequestData(startPos, len, sourceInfo, handleResponseCb);
+    client->RequestData(startPos, len, sourceInfo, handleResponseCb);
     MEDIA_LOG_I("%{public}" PRIu64 " RequestData end.", avcodecUniqueId_);
 }
 
@@ -913,7 +1011,7 @@ void Downloader::HandleRetOK()
         int64_t fileContentLenTmp = currentRequest_->headerInfo_.fileContentLen;
         remaining = fileContentLenTmp - std::min(fileContentLenTmp, currentRequest_->startPos_);
     } else {
-        remaining = currentRequest_->endPos_ - currentRequest_->startPos_ + 1;
+        remaining = currentRequest_->GetRangeLength();
     }
     if (currentRequest_->headerInfo_.fileContentLen > 0 && remaining <= 0) { // Check whether the playback ends.
         MEDIA_LOG_I("http transfer reach end, startPos_ " PUBLIC_LOG_D64, currentRequest_->startPos_);
@@ -984,18 +1082,7 @@ size_t Downloader::DropRetryData(void* buffer, size_t dataLen, Downloader* media
     bool dropRet = false;
     uint32_t writeLen = 0;
     if (writeOffSet > 0) {
-        int64_t secondParam = static_cast<int64_t>(dataLen) - writeOffSet;
-        if (secondParam < 0) {
-            secondParam = 0;
-        }
-        writeLen = (currentRequest->keyIndex_ > 0) ? currentRequest->keySaveData_(static_cast<uint8_t *>(buffer) +
-            writeOffSet, static_cast<uint32_t>(secondParam), mediaDownloader->isNotBlock_, currentRequest->keyIndex_) :
-            currentRequest->saveData_(static_cast<uint8_t *>(buffer) + writeOffSet, static_cast<uint32_t>(secondParam),
-            mediaDownloader->isNotBlock_);
-        dropRet = writeLen == secondParam;
-        currentRequest->dropedDataLen_ = currentRequest->dropedDataLen_ + writeOffSet;
-        MEDIA_LOG_D("DropRetryData: last drop, droped len " PUBLIC_LOG_D64 ", startPos_ " PUBLIC_LOG_D64,
-                    currentRequest->dropedDataLen_, currentRequest->startPos_);
+        dropRet = HandleDropPartialWrite(buffer, dataLen, writeOffSet, mediaDownloader, writeLen);
     } else if (writeOffSet == 0) {
         currentRequest->dropedDataLen_ += static_cast<int64_t>(dataLen);
         dropRet = true;
@@ -1005,31 +1092,77 @@ size_t Downloader::DropRetryData(void* buffer, size_t dataLen, Downloader* media
         MEDIA_LOG_E("drop data error");
     }
     if (dropRet && currentRequest->startPos_ == currentRequest->dropedDataLen_) {
-        currentRequest->retryOnGoing_ = false;
-        currentRequest->dropedDataLen_ = 0;
-        if (writeOffSet > 0) {
-            currentRequest->startPos_ += static_cast<int64_t>(dataLen) - writeOffSet;
-        }
-        MEDIA_LOG_I("drop data finished, startPos_ " PUBLIC_LOG_D64, currentRequest->startPos_);
+        HandleDropFinished(mediaDownloader, writeOffSet, dataLen);
     }
     if (!dropRet && mediaDownloader->sourceLoader_ != nullptr) {
-        mediaDownloader->currentRequest_->startPos_ += static_cast<int64_t>(writeLen);
-        mediaDownloader->PauseLoop(true);
-        mediaDownloader->currentRequest_->retryOnGoing_ = true;
-        mediaDownloader->currentRequest_->dropedDataLen_ = 0;
+        HandleDropFailed(mediaDownloader, writeLen);
     }
     return dropRet ? dataLen : 0; // 0:save data failed or drop error
 }
 
+bool Downloader::HandleDropPartialWrite(void* buffer, size_t dataLen, int64_t writeOffSet,
+    Downloader* mediaDownloader, uint32_t& writeLen)
+{
+    auto currentRequest = mediaDownloader->currentRequest_;
+    int64_t secondParam = static_cast<int64_t>(dataLen) - writeOffSet;
+    if (secondParam < 0) {
+        secondParam = 0;
+    }
+    writeLen = (currentRequest->keyIndex_ > 0) ? currentRequest->keySaveData_(static_cast<uint8_t *>(buffer) +
+        writeOffSet, static_cast<uint32_t>(secondParam), mediaDownloader->isNotBlock_, currentRequest->keyIndex_) :
+        currentRequest->saveData_(static_cast<uint8_t *>(buffer) + writeOffSet, static_cast<uint32_t>(secondParam),
+        mediaDownloader->isNotBlock_);
+    currentRequest->dropedDataLen_ = currentRequest->dropedDataLen_ + writeOffSet;
+    MEDIA_LOG_D("DropRetryData: last drop, droped len " PUBLIC_LOG_D64 ", startPos_ " PUBLIC_LOG_D64,
+                currentRequest->dropedDataLen_, currentRequest->startPos_);
+    return writeLen == secondParam;
+}
+
+void Downloader::HandleDropFinished(Downloader* mediaDownloader, int64_t writeOffSet, size_t dataLen)
+{
+    auto currentRequest = mediaDownloader->currentRequest_;
+    currentRequest->retryOnGoing_ = false;
+    currentRequest->dropedDataLen_ = 0;
+    if (writeOffSet > 0) {
+        int64_t delta = static_cast<int64_t>(dataLen) - writeOffSet;
+        int64_t newPos = 0;
+        if (!SafeAdd(currentRequest->startPos_, delta, newPos)) {
+            MEDIA_LOG_W("DropRetryData startPos_ overflow, clamped to INT64_MAX");
+            newPos = std::numeric_limits<int64_t>::max();
+        }
+        currentRequest->startPos_ = newPos;
+    }
+    MEDIA_LOG_I("drop data finished, startPos_ " PUBLIC_LOG_D64, currentRequest->startPos_);
+}
+
+void Downloader::HandleDropFailed(Downloader* mediaDownloader, uint32_t writeLen)
+{
+    int64_t newPos = 0;
+    if (!SafeAdd(mediaDownloader->currentRequest_->startPos_, static_cast<int64_t>(writeLen), newPos)) {
+        MEDIA_LOG_W("DropRetryData startPos_ overflow, clamped to INT64_MAX");
+        newPos = std::numeric_limits<int64_t>::max();
+    }
+    mediaDownloader->currentRequest_->startPos_ = newPos;
+    mediaDownloader->PauseLoop(true);
+    mediaDownloader->currentRequest_->retryOnGoing_ = true;
+    mediaDownloader->currentRequest_->dropedDataLen_ = 0;
+}
+
 void Downloader::UpdateCurRequest(Downloader* mediaDownloader, HeaderInfo* header)
 {
-    int64_t hstTime = 0;
-    Sec2HstTime(mediaDownloader->currentRequest_->GetDuration(), hstTime);
+    // GetDuration() now returns nanoseconds (HstTime base = ns), so no
+    // HST_USECOND conversion is needed.
+    int64_t hstTime = static_cast<int64_t>(mediaDownloader->currentRequest_->GetDuration());
     int64_t startTimePos = mediaDownloader->currentRequest_->startTimePos_;
     int64_t contenLen = header->fileContentLen;
     int64_t startPos = 0;
     if (hstTime != 0) {
-        startPos = contenLen * startTimePos / (HstTime2Ns(hstTime));
+        int64_t mulResult = 0;
+        if (SafeMul(contenLen, startTimePos, mulResult)) {
+            startPos = mulResult / hstTime;  // HstTime2Ns(hstTime) == hstTime (HST_NSECOND = 1)
+        } else {
+            MEDIA_LOG_W("UpdateCurRequest SafeMul overflow, startPos set to 0");
+        }
     }
     mediaDownloader->currentRequest_->startPos_ = startPos;
     mediaDownloader->currentRequest_->shouldSaveData_.store(true);
@@ -1059,7 +1192,10 @@ void Downloader::UpdateRequestSize(Downloader* mediaDownloader)
         remaining = mediaDownloader->currentRequest_->headerInfo_.fileContentLen -
                     mediaDownloader->currentRequest_->startPos_;
     } else {
-        remaining = mediaDownloader->currentRequest_->endPos_ - mediaDownloader->currentRequest_->startPos_ + 1;
+        remaining = mediaDownloader->currentRequest_->GetRangeLength();
+        if (remaining < 0) {
+            remaining = 1;
+        }
     }
 
     mediaDownloader->currentRequest_->preRequestSize_ = mediaDownloader->currentRequest_->requestSize_;
@@ -1080,7 +1216,7 @@ size_t Downloader::RxBodyData(void* buffer, size_t size, size_t nitems, void* us
     int64_t realRecvContentLen = static_cast<int64_t>(dataLen) + curLen;
     if (!mediaDownloader->currentRequest_->location_.empty() &&
         !mediaDownloader->currentRequest_->haveRedirectRetry_.load()) {
-        MEDIA_LOG_W("Receive location, need retry.");
+        MEDIA_LOG_W("downloader=%{public}" PRIu64 " event=redirect_body_rejected", mediaDownloader->avcodecUniqueId_);
         return 0;
     }
     UpdateHeaderInfo(mediaDownloader);
@@ -1116,8 +1252,14 @@ size_t Downloader::SaveBodyData(Downloader* mediaDownloader, void* buffer, size_
         mediaDownloader->isNotBlock_);
     MEDIA_LOGI_LIMIT(DOWNLOAD_LOG_FEQUENCE, "RxBodyData: dataLen " PUBLIC_LOG_ZU ", startPos_ " PUBLIC_LOG_D64, dataLen,
                      mediaDownloader->currentRequest_->startPos_);
-    mediaDownloader->currentRequest_->startPos_ = mediaDownloader->currentRequest_->startPos_ +
-                                                  static_cast<int64_t>(writeLen);
+    {
+        int64_t newPos = 0;
+        if (!SafeAdd(mediaDownloader->currentRequest_->startPos_, static_cast<int64_t>(writeLen), newPos)) {
+            MEDIA_LOG_W("RxBodyData startPos_ overflow, clamped to INT64_MAX");
+            newPos = std::numeric_limits<int64_t>::max();
+        }
+        mediaDownloader->currentRequest_->startPos_ = newPos;
+    }
     UpdateRequestSize(mediaDownloader);
     if (writeLen != dataLen) {
         if (mediaDownloader->sourceLoader_ != nullptr) {
@@ -1313,7 +1455,7 @@ size_t Downloader::RxHeaderData(void* buffer, size_t size, size_t nitems, void* 
     if (!strncmp(key, "location", strlen("location"))) {
         FALSE_RETURN_V(next != nullptr, size * nitems);
         char* headTrim = StringTrim(next);
-        MEDIA_LOG_I("redirect: " PUBLIC_LOG_S, headTrim);
+        MEDIA_LOG_I("downloader=%{public}" PRIu64 " event=redirect_header", mediaDownloader->avcodecUniqueId_);
         mediaDownloader->currentRequest_->location_ = headTrim;
     }
 
@@ -1337,7 +1479,7 @@ bool Downloader::HandleTransferEncoding(HeaderInfo* info, char* key, char* next,
     if (!strncmp(StringTrim(token), "chunked", strlen("chunked")) &&
         !mediaDownloader->currentRequest_->IsM3u8Request()) {
         info->isChunked = true;
-        if (mediaDownloader->currentRequest_->url_.find(".flv") == std::string::npos) {
+        if (!mediaDownloader->currentRequest_->isFlv_) {
             info->contentLen = LIVE_CONTENT_LENGTH;
         } else {
             info->contentLen = 0;
@@ -1362,8 +1504,9 @@ void Downloader::PauseLoop(bool isAsync)
 
 void Downloader::SetAppUid(int32_t appUid)
 {
-    if (client_) {
-        client_->SetAppUid(appUid);
+    auto client = GetClient();
+    if (client) {
+        client->SetAppUid(appUid);
     }
 }
 
@@ -1374,6 +1517,7 @@ const std::shared_ptr<DownloadRequest>& Downloader::GetCurrentRequest()
 
 void Downloader::SetInterruptState(bool isInterruptNeeded)
 {
+    auto client = GetClient();
     MEDIA_LOG_I("%{public}" PRIu64 " Downloader SetInterruptState %{public}d",
         avcodecUniqueId_, isInterruptNeeded);
     {
@@ -1388,8 +1532,8 @@ void Downloader::SetInterruptState(bool isInterruptNeeded)
         MEDIA_LOG_I("SetInterruptState, Notify.");
         sleepCond_.NotifyOne();
     }
-    if (sourceLoader_ != nullptr) {
-        client_->Close(false);
+    if (sourceLoader_ != nullptr && client != nullptr) {
+        client->Close(false);
     }
     NotifyLoopPause();
 }
@@ -1432,26 +1576,28 @@ void Downloader::SetAppState(bool isAppBackground)
 
 void Downloader::StopBufferring()
 {
+    auto client = GetClient();
     MediaAVCodec::AVCodecTrace trace("Downloader::StopBufferring");
     FALSE_RETURN_MSG(task_ != nullptr && currentRequest_ != nullptr, "task or request is null");
     if (isAppBackground_) {
-        FALSE_RETURN_NOLOG(client_ != nullptr);
+        FALSE_RETURN_NOLOG(client != nullptr);
         MEDIA_LOG_I("StopBufferring: is task not running.");
-        client_->Close(false);
-        client_->Deinit();
+        client->Close(false);
+        client->Deinit();
         {
             AutoLock lk(operatorMutex_);
-            client_ = nullptr;
+            SetClient(nullptr);
         }
     } else {
         {
             AutoLock lk(operatorMutex_);
-            if (client_ == nullptr) {
+            if (client == nullptr) {
                 MEDIA_LOG_I("StopBufferring: restart task.");
-                client_ = NetworkClient::GetInstance(&RxHeaderData, &RxBodyData, this);
-                client_->Init();
-                client_->Open(currentRequest_->url_, currentRequest_->httpHeader_,
+                client = NetworkClient::GetInstance(&RxHeaderData, &RxBodyData, this);
+                client->Init();
+                client->Open(currentRequest_->url_, currentRequest_->httpHeader_,
                     currentRequest_->requestInfo_.timeoutMs);
+                SetClient(client);
                 if (currentRequest_->startPos_ > 0 && currentRequest_->protocolType_ != RequestProtocolType::HTTP) {
                     currentRequest_->retryOnGoing_ = true;
                     currentRequest_->dropedDataLen_ = 0;
@@ -1478,7 +1624,7 @@ void Downloader::UpdateDownloadInfo(Downloader *downloader, size_t dataLen)
 {
     if (downloader) {
         auto now = downloader->GetCurrentMillisecond();
-        if (downloader->lastDownloadTime_  == 0) {
+        if (downloader->lastDownloadTime_ == 0) {
             int64_t firstDownloadTime = now - downloader->startDownTime_;
             downloader->lastDownloadTime_ = downloader->startDownTime_;
             if (downloader->downloadCallback_ != nullptr) {

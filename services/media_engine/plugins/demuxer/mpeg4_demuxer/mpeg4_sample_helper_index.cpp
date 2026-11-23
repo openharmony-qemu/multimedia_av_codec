@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
 
 #include "common/log.h"
+#include "mpeg4_format_checker.h"
 #include "mpeg4_sample.h"
 #include "mpeg4_sample_helper.h"
 
@@ -29,6 +31,19 @@ constexpr uint32_t MAX_TIMING_TABLE_SAMPLE_COUNT = 4 * 1024 * 1024;
 constexpr size_t MAX_SIMPLE_EDIT_ENTRY_COUNT = 2;
 constexpr size_t SKIP_SAMPLES_INFO_SIZE = 10;
 constexpr uint32_t BITS_PER_BYTE = 8;
+
+static bool CanAllocateBytes(size_t bytes)
+{
+    // Under memory overcommit this probe only reserves virtual address space and cannot
+    // prevent OOM; it exists solely to avoid std::vector::reserve() aborting with
+    // std::bad_alloc under -fno-exceptions. The real guard is MAX_DENSE_INDEX_ENTRIES.
+    void* probe = ::operator new(bytes, std::nothrow);
+    if (probe == nullptr) {
+        return false;
+    }
+    ::operator delete(probe);
+    return true;
+}
 
 static bool AssignSampleIndex(int64_t currentIndex, uint32_t& sampleIndex)
 {
@@ -43,6 +58,13 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace MPEG4 {
+// Dense sample index entry ceiling: 256 MiB / sizeof(SampleIndexEntry) ~ 11M entries, which is
+// about 2.8x MAX_TIMING_TABLE_SAMPLE_COUNT (4M). Linux overcommit makes a nothrow allocation probe
+// succeed even when physical memory is insufficient, so this entry ceiling is the primary guard
+// against a tiny file declaring up to maxTotalSampleCount samples and forcing a multi-GB dense
+// index (OOM instead of graceful sparse fallback).
+constexpr uint32_t MAX_DENSE_INDEX_ENTRIES =
+    256ULL * 1024 * 1024 / sizeof(MPEG4SampleHelper::SampleIndexEntry);
 struct MPEG4SampleHelper::SimpleEditProjectionBuildContext {
     uint32_t rawStart = 0;
     uint32_t rawEnd = 0;
@@ -72,15 +94,55 @@ struct MPEG4SampleHelper::SimpleEditProjectionSampleContext {
     bool shouldBreak = false;
 };
 
-bool MPEG4SampleHelper::IsGroupedRawAudio() const
+namespace {
+void InsertVideoDelayPts(std::array<int64_t, MAX_REORDER_DELAY + 1>& ptsBuffer, uint32_t& bufferStart,
+    int64_t samplePts, uint32_t& videoDelay)
 {
-    return mimeType_ == MimeType::AUDIO_G711MU || mimeType_ == MimeType::AUDIO_G711A ||
-        mimeType_ == MimeType::AUDIO_RAW;
+    uint32_t pos = bufferStart;
+    ++bufferStart;
+    if (bufferStart == ptsBuffer.size()) {
+        bufferStart = 0;
+    }
+    ptsBuffer[pos] = samplePts;
+    uint32_t swaps = 0;
+    while (pos != bufferStart) {
+        uint32_t previous = pos == 0 ? MAX_REORDER_DELAY : pos - 1;
+        if (ptsBuffer[pos] >= ptsBuffer[previous]) {
+            break;
+        }
+        std::swap(ptsBuffer[pos], ptsBuffer[previous]);
+        ++swaps;
+        pos = previous;
+    }
+    videoDelay = std::max(videoDelay, swaps);
+}
+
+uint32_t EstimateVideoDelayFromOutputViews(const MPEG4SampleHelper& helper)
+{
+    std::array<int64_t, MAX_REORDER_DELAY + 1> ptsBuffer;
+    ptsBuffer.fill(INT64_MIN);
+    uint32_t bufferStart = 0;
+    uint32_t videoDelay = 0;
+    for (uint32_t index = 0; index < helper.GetSampleCount(); ++index) {
+        int64_t samplePts = 0;
+        if (helper.GetSamplePts(index, samplePts) != Status::OK) {
+            return 0;
+        }
+        InsertVideoDelayPts(ptsBuffer, bufferStart, samplePts, videoDelay);
+    }
+    return videoDelay;
+}
+}
+
+bool IsGroupedRawAudio(const std::string& mimeType)
+{
+    return mimeType == MimeType::AUDIO_G711MU || mimeType == MimeType::AUDIO_G711A ||
+        mimeType == MimeType::AUDIO_RAW;
 }
 
 uint32_t MPEG4SampleHelper::CalculateLogicalSampleCount(uint32_t rawSampleCount) const
 {
-    if (!IsGroupedRawAudio()) {
+    if (!IsGroupedRawAudio(mimeType_)) {
         return rawSampleCount;
     }
     uint64_t logicalCount = 0;
@@ -369,6 +431,15 @@ int64_t MPEG4SampleHelper::GetSyncSamplePts(size_t stssIndex) const
 uint32_t MPEG4SampleHelper::EstimateVideoDelay() const
 {
     FALSE_RETURN_V_NOLOG(!sttsEntry_.empty() && !cttsEntry_.empty() && sampleTableSummary_.rawSampleCount > 0, 0);
+    if (editListApplied_ || simpleEditProjection_.enabled) {
+        // FFmpeg estimates delay after mov_fix_index has applied the edit-list output timeline.
+        return UseSparseIndex() ? EstimateSparseProjectedVideoDelay() : EstimateVideoDelayFromOutputViews(*this);
+    }
+    return EstimateVideoDelayFromRawTimingEntries();
+}
+
+uint32_t MPEG4SampleHelper::EstimateVideoDelayFromRawTimingEntries() const
+{
     // Keep metadata parsing index-free: VIDEO_DELAY only needs DTS plus CTTS order, not full sample offsets.
     std::array<int64_t, MAX_REORDER_DELAY + 1> ptsBuffer;
     ptsBuffer.fill(INT64_MIN);
@@ -385,24 +456,7 @@ uint32_t MPEG4SampleHelper::EstimateVideoDelay() const
         FALSE_RETURN_V_NOLOG(!__builtin_add_overflow(dtsShift_,
             static_cast<int64_t>(cttsEntry_[cttsIndex].delta), &ptsOffset) &&
             !__builtin_add_overflow(currentDts, ptsOffset, &samplePts), 0);
-        uint32_t pos = bufferStart;
-        bufferStart = (bufferStart + 1) % ptsBuffer.size();
-        ptsBuffer[pos] = samplePts;
-
-        uint32_t swaps = 0;
-        while (pos != bufferStart) {
-            int32_t previous = static_cast<int32_t>(pos) - 1;
-            if (previous < 0) {
-                previous = MAX_REORDER_DELAY;
-            }
-            if (ptsBuffer[pos] >= ptsBuffer[previous]) {
-                break;
-            }
-            std::swap(ptsBuffer[pos], ptsBuffer[previous]);
-            ++swaps;
-            pos = static_cast<uint32_t>(previous);
-        }
-        videoDelay = std::max(videoDelay, swaps);
+        InsertVideoDelayPts(ptsBuffer, bufferStart, samplePts, videoDelay);
 
         FALSE_RETURN_V_NOLOG(!__builtin_add_overflow(currentDts, static_cast<int64_t>(sttsEntry_[sttsIndex].delta),
             &currentDts), 0);
@@ -416,6 +470,27 @@ uint32_t MPEG4SampleHelper::EstimateVideoDelay() const
             FALSE_RETURN_V_NOLOG(cttsIndex < cttsEntry_.size(), 0);
             cttsRemaining = cttsEntry_[cttsIndex].count;
         }
+    }
+    return videoDelay;
+}
+
+uint32_t MPEG4SampleHelper::EstimateSparseProjectedVideoDelay() const
+{
+    FALSE_RETURN_V_NOLOG(EnsureSparseIndex() == Status::OK, 0);
+    std::lock_guard<std::mutex> lock(indexMutex_);
+    FALSE_RETURN_V_NOLOG(!sparseCheckpoints_.empty(), 0);
+    SampleTableCursor cursor = sparseCheckpoints_.front().cursor;
+    std::array<int64_t, MAX_REORDER_DELAY + 1> ptsBuffer;
+    ptsBuffer.fill(INT64_MIN);
+    uint32_t bufferStart = 0;
+    uint32_t videoDelay = 0;
+    uint32_t sampleCount = GetSampleCount();
+    for (uint32_t index = 0; index < sampleCount; ++index) {
+        uint32_t rawIndex = static_cast<uint32_t>(cursor.processedRawSamples);
+        SampleIndexView view;
+        FALSE_RETURN_V_NOLOG(ReadRawSampleAndAdvance(cursor, view) == Status::OK &&
+            ApplySimpleEditProjection(rawIndex, view) == Status::OK, 0);
+        InsertVideoDelayPts(ptsBuffer, bufferStart, view.pts, videoDelay);
     }
     return videoDelay;
 }
@@ -453,7 +528,7 @@ Status MPEG4SampleHelper::PrepareRawSampleStep(const SampleTableCursor& cursor, 
     FALSE_RETURN_V_NOLOG(cursor.sampleInChunk < step.samplesInChunk && cursor.sttsRemaining > 0,
         Status::ERROR_INVALID_DATA);
     step.samplesPerFrame = 1;
-    if (IsGroupedRawAudio()) {
+    if (IsGroupedRawAudio(mimeType_)) {
         step.samplesPerFrame = std::min({maxGroupedSamplesPerFrame, step.samplesInChunk - cursor.sampleInChunk,
             cursor.sttsRemaining});
     }
@@ -468,7 +543,7 @@ Status MPEG4SampleHelper::PrepareRawSampleStep(const SampleTableCursor& cursor, 
 Status MPEG4SampleHelper::ResolveRawSampleSize(
     const SampleTableCursor& cursor, uint32_t samplesPerFrame, int32_t& sampleSize) const
 {
-    if (IsGroupedRawAudio()) {
+    if (IsGroupedRawAudio(mimeType_)) {
         int64_t groupedSize = static_cast<int64_t>(sampleSizes_.front()) * static_cast<int64_t>(samplesPerFrame);
         FALSE_RETURN_V_NOLOG(groupedSize >= 0 &&
             groupedSize <= static_cast<int64_t>(SampleIndexEntry::sizeMask),
@@ -567,12 +642,13 @@ Status MPEG4SampleHelper::CalculateSampleTableSummary()
     sampleTableSummary_ = SampleTableSummary {};
     sampleTableSummary_.maxDtsEnd = INT64_MIN;
     sampleTableSummary_.maxPtsEnd = INT64_MIN;
+    FALSE_RETURN_V_NOLOG(rawCount <= UINT32_MAX, Status::ERROR_INVALID_DATA);
     sampleTableSummary_.rawSampleCount = static_cast<uint32_t>(rawCount);
     sampleTableSummary_.logicalSampleCount = CalculateLogicalSampleCount(sampleTableSummary_.rawSampleCount);
     FALSE_RETURN_V_NOLOG(sampleTableSummary_.logicalSampleCount > 0, Status::ERROR_INVALID_DATA);
 
     int64_t maxPts = INT64_MIN;
-    if (IsGroupedRawAudio()) {
+    if (IsGroupedRawAudio(mimeType_)) {
         FALSE_RETURN_V_NOLOG(CalculateGroupedSampleTableSummary(maxPts) == Status::OK, Status::ERROR_INVALID_DATA);
     } else {
         int64_t initialDts = editListEntries_.empty() ? -timeOffset_ - dtsShift_ : -dtsShift_;
@@ -736,7 +812,7 @@ bool MPEG4SampleHelper::IsSimpleEditProjectionSupported() const
     // Sparse ELST is intentionally limited to the common linear projection cases.
     // Complex edit lists still use the existing dense ApplyEditList path for exact compatibility.
     if (editListEntries_.empty() || editListEntries_.size() > MAX_SIMPLE_EDIT_ENTRY_COUNT ||
-        IsGroupedRawAudio() || movieTimeScale_ <= 0 || trackTimeScale_ <= 0) {
+        IsGroupedRawAudio(mimeType_) || movieTimeScale_ <= 0 || trackTimeScale_ <= 0) {
         return false;
     }
     bool hasLeadingEmptyEdit = editListEntries_.size() == MAX_SIMPLE_EDIT_ENTRY_COUNT &&
@@ -935,8 +1011,10 @@ Status MPEG4SampleHelper::CommitSimpleEditProjection(const EditListEntry& edit, 
     int64_t correctionCandidate = 0;
     FALSE_RETURN_V_NOLOG(!__builtin_sub_overflow(scanCtx.minCorrectedPts, emptyDuration, &correctionCandidate),
         Status::ERROR_UNSUPPORTED_FORMAT);
-    // Keep the sparse projection consistent with ApplyEditList(): only video DTS is shifted by min corrected PTS.
-    int64_t correction = trackType_ == VIDEO_TYPE ? std::max<int64_t>(0, correctionCandidate) : 0;
+    // Keep the sparse projection consistent with ApplyEditList(): only video-like DTS is shifted by min corrected PTS.
+    bool isVideoLike = trackType_ == VIDEO_TYPE ||
+        (trackType_ == AUXILIARY_TYPE && IsVideoMimeType(mimeType_));
+    int64_t correction = isVideoLike ? std::max<int64_t>(0, correctionCandidate) : 0;
     int64_t dtsAdjustment = 0;
     FALSE_RETURN_V_NOLOG(!__builtin_sub_overflow(scanCtx.anchorDts, scanCtx.rawDtsAtFirstPlayable, &dtsAdjustment) &&
         !__builtin_sub_overflow(dtsAdjustment, correction, &dtsAdjustment), Status::ERROR_UNSUPPORTED_FORMAT);
@@ -1204,6 +1282,12 @@ void MPEG4SampleHelper::BuildSampleDescriptionPositions()
                 sampleDescriptionPositions_.clear();
                 return;
             }
+            // One position entry is stored per sample; keep the vector bounded to the pre-existing
+            // sample-table envelope (4M) so a long stream cannot allocate gigabytes here.
+            if (sampleDescriptionPositions_.size() >= MAX_TIMING_TABLE_SAMPLE_COUNT) {
+                sampleDescriptionPositions_.clear();
+                return;
+            }
             sampleDescriptionPositions_.push_back({samplePosition, entry.id});
             if (__builtin_add_overflow(samplePosition, static_cast<int64_t>(sampleSizes_[sizeIndex]),
                 &samplePosition)) {
@@ -1383,7 +1467,7 @@ void MPEG4SampleHelper::CalculateDtsShift()
     dtsShift_ = 0;
     for (const auto& entry : cttsEntry_) {
         if (entry.delta < 0) {
-            dtsShift_ = std::max(dtsShift_, static_cast<int64_t>(-entry.delta));
+            dtsShift_ = std::max(dtsShift_, -static_cast<int64_t>(entry.delta));
         }
     }
 }
@@ -1642,6 +1726,23 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
     FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
+    // Dense materialization is probed with nothrow first: std::vector reserve() aborts on
+    // std::bad_alloc under -fno-exceptions, so an index too large for the device memory returns
+    // an error instead of crashing (equivalent to FFmpeg's av_reallocp_array failure). Sample count
+    // or byte ceiling violations are resource-limited failures (ERROR_NO_MEMORY) rather than data
+    // corruption, so the caller can degrade to sparse playback like FFmpeg mov_build_index() drops
+    // the index; the failed status is cached (denseAttempted_/denseStatus_) and surfaced on demand
+    // by EnsureDenseIndex() instead of failing moov parsing.
+    size_t denseBytes = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
+        sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_NO_MEMORY, "Dense index size overflow");
+    // Entry ceiling before any allocation: overcommit makes the nothrow probe below unreliable,
+    // so cap the materialized index so a small crafted file cannot force a multi-GB dense index.
+    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_DENSE_INDEX_ENTRIES, Status::ERROR_NO_MEMORY,
+        "Dense index exceeds entry ceiling, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
+        "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
         FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,

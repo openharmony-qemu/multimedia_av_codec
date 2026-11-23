@@ -263,6 +263,24 @@ static const CalculatorParameter SOFTWARE_DECODER_H263_RGBA_PARAMETER = {
     false
 };
 
+static const CalculatorParameter SOFTWARE_DECODER_WMV1_YUV420_PARAMETER = {
+    AVCODEC_TYPE_VIDEO_DECODER,
+    CodecMimeType::VIDEO_WMV1.data(),
+    CalculatorParameterPixelFormat::YUV420,
+    BitDepth::BIT_8,
+    false,
+    false
+};
+
+static const CalculatorParameter SOFTWARE_DECODER_WMV1_RGBA_PARAMETER = {
+    AVCODEC_TYPE_VIDEO_DECODER,
+    CodecMimeType::VIDEO_WMV1.data(),
+    CalculatorParameterPixelFormat::RGBA,
+    BitDepth::BIT_8,
+    false,
+    false
+};
+
 static const CalculatorParameter SOFTWARE_ENCODER_H264_YUV_PARAMETER = {
     AVCODEC_TYPE_VIDEO_ENCODER,
     CodecMimeType::VIDEO_AVC.data(),
@@ -472,6 +490,20 @@ uint32_t SoftwareDecoderH263RGBA(uint32_t blockSize)
     return static_cast<uint32_t>(linearSlope * blockSize + linearIntercept);
 }
 
+uint32_t SoftwareDecoderWmv1YUV420(uint32_t blockSize)
+{
+    auto linearSlope = 2.938;      // 2.938: SoftwareDecoderWmv1YUV420 slope
+    auto linearIntercept = 1835;   // 1835:  SoftwareDecoderWmv1YUV420 intercept
+    return static_cast<uint32_t>(linearSlope * blockSize + linearIntercept);
+}
+
+uint32_t SoftwareDecoderWmv1RGBA(uint32_t blockSize)
+{
+    auto linearSlope = 6.058;      // 6.058: SoftwareDecoderWmv1RGBA slope
+    auto linearIntercept = 2266;   // 2266:  SoftwareDecoderWmv1RGBA intercept
+    return static_cast<uint32_t>(linearSlope * blockSize + linearIntercept);
+}
+
 uint32_t SoftwareEncoderH264YUV420(uint32_t blockSize)
 {
     auto linearSlope = 0.0;
@@ -535,6 +567,8 @@ const std::unordered_map<CalculatorParameter, uint32_t (*)(uint32_t),
     {SOFTWARE_DECODER_MPEG4_RGBA_PARAMETER, SoftwareDecoderMpeg4RGBA},
     {SOFTWARE_DECODER_H263_YUV420_PARAMETER, SoftwareDecoderH263YUV420},
     {SOFTWARE_DECODER_H263_RGBA_PARAMETER, SoftwareDecoderH263RGBA},
+    {SOFTWARE_DECODER_WMV1_YUV420_PARAMETER, SoftwareDecoderWmv1YUV420},
+    {SOFTWARE_DECODER_WMV1_RGBA_PARAMETER, SoftwareDecoderWmv1RGBA},
     {SOFTWARE_ENCODER_H264_YUV_PARAMETER, SoftwareEncoderH264YUV420},
     {SOFTWARE_ENCODER_H264_RGBA_PARAMETER, SoftwareEncoderH264RGBA},
 };

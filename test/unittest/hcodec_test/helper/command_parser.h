@@ -145,15 +145,18 @@ struct CommandOpt {
     bool paramsFeedback;
     bool enableQPMap = false;
     std::optional<int32_t> gopBMode;
+    std::optional<int32_t> openGopEn;
     bool enableROIByNb = false;
     std::optional<int32_t> maxInputBufferCount;
     std::optional<int32_t> insertXpsBeforeIdr;
 
     // decoder only
     bool decThenEnc = false;
+    std::optional<int32_t> decModeI = 0;
     VideoRotation rotation = VIDEO_ROTATION_0;
     int flushCnt = 0;
     std::optional<uint32_t> scaleMode;
+    std::optional<int32_t> mvUpload = 0;
 
     // associate with frame number
     std::map<uint32_t, SetParameterParams> setParameterParamsMap;

@@ -22,6 +22,8 @@
 #include "codecbase.h"
 #include "nocopyable.h"
 
+#include <mutex>
+
 namespace OHOS {
 namespace MediaAVCodec {
 class AudioCodecAdapter : public CodecBase, public NoCopyable {
@@ -34,7 +36,7 @@ public:
 
     int32_t Configure(const Format &format) override;
 
-    int32_t Start() override;
+    int32_t Start(uint32_t *lackSize = nullptr) override;
 
     int32_t Stop() override;
 
@@ -62,11 +64,11 @@ private:
     std::shared_ptr<AVCodecCallback> callback_;
     std::shared_ptr<AudioBaseCodec> audioCodec;
     std::shared_ptr<AudioCodecWorker> worker_;
+    mutable std::mutex mtx_;
 
 private:
     int32_t doFlush();
     int32_t doStart();
-    int32_t doStop();
     int32_t doResume();
     int32_t doRelease();
     int32_t doInit();

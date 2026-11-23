@@ -36,6 +36,7 @@ ohos_shared_library("av_codec_service_utils") {
   sources = [
     "surface_tools.cpp",
     "task_thread.cpp",
+    "thread_utils.cpp",
   ]
 
   cflags = [

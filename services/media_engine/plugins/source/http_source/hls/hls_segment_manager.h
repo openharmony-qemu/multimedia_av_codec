@@ -89,6 +89,7 @@ public:
     bool SeekToTime(int64_t seekTime, SeekMode mode);
     void Clone(const std::shared_ptr<HlsSegmentManager> &other);
     void SetMasterReadyCallback(std::function<void(bool, bool)> cb);
+    void SetStreamInfoReadyCallback(std::function<void()> cb);
     HlsSegmentType GetSegType(uint32_t streamId);
 
     size_t GetContentLength() const;
@@ -108,8 +109,10 @@ public:
     void SetReadBlockingFlag(bool isReadBlockingAllowed);
     void SeekToTs(uint64_t seekTime, SeekMode mode);
     void PutRequestIntoDownloader(const PlayInfo& playInfo);
-    int64_t RequestNewTs(uint64_t seekTime, SeekMode mode, double totalDuration,
-        double hstTime, const PlayInfo& item);
+    int64_t RequestNewTs(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
+        const PlayInfo& item, bool isLast);
+    bool AdjustSeekStartPos(uint64_t seekTime, SeekMode mode, uint64_t totalDuration,
+        bool isLast, PlayInfo& playInfo);
     void UpdateDownloadFinished(const std::string &url, const std::string& location);
     void NotifyBitrateChange(uint32_t bitRate);
     bool IsCurrentTsFinished();
@@ -201,7 +204,7 @@ private:
     void ResetPlaylistCapacity(size_t size);
     void PlaylistBackup(const PlayInfo& fragment);
     void HandleCachedDuration();
-    void CalculateBitRate(size_t fragmentSize, double duration);
+    void CalculateBitRate(size_t fragmentSize, uint64_t duration);
     double CalculateCurrentDownloadSpeed();
     void HandleFfmpegReadback(uint64_t ffmpegOffset);
     void SeekToTsForRead(uint32_t currentTsIndex);
@@ -254,6 +257,8 @@ private:
     DataSaveFunc dataSave_;
     StatusCallbackFunc statusCallback_;
     std::function<void(bool, bool)> masterReadyCallback_;
+    std::function<void()> streamInfoReadyCallback_;
+    bool isStreamInfoReported_ {false};
     std::shared_ptr<PlayListDownloader> playlistDownloader_;
 
     std::shared_ptr<BlockingQueue<PlayInfo>> playList_;

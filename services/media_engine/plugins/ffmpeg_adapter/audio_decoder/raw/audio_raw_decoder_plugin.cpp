@@ -155,6 +155,7 @@ Status AudioRawDecoderPlugin::Prepare()
 
 Status AudioRawDecoderPlugin::Reset()
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (inputBuffer_.size() > 0) {
         inputBuffer_.clear();
     }
@@ -163,6 +164,7 @@ Status AudioRawDecoderPlugin::Reset()
 
 Status AudioRawDecoderPlugin::Flush()
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (inputBuffer_.size() > 0) {
         inputBuffer_.clear();
     }
@@ -171,12 +173,14 @@ Status AudioRawDecoderPlugin::Flush()
 
 Status AudioRawDecoderPlugin::Start()
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     eosFlag_ = false;
     return Status::OK;
 }
 
 Status AudioRawDecoderPlugin::Stop()
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (inputBuffer_.size() > 0) {
         inputBuffer_.clear();
     }
@@ -185,6 +189,7 @@ Status AudioRawDecoderPlugin::Stop()
 
 Status AudioRawDecoderPlugin::Release()
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (inputBuffer_.size() > 0) {
         inputBuffer_.clear();
     }
@@ -193,6 +198,7 @@ Status AudioRawDecoderPlugin::Release()
 
 Status AudioRawDecoderPlugin::SetParameter(const std::shared_ptr<Meta> &parameter)
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     Status ret = GetMetaData(parameter);
     if (ret != Status::OK) {
         AVCODEC_LOGE("Raw GetMetaData Fail");
@@ -289,6 +295,7 @@ int32_t AudioRawDecoderPlugin::GetFormatBytes(AudioSampleFormat format)
 
 Status AudioRawDecoderPlugin::GetParameter(std::shared_ptr<Meta> &parameter)
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (format_ == nullptr) {
         AVCODEC_LOGW("format is not initialize");
         return Status::OK;
@@ -571,6 +578,7 @@ Status AudioRawDecoderPlugin::ConvertSampleFormat(const uint8_t *ptr, int32_t &s
 
 Status AudioRawDecoderPlugin::QueueInputBuffer(const std::shared_ptr<AVBuffer> &inputBuffer)
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (inputBuffer->flag_ == BUFFER_FLAG_EOS) {
         eosFlag_ = true;
         pts_ = inputBuffer->pts_;
@@ -625,6 +633,7 @@ Status AudioRawDecoderPlugin::QueueInputBuffer(const std::shared_ptr<AVBuffer> &
 
 Status AudioRawDecoderPlugin::QueueOutputBuffer(std::shared_ptr<AVBuffer> &outputBuffer)
 {
+    std::lock_guard<std::mutex> lock(avMutex_);
     if (eosFlag_) {
         outputBuffer->flag_ = BUFFER_FLAG_EOS;
         outputBuffer->memory_->SetSize(0);

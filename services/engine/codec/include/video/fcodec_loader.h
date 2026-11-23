@@ -15,9 +15,10 @@
 
 #ifndef FCODEC_LOADER_H
 #define FCODEC_LOADER_H
-#include "video_codec_loader.h"
 #include "codecbase.h"
 #include "codeclistbase.h"
+#include "video_codec_loader.h"
+
 namespace OHOS {
 namespace MediaAVCodec {
 class FCodecLoader : public VideoCodecLoader {
@@ -31,7 +32,6 @@ private:
     void CloseLibrary();
     static FCodecLoader &GetInstance();
 
-    std::mutex mutex_;
     int32_t fcodecCount_ = 0;
 };
 } // namespace MediaAVCodec

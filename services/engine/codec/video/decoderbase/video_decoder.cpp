@@ -76,7 +76,8 @@ int32_t VideoDecoder::Init(Meta &callerInfo)
 #ifdef BUILD_ENG_VERSION
 void VideoDecoder::OpenDumpFile()
 {
-    std::string dumpModeStr = OHOS::system::GetParameter("decoder.dump", "0");
+    std::string dumpModeStr = OHOS::system::GetParameter("decoder.dump", "00");
+    CHECK_AND_RETURN_LOG(dumpModeStr.length() == DEFAULT_MIN_BUFFER_CNT, "dumpModeStr length isValid");
     AVCODEC_LOGI("dumpModeStr %{public}s", dumpModeStr.c_str());
 
     char fileName[PATH_MAX_LEN] = {0};
@@ -91,7 +92,6 @@ void VideoDecoder::OpenDumpFile()
             }
         }
     }
-    CHECK_AND_RETURN_LOG(dumpModeStr.length() == DEFAULT_MIN_BUFFER_CNT, "dumpModeStr length isValid");
     if (dumpModeStr[1] == '1') {
         int ret = sprintf_s(fileName, sizeof(fileName), "%s/output_%p.yuv", DUMP_PATH, this);
         if (ret > 0) {
@@ -172,8 +172,9 @@ bool VideoDecoder::IsActive() const
     return state_ == State::RUNNING || state_ == State::FLUSHED || state_ == State::EOS;
 }
 
-int32_t VideoDecoder::Start()
+int32_t VideoDecoder::Start(uint32_t *lackSize)
 {
+    (void)lackSize;
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(callback_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Start codec failed: callback is null");
     CHECK_AND_RETURN_RET_LOG((state_ == State::CONFIGURED || state_ == State::FLUSHED), AVCS_ERR_INVALID_STATE,
@@ -271,6 +272,66 @@ int32_t VideoDecoder::Configure(const Format &format)
     return AVCS_ERR_OK;
 }
 
+int32_t VideoDecoder::SetInputBuffers(const std::map<uint32_t, std::shared_ptr<AVBuffer>> &buffers)
+{
+    AVCODEC_SYNC_TRACE;
+    CHECK_AND_RETURN_RET_LOG((state_ == State::CONFIGURED), AVCS_ERR_INVALID_STATE,
+        "SetInputBuffers failed: only allowed between Configure and Start, state: %{public}d",
+        static_cast<int32_t>(state_.load()));
+    CHECK_AND_RETURN_RET_LOG(buffers.size() > 0, AVCS_ERR_INVALID_VAL, "SetInputBuffers failed: buffers is empty!");
+    uint32_t externalIdxCount = 0;
+    for (auto &[index, buffer] : buffers) {
+        CHECK_AND_RETURN_RET_LOG(buffer != nullptr && buffer->memory_ != nullptr && buffer->memory_->GetAddr() !=
+            nullptr, AVCS_ERR_INVALID_VAL, "SetInputBuffers failed: index %{public}u buffer is null!", index);
+        CHECK_AND_RETURN_RET_LOG(buffer->memory_->GetOffset() == 0, AVCS_ERR_INVALID_VAL,
+            "SetInputBuffers failed: index %{public}u buffer offset is not 0!", index);
+        // 未必从0、1、2、3顺次递增，无需 buffer 索引检查
+        externalIdxCount++;
+    }
+
+    CHECK_AND_RETURN_RET_LOG(externalIdxCount >= DEFAULT_MIN_BUFFER_CNT && externalIdxCount <= DEFAULT_MAX_BUFFER_CNT,
+        AVCS_ERR_INVALID_VAL, "SetInputBuffers failed: the valid buffer's num %{public}u!", externalIdxCount);
+    format_.PutIntValue(MediaDescriptionKey::MD_KEY_MAX_INPUT_BUFFER_COUNT, externalIdxCount);
+    if (!externalInputBuffers_.empty()) {
+        AVCODEC_LOGW("SetInputBuffers called again, override previous buffers.");
+    }
+
+    externalInputBuffers_ = buffers;
+    hasPendingTakeover_ = true;
+    AVCODEC_LOGI("Num %{public}u SetInputBuffers success, takeover %{public}zu external input buffers",
+        decInstanceID_, buffers.size());
+    return AVCS_ERR_OK;
+}
+
+uint32_t VideoDecoder::GetExternalInputIndex(uint32_t slot) const
+{
+    if (inputSlotToIndex_.empty()) {
+        return slot;
+    }
+    auto it = inputSlotToIndex_.find(slot);
+    return it == inputSlotToIndex_.end() ? slot : it->second;
+}
+
+bool VideoDecoder::GetInternalInputSlot(uint32_t index, uint32_t &slot) const
+{
+    if (inputIndexToSlot_.empty()) {
+        slot = index;
+        return true;
+    }
+    auto it = inputIndexToSlot_.find(index);
+    if (it == inputIndexToSlot_.end()) {
+        return false;
+    }
+    slot = it->second;
+    return true;
+}
+
+void VideoDecoder::ClearInputIndexMap()
+{
+    inputIndexToSlot_.clear();
+    inputSlotToIndex_.clear();
+}
+
 void VideoDecoder::InitBuffers()
 {
     inputAvailQue_->SetActive(true);
@@ -280,12 +341,19 @@ void VideoDecoder::InitBuffers()
         requestSurfaceBufferQue_->SetActive(true);
     }
     CHECK_AND_RETURN_LOG(buffers_[INDEX_INPUT].size() > 0, "Input buffers is null!");
-    if (buffers_[INDEX_INPUT].size() > 0) {
+    if (!externalInputBuffers_.empty() && hasPendingTakeover_) {
+        // 接管首 Start：业务侧已持有硬解回调的输入 buffer （含首块 XPS 数据），软解不再重复上报;
+        // 业务 QueueInputBuffer 入队后才进入解码， SendFrame 解码完成后按原 index/buffer 归还。
+        hasPendingTakeover_ = false;
+        AVCODEC_LOGI("Num %{public}u takeover mode: %{public}zu external input buffers kept by user, skip re-delivery",
+            decInstanceID_, buffers_[INDEX_INPUT].size());
+    } else { // 正常路径
         for (uint32_t i = 0; i < buffers_[INDEX_INPUT].size(); i++) {
+            uint32_t externalIndex = GetExternalInputIndex(i);
             buffers_[INDEX_INPUT][i]->owner_ = Owner::OWNED_BY_USER;
-            callback_->OnInputBufferAvailable(i, buffers_[INDEX_INPUT][i]->avBuffer);
+            callback_->OnInputBufferAvailable(externalIndex, buffers_[INDEX_INPUT][i]->avBuffer);
             AVCODEC_LOGI("%{public}s OnInputBufferAvailable frame index = %{public}u, owner = %{public}d",
-                         decName_.c_str(), i, buffers_[INDEX_INPUT][i]->owner_.load());
+                         decName_.c_str(), externalIndex, buffers_[INDEX_INPUT][i]->owner_.load());
         }
     }
     CHECK_AND_RETURN_LOG(buffers_[INDEX_OUTPUT].size() > 0, "Output buffers is null!");
@@ -297,12 +365,19 @@ void VideoDecoder::InitBuffers()
         }
         return;
     }
+
+    // 排空-重建-去重
     std::lock_guard<std::mutex> sLock(surfaceMutex_);
+    codecAvailQue_->Clear();
     for (uint32_t i = 0u; i < buffers_[INDEX_OUTPUT].size(); i++) {
-        if (buffers_[INDEX_OUTPUT][i]->owner_ != Owner::OWNED_BY_SURFACE) {
-            buffers_[INDEX_OUTPUT][i]->owner_ = Owner::OWNED_BY_CODEC;
-            codecAvailQue_->Push(i);
+        std::shared_ptr<CodecBuffer> &buf = buffers_[INDEX_OUTPUT][i];
+        // 避免把显示管线中的 buffer 交给解码器
+        if (buf->owner_ == Owner::OWNED_BY_SURFACE ||
+            (buf->sMemory != nullptr && buf->sMemory->owner == Owner::OWNED_BY_SURFACE)) {
+            continue;
         }
+        buf->owner_ = Owner::OWNED_BY_CODEC;
+        codecAvailQue_->Push(i);
     }
 }
 
@@ -324,6 +399,10 @@ void VideoDecoder::ResetData()
 
 void VideoDecoder::ResetBuffers()
 {
+    size_t dropedInputs = inputAvailQue_->Size();
+    if (dropedInputs > 0) {
+        AVCODEC_LOGI("Num %{public}u Drop %{public}zu input buffers", decInstanceID_, dropedInputs);
+    }
     inputAvailQue_->Clear();
     codecAvailQue_->Clear();
     ResetData();
@@ -420,6 +499,9 @@ void VideoDecoder::ReleaseResource()
         std::lock_guard<std::mutex> sLock(surfaceMutex_);
         sInfo_.surface = nullptr;
     }
+    externalInputBuffers_.clear();
+    hasPendingTakeover_ = false;
+    ClearInputIndexMap();
     format_ = Format();
     DeleteDecoder();
 }
@@ -464,6 +546,32 @@ void VideoDecoder::CalculateBufferSize()
 
 int32_t VideoDecoder::AllocateInputBuffer(int32_t bufferCnt, int32_t inBufferSize)
 {
+    if (!externalInputBuffers_.empty()) {
+        // 接管模式：注册相同的索引/缓冲区，所有权归用户所有，不进行重新分配。业务 index(map key) 范围不确定，内部按 map
+        // 升序分配 slot 0~n-1 并建立双向映射；保证下发/入队/归还全程使用业务 index，且 index->buffer->memory地址绑定不变
+        buffers_[INDEX_INPUT].clear();
+        ClearInputIndexMap();
+        uint32_t slot = 0;
+        for (auto &[index, avBuffer] : externalInputBuffers_) {
+            std::shared_ptr<CodecBuffer> buf = std::make_shared<CodecBuffer>();
+            if (buf == nullptr) {
+                AVCODEC_LOGE("Create input codec buffer failed, index=%{public}u", index);
+                buffers_[INDEX_INPUT].clear();
+                ClearInputIndexMap();
+                return AVCS_ERR_NO_MEMORY;
+            }
+            buf->avBuffer = avBuffer;
+            buf->owner_ = Owner::OWNED_BY_USER;
+            buffers_[INDEX_INPUT].emplace_back(buf);
+            inputIndexToSlot_[index] = slot;
+            inputSlotToIndex_[slot] = index;
+            AVCODEC_LOGI("Takeover ext input buffer success: index=%{public}u, slot=%{public}u, addr=%{public}p, size="
+                "%{public}d", index, slot, avBuffer->memory_->GetAddr(), avBuffer->memory_->GetCapacity());
+            slot++;
+        }
+        return AVCS_ERR_OK;
+    }
+
     int32_t valBufferCnt = 0;
     for (int32_t i = 0; i < bufferCnt; i++) {
         std::shared_ptr<CodecBuffer> buf = std::make_shared<CodecBuffer>();
@@ -834,6 +942,7 @@ void VideoDecoder::ReleaseBuffers()
 
     inputAvailQue_->Clear();
     buffers_[INDEX_INPUT].clear();
+    ClearInputIndexMap();
     inputBufferCnt_ = 0;
 
     std::unique_lock<std::mutex> oLock(outputMutex_);
@@ -873,27 +982,25 @@ int32_t VideoDecoder::QueueInputBuffer(uint32_t index)
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(state_ == State::RUNNING, AVCS_ERR_INVALID_STATE,
                              "Queue input buffer failed: not in Running state");
-    CHECK_AND_RETURN_RET_LOG(index < buffers_[INDEX_INPUT].size(), AVCS_ERR_INVALID_VAL,
-                             "Queue input buffer failed with bad index, index=%{public}u, buffer_size=%{public}zu",
-                             index, buffers_[INDEX_INPUT].size());
-    std::shared_ptr<CodecBuffer> inputBuffer = buffers_[INDEX_INPUT][index];
+    uint32_t slot = 0;
+    CHECK_AND_RETURN_RET_LOG(GetInternalInputSlot(index, slot) && slot < buffers_[INDEX_INPUT].size(),
+        AVCS_ERR_INVALID_VAL, "Queue input buffer failed with bad index, index=%{public}u, buffer_size=%{public}zu",
+        index, buffers_[INDEX_INPUT].size());
+    std::shared_ptr<CodecBuffer> inputBuffer = buffers_[INDEX_INPUT][slot];
     CHECK_AND_RETURN_RET_LOG(inputBuffer->owner_ == Owner::OWNED_BY_USER, AVCS_ERR_INVALID_OPERATION,
                              "Queue input buffer failed: buffer with index=%{public}u is not available", index);
 
     inputBuffer->owner_ = Owner::OWNED_BY_CODEC;
-    inputAvailQue_->Push(index);
+    inputAvailQue_->Push(slot);
     return AVCS_ERR_OK;
 }
 
 int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameBuffer)
 {
+    pendingWrittenFrame_ = {};
     VideoPixelFormat targetPixelFmt = outputPixelFmt_;
-    AVPixelFormat ffmpegFormat;
-    if (bitDepth_ == BITS_PER_PIXEL_COMPONENT_10) {
-        ffmpegFormat = AVPixelFormat::AV_PIX_FMT_P010LE;
-    } else {
-        ffmpegFormat = ConvertPixelFormatToFFmpeg(targetPixelFmt);
-    }
+    auto ffmpegFormat = (bitDepth_ == BITS_PER_PIXEL_COMPONENT_10) ? AVPixelFormat::AV_PIX_FMT_P010LE :
+                                                                     ConvertPixelFormatToFFmpeg(targetPixelFmt);
     // yuv420 -> nv12 or nv21
     std::lock_guard<std::mutex> convertLock(convertDataMutex_);
     int32_t ret = ConvertVideoFrame(&scale_, cachedFrame_, scaleData_, scaleLineSize_, ffmpegFormat);
@@ -926,6 +1033,9 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
     if (sInfo_.surface) {
         surfaceInfo.surfaceFence = frameBuffer->sMemory->GetFence();
         ret = WriteSurfaceData(bufferMemory, surfaceInfo, bufferFormat);
+        if (ret == AVCS_ERR_OK && bufferMemory->GetSize() > 0) {
+            pendingWrittenFrame_ = {surfaceBuffer, cachedFrame_->pts};
+        }
     } else {
         ret = WriteBufferData(bufferMemory, scaleData_, scaleLineSize_, bufferFormat);
     }
@@ -941,12 +1051,21 @@ int32_t VideoDecoder::FillFrameBuffer(const std::shared_ptr<CodecBuffer> &frameB
 
 void VideoDecoder::FramePostProcess(const std::shared_ptr<CodecBuffer> &frameBuffer, uint32_t index, int32_t status)
 {
+    const auto writtenFrame = pendingWrittenFrame_;
+    pendingWrittenFrame_ = {};
     if (status == AVCS_ERR_OK) {
         codecAvailQue_->Pop();
         frameBuffer->owner_ = Owner::OWNED_BY_USER;
         if (sInfo_.surface) {
             outAVBuffer4Surface_[index]->pts_ = frameBuffer->avBuffer->pts_;
             outAVBuffer4Surface_[index]->flag_ = frameBuffer->avBuffer->flag_;
+            outAVBuffer4Surface_[index]->memory_.reset();
+            if ((outAVBuffer4Surface_[index]->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0 &&
+                writtenFrame.surface != nullptr) {
+                outAVBuffer4Surface_[index]->pts_ = writtenFrame.pts;
+                auto wrapper = AVBuffer::CreateAVBuffer(writtenFrame.surface);
+                outAVBuffer4Surface_[index]->memory_ = wrapper != nullptr ? wrapper->memory_ : nullptr;
+            }
         }
         callback_->OnOutputBufferAvailable(index, sInfo_.surface ?
             outAVBuffer4Surface_[index] : frameBuffer->avBuffer);

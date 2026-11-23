@@ -28,6 +28,7 @@ const char *HCODEC_GETCAPS_FUNC_NAME = "GetHCodecCapabilityList";
 std::shared_ptr<CodecBase> HCodecLoader::CreateByName(const std::string &name)
 {
     HCodecLoader &loader = GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, nullptr, "Create codec by name failed: init error");
     return loader.Create(name);
 }
@@ -35,8 +36,23 @@ std::shared_ptr<CodecBase> HCodecLoader::CreateByName(const std::string &name)
 int32_t HCodecLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
 {
     HCodecLoader &loader = GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "Get capability failed: init error");
     return loader.GetCaps(caps);
+}
+
+int32_t HCodecLoader::QueryIfDecoderSupportThisXPS(const std::string &mime, const std::shared_ptr<Media::AVBuffer> &xps,
+                                                   bool &isSupport)
+{
+    HCodecLoader &loader = GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
+    CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "loader init error");
+    if (loader.queryFunc_ == nullptr) {
+        loader.queryFunc_ =
+            reinterpret_cast<QueryFuncType>(dlsym(loader.codecHandle_.get(), "QueryIfDecoderSupportThisXPS"));
+    }
+    CHECK_AND_RETURN_RET_LOG(loader.queryFunc_ != nullptr, AVCS_ERR_UNKNOWN, "dlsym failed");
+    return loader.queryFunc_(mime, xps, isSupport);
 }
 
 HCodecLoader::HCodecLoader() : VideoCodecLoader(HCODEC_LIB_PATH, HCODEC_CREATE_FUNC_NAME, HCODEC_GETCAPS_FUNC_NAME) {}

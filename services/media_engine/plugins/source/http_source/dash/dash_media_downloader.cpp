@@ -25,10 +25,12 @@ namespace Media {
 namespace Plugins {
 namespace HttpPlugin {
 
-constexpr double BUFFER_LOW_LIMIT  = 0.3;
+constexpr double BUFFER_LOW_LIMIT = 0.3;
 constexpr double BYTE_TO_BIT = 8.0;
 constexpr size_t RETRY_TIMES = 15000;
 constexpr unsigned int SLEEP_TIME = 1;
+constexpr int64_t INVALID_SEGMENT_SEQ = -1;
+constexpr int32_t INVALID_STREAM_ID = -1;
 
 DashMediaDownloader::DashMediaDownloader(std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader)
 {
@@ -62,11 +64,6 @@ void DashMediaDownloader::Init()
 bool DashMediaDownloader::Open(const std::string& url, const std::map<std::string, std::string>& httpHeader)
 {
     mpdDownloader_->Open(url);
-    if (reportInfo_ != nullptr) {
-        std::vector<StreamInfo> streams;
-        GetStreamInfo(streams);
-        reportInfo_->videoStreamCnt_ = streams.size();
-    }
     return true;
 }
 
@@ -111,13 +108,13 @@ void DashMediaDownloader::Resume()
 Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo)
 {
     FALSE_RETURN_V(buff != nullptr, Status::END_OF_STREAM);
+    if (downloadErrorState_) {
+        return HandleDownloadError();
+    }
+
     if (segmentDownloaders_.Empty()) {
         MEDIA_LOG_W("dash read, segmentDownloaders size is 0");
         return Status::END_OF_STREAM;
-    }
-
-    if (downloadErrorState_) {
-        return HandleDownloadError();
     }
 
     std::shared_ptr<DashSegmentDownloader> segmentDownloader = GetSegmentDownloader(readDataInfo.streamId_);
@@ -149,7 +146,11 @@ Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo
         return Status::END_OF_STREAM;
     } else if (ret == DASH_READ_AGAIN) {
         return Status::ERROR_AGAIN;
-    } else if (ret == DASH_READ_FAILED || ret == DASH_READ_INTERRUPT) {
+    } else if (ret == DASH_READ_FAILED) {
+        MEDIA_LOG_E("Read::streamId " PUBLIC_LOG_D32 " read failed, set download error state", readDataInfo.streamId_);
+        SetDownloadErrorState();
+        return Status::ERROR_UNKNOWN;
+    } else if (ret == DASH_READ_INTERRUPT) {
         return Status::END_OF_STREAM;
     }
     return Status::OK;
@@ -157,11 +158,32 @@ Status DashMediaDownloader::Read(unsigned char* buff, ReadDataInfo& readDataInfo
 
 Status DashMediaDownloader::HandleDownloadError()
 {
+    if (!downloadErrorHandled_.exchange(true)) {
+        auto callback = callback_.lock();
+        if (callback) {
+            MEDIA_LOG_I("Read Client Error, OnEvent");
+            callback->OnEvent({PluginEventType::CLIENT_ERROR, {NetworkClientErrorCode::ERROR_TIME_OUT},
+                "errorMessage: Dash read error due to request failed"});
+        }
+        segmentDownloaders_.Foreach([](const std::shared_ptr<DashSegmentDownloader> &segDownloader) {
+            if (segDownloader == nullptr) {
+                return;
+            }
+            segDownloader->Close(false, true);
+        });
+    }
+
+    return Status::ERROR_UNKNOWN;
+}
+
+void DashMediaDownloader::HandleParseFailed()
+{
+    MEDIA_LOG_E("Dash MPD parse failed, report error");
+    downloadErrorState_ = true;
     auto callback = callback_.lock();
     if (callback) {
-        MEDIA_LOG_I("Read Client Error, OnEvent");
-        callback->OnEvent({PluginEventType::CLIENT_ERROR, {NetworkClientErrorCode::ERROR_TIME_OUT},
-            "errorMessage: Dash read error due to request failed"});
+        callback->OnEvent({PluginEventType::CLIENT_ERROR, {NetworkClientErrorCode::ERROR_NOT_RETRY},
+            "errorMessage:Dash MPD parse failed due to invalid data"});
     }
     segmentDownloaders_.Foreach([](const std::shared_ptr<DashSegmentDownloader> &segDownloader) {
         if (segDownloader == nullptr) {
@@ -169,7 +191,6 @@ Status DashMediaDownloader::HandleDownloadError()
         }
         segDownloader->Close(false, true);
     });
-    return Status::ERROR_AGAIN;
 }
 
 std::shared_ptr<DashSegmentDownloader> DashMediaDownloader::GetSegmentDownloader(int32_t streamId)
@@ -218,7 +239,7 @@ void DashMediaDownloader::UpdateDownloadFinished(int streamId)
     std::shared_ptr<DashSegment> seg;
     DashMpdGetRet getRet = mpdDownloader_->GetNextSegmentByStreamId(streamId, seg);
     MEDIA_LOG_I("GetNextSegmentByStreamId " PUBLIC_LOG_D32 ", ret=" PUBLIC_LOG_D32, streamId, getRet);
-    if (seg != nullptr) {
+    if (FindNextDownloadableSegment(segmentDownloader, streamId, seg, getRet)) {
         segmentDownloader->Open(seg);
     } else if (getRet == DASH_MPD_GET_FINISH) {
         segmentDownloader->SetAllSegmentFinished();
@@ -353,17 +374,13 @@ Status DashMediaDownloader::SelectStream(int32_t streamId)
 
 void DashMediaDownloader::SeekToTs(int64_t seekTime)
 {
-    int64_t seekTimeMs;
     std::lock_guard<std::mutex> lock(parseSidxMutex_);
     {
         if (seekTime < 0 || seekTime > mpdDownloader_->GetDuration()) {
             return;
         }
-        seekTimeMs = seekTime / MS_2_NS;
-        if (preparedAction_.seekPosition_ != -1 ||
-            bitrateParam_.waitSidxFinish_ ||
-            trackParam_.waitSidxFinish_) {
-            preparedAction_.seekPosition_ = seekTimeMs;
+        if (preparedAction_.seekPosition_ != -1 || bitrateParam_.waitSidxFinish_ || trackParam_.waitSidxFinish_) {
+            preparedAction_.seekPosition_ = seekTime;
             MEDIA_LOG_I("SeekToTs:" PUBLIC_LOG_D64 ", wait sidx finish, bitrate:" PUBLIC_LOG_U32 ", type:"
                 PUBLIC_LOG_D32, preparedAction_.seekPosition_, bitrateParam_.bitrate_, (int) bitrateParam_.type_);
 
@@ -378,8 +395,8 @@ void DashMediaDownloader::SeekToTs(int64_t seekTime)
             return;
         }
     }
-    
-    SeekInternal(seekTimeMs);
+
+    SeekInternal(seekTime);
 }
 
 void DashMediaDownloader::SetIsTriggerAutoMode(bool isAuto)
@@ -426,6 +443,9 @@ void DashMediaDownloader::OnMpdInfoUpdate(DashMpdEvent mpdEvent)
         case DASH_MPD_EVENT_PARSE_OK:
             ReceiveMpdParseOkEvent();
             break;
+        case DASH_MPD_EVENT_PARSE_FAILED:
+            HandleParseFailed();
+            break;
         default:
             break;
     }
@@ -436,6 +456,9 @@ void DashMediaDownloader::ReceiveMpdStreamInitEvent()
     MEDIA_LOG_I("Dash ReceiveMpdStreamInitEvent");
     std::vector<StreamInfo> streams;
     mpdDownloader_->GetStreamInfo(streams);
+    if (reportInfo_ != nullptr) {
+        reportInfo_->videoStreamCnt_ = streams.size();
+    }
     std::shared_ptr<DashStreamDescription> streamDesc = nullptr;
     for (unsigned int index = 0; index < streams.size(); index++) {
         streamDesc = mpdDownloader_->GetStreamByStreamId(streams[index].streamId);
@@ -532,7 +555,7 @@ void DashMediaDownloader::VideoSegmentDownloadFinished(int streamId)
         if (bitrateParam_.type_ != DASH_MPD_SWITCH_TYPE_NONE) {
             // no need to auto switch
             if (bitrateParam_.waitSegmentFinish_) {
-                bitrateParam_.waitSegmentFinish_  = false;
+                bitrateParam_.waitSegmentFinish_ = false;
             } else {
                 MEDIA_LOG_I("old segment download finish, should get next segment in select bitrate");
                 return;
@@ -613,11 +636,44 @@ void DashMediaDownloader::GetSegmentToDownload(int downloadStreamId, bool stream
         }
     }
     
-    if (segment != nullptr) {
+    if (FindNextDownloadableSegment(segmentDownloader, downloadStreamId, segment, ret)) {
         segmentDownloader->Open(segment);
     } else if (ret == DASH_MPD_GET_FINISH) {
         segmentDownloader->SetAllSegmentFinished();
     }
+}
+
+bool DashMediaDownloader::FindNextDownloadableSegment(
+    const std::shared_ptr<DashSegmentDownloader> &segmentDownloader, int32_t downloadStreamId,
+    std::shared_ptr<DashSegment> &segment, DashMpdGetRet &ret)
+{
+    int64_t lastSkippedSeq = INVALID_SEGMENT_SEQ;
+    int32_t lastSkippedStreamId = INVALID_STREAM_ID;
+    while (segment != nullptr) {
+        if (segment->streamId_ == lastSkippedStreamId && segment->numberSeq_ == lastSkippedSeq) {
+            // cursor did not advance, stop instead of re-downloading the same cached segment
+            segment = nullptr;
+            return false;
+        }
+        DashSegmentCacheState cacheState =
+            segmentDownloader->GetSegmentCacheState(segment->streamId_, segment->numberSeq_);
+        if (cacheState == DASH_SEGMENT_CACHED) {
+            MEDIA_LOG_I("skip cached segment, streamId: " PUBLIC_LOG_D32 ", seq: " PUBLIC_LOG_D64,
+                downloadStreamId, segment->numberSeq_);
+            lastSkippedStreamId = segment->streamId_;
+            lastSkippedSeq = segment->numberSeq_;
+            ret = mpdDownloader_->GetNextSegmentByStreamId(downloadStreamId, segment);
+            continue;
+        }
+        if (cacheState == DASH_SEGMENT_DOWNLOADING) {
+            // its own done-callback will drive the chain
+            MEDIA_LOG_I("segment downloading, streamId: " PUBLIC_LOG_D32 ", seq: " PUBLIC_LOG_D64,
+                downloadStreamId, segment->numberSeq_);
+            return false;
+        }
+        break;
+    }
+    return segment != nullptr;
 }
 
 void DashMediaDownloader::CleanVideoSegmentBuffer(bool &bufferCleanFlag, int64_t &remainLastNumberSeq)
@@ -813,8 +869,9 @@ bool DashMediaDownloader::IsSeekingInSwitch()
     return isSwitching;
 }
 
-void DashMediaDownloader::HandleSeekReady(int32_t streamType, int32_t streamId, int64_t seekTimeMs, int32_t isEos)
+void DashMediaDownloader::HandleSeekReady(int32_t streamType, int32_t streamId, int64_t seekTimeNs, int32_t isEos)
 {
+    int64_t seekTimeMs = seekTimeNs / static_cast<int64_t>(MS_2_NS);
     Format seekReadyInfo {};
     seekReadyInfo.PutIntValue("currentStreamType", streamType);
     seekReadyInfo.PutIntValue("currentStreamId", streamId);
@@ -829,45 +886,46 @@ void DashMediaDownloader::HandleSeekReady(int32_t streamType, int32_t streamId, 
     }
 }
 
-int64_t DashMediaDownloader::GetVideoSeekTime(int64_t seekTimeMs)
+int64_t DashMediaDownloader::GetVideoSeekTime(int64_t seekTimeNs)
 {
     auto videoSegmentDownloader = GetSegmentDownloaderByType(MediaAVCodec::MediaType::MEDIA_TYPE_VID);
-    FALSE_RETURN_V_NOLOG(videoSegmentDownloader != nullptr, seekTimeMs);
+    FALSE_RETURN_V_NOLOG(videoSegmentDownloader != nullptr, seekTimeNs);
 
     std::shared_ptr<DashSegment> segment;
-    return mpdDownloader_->SeekToTs(videoSegmentDownloader->GetStreamId(), seekTimeMs, segment);
+    return mpdDownloader_->SeekToTs(videoSegmentDownloader->GetStreamId(), seekTimeNs, segment);
 }
 
 void DashMediaDownloader::SeekToSegment(const std::shared_ptr<DashSegmentDownloader> &segDownloader,
-    int64_t seekTimeMs, bool isSwitching)
+    int64_t seekTimeNs, bool isSwitching)
 {
     if (segDownloader == nullptr) {
         return;
     }
     std::shared_ptr<DashSegment> segment;
     int32_t streamId = static_cast<int32_t>(segDownloader->GetStreamId());
-    mpdDownloader_->SeekToTs(segDownloader->GetStreamId(), seekTimeMs, segment);
+    mpdDownloader_->SeekToTs(segDownloader->GetStreamId(), seekTimeNs, segment);
     if (segment == nullptr) {
         MEDIA_LOG_I("Dash SeekToTs end streamId " PUBLIC_LOG_D32 ", type " PUBLIC_LOG_D32,
             segDownloader->GetStreamId(), segDownloader->GetStreamType());
         int64_t remainLastNumberSeq = -1;
         segDownloader->CleanSegmentBuffer(true, remainLastNumberSeq);
         segDownloader->SetAllSegmentFinished();
-        this->HandleSeekReady(static_cast<int32_t>(segDownloader->GetStreamType()), streamId, seekTimeMs, 1);
+        this->HandleSeekReady(static_cast<int32_t>(segDownloader->GetStreamType()), streamId, seekTimeNs, 1);
         return;
     }
 
     if (segDownloader->GetStreamType() == MediaAVCodec::MediaType::MEDIA_TYPE_VID &&
-        segDownloader->GetBufferSize() == 0 && seekTimeMs == 0) {
+        segDownloader->GetBufferSize() == 0 && seekTimeNs == 0) {
         segDownloader->NotifyInitSuccess();
     }
     MEDIA_LOG_D("Dash SeekToTs segment " PUBLIC_LOG_D64 ", duration:"
-        PUBLIC_LOG_U32, segment->numberSeq_, segment->duration_);
+        PUBLIC_LOG_U64, segment->numberSeq_, segment->duration_);
     std::shared_ptr<DashInitSegment> initSeg = mpdDownloader_->GetInitSegmentByStreamId(
         segDownloader->GetStreamId());
     if (!isSwitching && segDownloader->SeekToTime(segment, streamId)) {
         MEDIA_LOG_I("Dash SeekToTs of buffered streamId " PUBLIC_LOG_D32 ", type " PUBLIC_LOG_D32,
             segDownloader->GetStreamId(), segDownloader->GetStreamType());
+        mpdDownloader_->SetCurrentNumberSeqByStreamId(segDownloader->GetStreamId(), segment->numberSeq_);
         segDownloader->SetInitSegment(initSeg, true);
     } else {
         int64_t remainLastNumberSeq = -1;
@@ -876,10 +934,10 @@ void DashMediaDownloader::SeekToSegment(const std::shared_ptr<DashSegmentDownloa
         segDownloader->SetInitSegment(initSeg, true);
         segDownloader->Open(segment);
     }
-    this->HandleSeekReady(static_cast<int32_t>(segDownloader->GetStreamType()), streamId, seekTimeMs, 0);
+    this->HandleSeekReady(static_cast<int32_t>(segDownloader->GetStreamType()), streamId, seekTimeNs, 0);
 }
 
-void DashMediaDownloader::SeekInternal(int64_t seekTimeMs)
+void DashMediaDownloader::SeekInternal(int64_t seekTimeNs)
 {
     bool isSwitching = IsSeekingInSwitch();
 
@@ -889,16 +947,16 @@ void DashMediaDownloader::SeekInternal(int64_t seekTimeMs)
         pendingAudioSwitch_ = {};
     }
 
-    seekTimeMs = GetVideoSeekTime(seekTimeMs);
-    unsigned int tragetPeriodIndex = mpdDownloader_->GetPeriodIndexBySeekTime(seekTimeMs);
-    if (tragetPeriodIndex != currentPeriodIndex_.load()) {
+    seekTimeNs = GetVideoSeekTime(seekTimeNs);
+    uint32_t targetPeriodIndex = mpdDownloader_->GetPeriodIndexBySeekTime(seekTimeNs);
+    if (targetPeriodIndex != currentPeriodIndex_.load()) {
         MEDIA_LOG_I("SeekInternal: seek from period " PUBLIC_LOG_U32 " to period " PUBLIC_LOG_U32,
-            currentPeriodIndex_.load(), tragetPeriodIndex);
-        SwitchToPeriod(tragetPeriodIndex);
+            currentPeriodIndex_.load(), targetPeriodIndex);
+        SwitchToPeriod(targetPeriodIndex);
     }
-    segmentDownloaders_.ForeachSnapshot([this, seekTimeMs, isSwitching](
+    segmentDownloaders_.ForeachSnapshot([this, seekTimeNs, isSwitching](
         const std::shared_ptr<DashSegmentDownloader> &segDownloader) {
-        SeekToSegment(segDownloader, seekTimeMs, isSwitching);
+        SeekToSegment(segDownloader, seekTimeNs, isSwitching);
     });
 }
 
@@ -1204,8 +1262,8 @@ void DashMediaDownloader::ReportEventStreamMetadata()
             auto metaData = std::make_shared<MediaAVCodec::AVTimedMetaData>();
             metaData->id = event->id_;
             metaData->classify = event->classify_;
-            metaData->start = static_cast<int64_t>(event->start_);
-            metaData->duration = static_cast<int64_t>(event->duration_);
+            metaData->start = static_cast<int64_t>(event->start_ / MS_2_NS);
+            metaData->duration = static_cast<int64_t>(event->duration_ / MS_2_NS);
             metaData->contents = event->contents_;
 
             MEDIA_LOG_I("ReportEventStreamMetadata: id=" PUBLIC_LOG_S ", schemeIdUri=" PUBLIC_LOG_S

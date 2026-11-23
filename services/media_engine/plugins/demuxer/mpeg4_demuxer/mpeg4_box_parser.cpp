@@ -21,7 +21,7 @@
 #include <sstream>
 #include <iomanip>
 #include <limits>
-#include <regex>
+#include <numeric>
 #include <set>
 #include <array>
 #include "avc_parser_impl.h"
@@ -36,6 +36,19 @@
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = { LOG_CORE, LOG_DOMAIN_DEMUXER, "MPEG4BoxParser" };
+
+// Align with FFmpeg mov demuxer: metadata text values are stored with C-string
+// semantics (av_dict_set), so a value is terminated at the first '\0' instead of
+// keeping the NUL padding that MP4 writers append to udta string atoms.
+std::string TrimMetadataStringAtNul(const std::string& value)
+{
+    std::string result = value;
+    size_t nulPos = result.find('\0');
+    if (nulPos != std::string::npos) {
+        result.resize(nulPos);
+    }
+    return result;
+}
 }
 
 namespace OHOS {
@@ -47,6 +60,29 @@ constexpr uint64_t MIN_FLOAT_SIZE = 4;
 constexpr int32_t BYTE_TO_BITS = 8;
 constexpr int32_t CREATION_TIME_OFFSET = 4;
 constexpr int32_t CONVERT_SCALE = 1 << 16;
+// FFmpeg avformat_find_stream_info stops probing when read_size reaches the default
+// probesize (5000000, options_table.h); ffmpeg_demuxer keeps that default for MP4.
+constexpr int64_t FFMPEG_AAC_PROBE_SIZE = 5000000;
+// AV_TIME_BASE: mov_find_next_sample orders per-track sample dts in microseconds.
+constexpr int64_t FFMPEG_AV_TIME_BASE_US = 1000000;
+// mov_find_next_sample: samples whose dts differ by no more than 1 s are ordered by pos.
+constexpr int64_t FFMPEG_MOV_TIEBREAK_DIFF_US = 1000000;
+// FFmpeg avformat_find_stream_info default max_stream_analyze_duration (demux.c):
+// the probe breaks as soon as any stream's t = max(codec_info_duration,
+// nb_frames/avg_frame_rate) in microseconds reaches this limit.
+constexpr int64_t FFMPEG_MAX_STREAM_ANALYZE_DURATION_US = 5000000;
+// FFmpeg default fps_analyze_framecount; doubled when the track time base is coarser
+// than 1/2000 (av_q2d(st->time_base) > 0.0005).
+constexpr uint32_t FFMPEG_FPS_ANALYZE_FRAMECOUNT = 20;
+constexpr int32_t FFMPEG_COARSE_TIMEBASE_TIMESCALE = 2000;
+// demux.c doubles fps_analyze_framecount when the stream time base is coarser than 1/2000.
+constexpr uint32_t FFMPEG_COARSE_TIMEBASE_FPS_ANALYZE_MULTIPLIER = 2;
+// FFmpeg mov.c: r_frame_rate is set for one stts entry, or for two entries when the
+// second entry holds exactly one (trailing) sample.
+constexpr uint32_t PROBE_STTS_TRAILING_SAMPLE_ENTRY_COUNT = 2;
+// FFmpeg demux.c: when both duration terms are zero, the probe falls back to the
+// span between the first and last seen dts once this many frames were read.
+constexpr uint32_t FFMPEG_FPS_DTS_FALLBACK_FRAMES = 30;
 constexpr uint16_t DISPLAY_MATRIX_ROWS = 3;
 constexpr uint16_t DISPLAY_MATRIX_COLS = 3;
 constexpr uint32_t DISPLAY_MATRIX_SIZE = 36;
@@ -71,7 +107,13 @@ constexpr uint64_t MAX_DATA_SIZE = 256;
 constexpr uint64_t MIN_COLOR_SIZE = 4;
 constexpr uint64_t MIN_COLOR_PARAM_SIZE = 6;
 constexpr uint64_t MIN_MVHD_SIZE = 32;
-constexpr uint64_t SUPPORT_DATA_TYPE = 4;
+constexpr uint32_t METADATA_TYPE_RESERVED = 0;
+constexpr uint32_t METADATA_TYPE_UTF8 = 1;
+constexpr uint32_t METADATA_TYPE_UTF8_SORT = 4;
+constexpr uint32_t METADATA_TYPE_SIGNED_INT = 21;
+constexpr uint32_t METADATA_TYPE_UNSIGNED_INT = 22;
+constexpr uint32_t METADATA_TYPE_FLOAT = 23;
+constexpr uint32_t METADATA_TYPE_SIGNED_INT_ALT = 67;
 Status ConvertTimeScaleRound(int64_t multiplicand, int64_t multiplier, int64_t timeScale, int64_t* result);
 Status ConvertTimeScaleRoundToTimeBase(int64_t multiplicand, int64_t multiplier, int64_t timeScale, int64_t* result);
 Status ConvertTrackTimeToUs(int64_t trackTime, int64_t trackTimeScale, int64_t* result);
@@ -92,7 +134,7 @@ constexpr uint64_t MIN_TRADITIONAL_METADATA_SIZE = 4;
 constexpr uint64_t MIN_LOCI_SIZE = 20;
 constexpr uint64_t MIN_CLLI_SIZE = 4;
 constexpr uint64_t MIN_MDCV_SIZE = 24;
-constexpr uint64_t MIN_TENC_SIZE = 20;
+constexpr uint64_t MIN_TENC_SIZE = 23;
 constexpr uint64_t MIN_PSSH_SIZE = 20;
 constexpr uint64_t MIN_SENC_SIZE = 8;
 constexpr uint64_t MIN_SAIZ_SIZE = 8;
@@ -115,6 +157,7 @@ constexpr uint32_t TENC_V1_IS_PROTECTED_OFFSET = 5;
 constexpr uint32_t TENC_V1_PER_SAMPLE_IV_SIZE_OFFSET = 6;
 constexpr uint32_t TENC_V1_KID_OFFSET = 7;
 constexpr uint32_t TENC_PATTERN_BYTE_OFFSET = 5;
+constexpr uint32_t TENC_KID_SIZE = 16;
 constexpr uint32_t SUBSAMPLE_COUNT_SIZE = 2;
 constexpr uint32_t SUBSAMPLE_CLEAR_HEADER_LEN_SIZE = 2;
 constexpr uint32_t SUBSAMPLE_ENTRY_SIZE = 6;
@@ -165,11 +208,53 @@ constexpr size_t DURATION_OFFSET_V1 = 24;
 constexpr size_t DIRECT_META_PATH_SIZE = 2;  // moov/meta 直接结构的路径大小
 constexpr uint8_t AOT_SBR = 5;
 constexpr uint8_t AOT_PS = 29;
+// FFmpeg ff_mpeg4audio_get_config_gb (libavcodec/mpeg4audio.c) implicit-PS probe
+// widths for the W6132 draft MP3onMP4 check: !(show_bits(gb,3) & 0x03 && !(show_bits(gb,9) & 0x3F)).
+constexpr uint8_t AAC_PS_IMPLICIT_LEADING_BITS = 3;
+constexpr uint8_t AAC_PS_IMPLICIT_TRAILING_BITS = 9;
+constexpr uint8_t AOT_AAC_MAIN = 1;
 constexpr uint8_t AOT_AAC_LC = 2;
+constexpr uint8_t AOT_AAC_SSR = 3;
+constexpr uint8_t AOT_AAC_LTP = 4;
+constexpr uint32_t AAC_MONO_CHANNELS = 1;
 constexpr uint32_t AAC_STEREO_CHANNELS = 2;
+constexpr uint8_t AAC_ER_AAC_LC = 17;
 constexpr uint8_t AAC_ER_LD = 23;
 constexpr uint8_t AAC_ER_ELD = 39;
 constexpr uint32_t AAC_SBR_SAMPLE_RATE_MULTIPLIER = 2;
+constexpr uint32_t AAC_SHORT_FRAME_SAMPLES_PER_FRAME = 960;
+constexpr uint8_t AAC_BITS_PER_BYTE = 8;
+constexpr uint8_t AAC_GA_FRAME_LENGTH_FLAG_BITS = 1;
+constexpr uint8_t AAC_GA_DEPENDS_ON_CORE_CODER_BITS = 1;
+constexpr uint8_t AAC_GA_CORE_CODER_DELAY_BITS = 14;
+constexpr uint8_t AAC_GA_EXTENSION_FLAG_BITS = 1;
+constexpr uint8_t AAC_PCE_OBJECT_TYPE_BITS = 2;
+constexpr uint8_t AAC_PCE_SAMPLING_INDEX_BITS = 4;
+constexpr uint8_t AAC_PCE_ELEMENT_COUNT_BITS = 4;
+constexpr uint8_t AAC_PCE_LFE_COUNT_BITS = 2;
+constexpr uint8_t AAC_PCE_ASSOC_DATA_COUNT_BITS = 3;
+constexpr uint8_t AAC_PCE_MIXDOWN_PRESENT_BITS = 1;
+constexpr uint8_t AAC_PCE_MIXDOWN_TAG_BITS = 4;
+constexpr uint8_t AAC_PCE_MATRIX_MIXDOWN_BITS = 3;
+constexpr uint8_t AAC_PCE_ELEMENT_IS_CPE_BITS = 1;
+constexpr uint8_t AAC_PCE_ELEMENT_TAG_BITS = 4;
+constexpr uint8_t AAC_PCE_CC_ELEMENT_BITS = 5;
+constexpr uint8_t AAC_PCE_COMMENT_LENGTH_BITS = 8;
+// Dimensions of AAC_PCE_CHANNEL_MAP, mirroring FFmpeg ff_aac_channel_map[3][4][6]:
+// 3 layer rows (base/top/bottom), 4 positions (FRONT/SIDE/BACK/LFE), 6 channel
+// slots per position.
+constexpr size_t AAC_PCE_LAYER_COUNT = 3;
+constexpr size_t AAC_PCE_POSITION_COUNT = 4;
+constexpr size_t AAC_PCE_CHANNELS_PER_POSITION = 6;
+// Position center slot (index 5) used for the trailing single channel of an odd
+// BACK/SIDE count, mirroring FFmpeg assign_channels (libavcodec/aac/aacdec.c).
+constexpr size_t AAC_PCE_CENTER_CHANNEL_INDEX = 5;
+constexpr uint32_t AAC_PCE_MAX_CHANNELS = 64; // FFmpeg libavcodec/aac/aac.h MAX_CHANNELS.
+constexpr uint8_t AAC_PCE_MAX_CHANNEL_ELEMENTS =
+    static_cast<uint8_t>((1U << AAC_PCE_ELEMENT_COUNT_BITS) - 1U);
+constexpr uint8_t AAC_PCE_MAX_LFE_ELEMENTS =
+    static_cast<uint8_t>((1U << AAC_PCE_LFE_COUNT_BITS) - 1U);
+constexpr size_t AAC_PCE_MAX_LAYOUT_ELEMENTS = AAC_PCE_MAX_CHANNEL_ELEMENTS * 3U + AAC_PCE_MAX_LFE_ELEMENTS;
 // ESDS 描述符标签常量
 constexpr uint8_t MPEG4_ES_DESCR_TAG = 0x03;
 constexpr uint8_t MPEG4_DEC_CONFIG_DESCR_TAG = 0x04;
@@ -446,8 +531,8 @@ void AdjustPsChannelConfig(bool isPsOutput, uint32_t& channels, AudioChannelLayo
     }
 }
 
-bool HasAacSyncExtensionPs(DemuxerBitReader bitReader, uint32_t baseSampleRate, uint32_t& extensionSampleRate,
-    bool& hasSbr)
+bool HasAacSyncExtensionSbr(DemuxerBitReader bitReader, uint32_t baseSampleRate,
+    uint32_t& extensionSampleRate, bool& hasSbr, bool& hasPs)
 {
     constexpr uint8_t syncExtensionBits = 11;
     constexpr uint8_t objectTypeBits = 5;
@@ -459,8 +544,11 @@ bool HasAacSyncExtensionPs(DemuxerBitReader bitReader, uint32_t baseSampleRate, 
     // Pass by value so the caller can continue parsing its original ASC position.
     extensionSampleRate = 0;
     hasSbr = false;
+    hasPs = false;
     while (bitReader.HasBits(syncExtensionBits + objectTypeBits + 1)) {
-        if (bitReader.ShowBits(syncExtensionBits) != syncExtensionType) {
+        // ShowBits is limited to BYTE_LENGTH bits; the sync extension marker is 11 bits,
+        // so peek with the wide helper that consumes a copy without advancing the reader.
+        if (ShowBitsWide(bitReader, syncExtensionBits) != syncExtensionType) {
             bitReader.SkipBits(1);
             continue;
         }
@@ -475,11 +563,17 @@ bool HasAacSyncExtensionPs(DemuxerBitReader bitReader, uint32_t baseSampleRate, 
         }
         ReadAACSampleRate(bitReader, sampleRateIndex, extensionSampleRate);
         hasSbr = extensionSampleRate != baseSampleRate;
-        FALSE_RETURN_V(hasSbr, false);
-        FALSE_RETURN_V(bitReader.HasBits(syncExtensionBits + 1) &&
-            bitReader.ShowBits(syncExtensionBits) == psExtensionType, false);
-        bitReader.SkipBits(syncExtensionBits);
-        return bitReader.ReadBits(1) != 0;
+        // PS (0x548) is optional and only meaningful when SBR is present, aligned with
+        // ff_mpeg4audio_get_config_gb.
+        if (bitReader.HasBits(syncExtensionBits + 1) &&
+            ShowBitsWide(bitReader, syncExtensionBits) == psExtensionType) {
+            bitReader.SkipBits(syncExtensionBits);
+            hasPs = bitReader.ReadBits(1) != 0;
+        }
+        if (!hasSbr) {
+            hasPs = false;
+        }
+        return hasSbr;
     }
     return false;
 }
@@ -493,6 +587,439 @@ bool GetAacChannelConfig(uint8_t configIndex, AudioChannelLayout& layout, uint32
     channels = AAC_CHANNEL_CONFIG_TABLE[configIndex].channels;
     layout = AAC_CHANNEL_CONFIG_TABLE[configIndex].layout;
     return true;
+}
+
+struct AacPceElementCounts {
+    uint8_t front = 0;
+    uint8_t side = 0;
+    uint8_t back = 0;
+    uint8_t lfe = 0;
+    uint8_t assocData = 0;
+    uint8_t cc = 0;
+};
+
+enum class AacPcePosition : uint8_t {
+    FRONT = 0,
+    SIDE,
+    BACK,
+    LFE,
+};
+
+struct AacPceElement {
+    AacPcePosition position = AacPcePosition::FRONT;
+    bool isCpe = false;
+};
+
+struct AacPceInfo {
+    uint32_t channels = 0;
+    size_t elementCount = 0;
+    std::array<AacPceElement, AAC_PCE_MAX_LAYOUT_ELEMENTS> elements = {};
+};
+
+struct AacGaConfigInfo {
+    bool frameLengthFlag = false;
+    bool pceParsed = false;
+    AacPceInfo pce;
+};
+
+struct AacConfigInfo {
+    uint8_t audioObjectType = 0;
+    uint8_t samplingFreqIndex = 0;
+    uint8_t channelConfig = 0;
+    uint32_t baseSampleRate = 0;
+    uint32_t sampleRate = 0;
+    uint32_t channels = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    bool hasSbr = false;
+};
+
+bool ReadAacBits(DemuxerBitReader& bitReader, uint8_t bitCount, uint32_t& value)
+{
+    if (!bitReader.HasBits(bitCount)) {
+        return false;
+    }
+    value = ReadBitsWide(bitReader, bitCount);
+    return true;
+}
+
+bool SkipAacBits(DemuxerBitReader& bitReader, size_t bitCount)
+{
+    if (!bitReader.HasBits(bitCount)) {
+        return false;
+    }
+    while (bitCount > 0) {
+        uint8_t bitsToSkip = static_cast<uint8_t>(std::min(bitCount, static_cast<size_t>(AAC_BITS_PER_BYTE)));
+        if (!bitReader.SkipBits(bitsToSkip)) {
+            return false;
+        }
+        bitCount -= bitsToSkip;
+    }
+    return true;
+}
+
+bool IsAacGaSpecificConfig(uint8_t audioObjectType)
+{
+    return audioObjectType == AOT_AAC_MAIN || audioObjectType == AOT_AAC_LC ||
+        audioObjectType == AOT_AAC_SSR || audioObjectType == AOT_AAC_LTP ||
+        audioObjectType == AAC_ER_AAC_LC || audioObjectType == AAC_ER_LD;
+}
+
+bool SkipAacPceMixdownElement(DemuxerBitReader& bitReader, uint8_t payloadBits)
+{
+    uint32_t present = 0;
+    if (!ReadAacBits(bitReader, AAC_PCE_MIXDOWN_PRESENT_BITS, present)) {
+        return false;
+    }
+    return present == 0 || SkipAacBits(bitReader, payloadBits);
+}
+
+bool ReadAacPceElementCounts(DemuxerBitReader& bitReader, AacPceElementCounts& counts)
+{
+    uint32_t discarded = 0;
+    if (!ReadAacBits(bitReader, AAC_PCE_OBJECT_TYPE_BITS, discarded) ||
+        !ReadAacBits(bitReader, AAC_PCE_SAMPLING_INDEX_BITS, discarded)) {
+        return false;
+    }
+    if (!ReadAacBits(bitReader, AAC_PCE_ELEMENT_COUNT_BITS, discarded)) {
+        return false;
+    }
+    counts.front = static_cast<uint8_t>(discarded);
+    if (!ReadAacBits(bitReader, AAC_PCE_ELEMENT_COUNT_BITS, discarded)) {
+        return false;
+    }
+    counts.side = static_cast<uint8_t>(discarded);
+    if (!ReadAacBits(bitReader, AAC_PCE_ELEMENT_COUNT_BITS, discarded)) {
+        return false;
+    }
+    counts.back = static_cast<uint8_t>(discarded);
+    if (!ReadAacBits(bitReader, AAC_PCE_LFE_COUNT_BITS, discarded)) {
+        return false;
+    }
+    counts.lfe = static_cast<uint8_t>(discarded);
+    if (!ReadAacBits(bitReader, AAC_PCE_ASSOC_DATA_COUNT_BITS, discarded)) {
+        return false;
+    }
+    counts.assocData = static_cast<uint8_t>(discarded);
+    if (!ReadAacBits(bitReader, AAC_PCE_ELEMENT_COUNT_BITS, discarded)) {
+        return false;
+    }
+    counts.cc = static_cast<uint8_t>(discarded);
+    return true;
+}
+
+bool SkipAacPceMixdownFields(DemuxerBitReader& bitReader)
+{
+    return SkipAacPceMixdownElement(bitReader, AAC_PCE_MIXDOWN_TAG_BITS) &&
+        SkipAacPceMixdownElement(bitReader, AAC_PCE_MIXDOWN_TAG_BITS) &&
+        SkipAacPceMixdownElement(bitReader, AAC_PCE_MATRIX_MIXDOWN_BITS);
+}
+
+bool AddAacPceElement(AacPceInfo& info, bool isCpe, AacPcePosition position)
+{
+    uint32_t channelIncrement = isCpe ? AAC_STEREO_CHANNELS : AAC_MONO_CHANNELS;
+    if (info.elementCount >= info.elements.size() || info.channels > AAC_PCE_MAX_CHANNELS - channelIncrement) {
+        return false;
+    }
+    info.elements[info.elementCount++] = {position, isCpe};
+    info.channels += channelIncrement;
+    return true;
+}
+
+bool ReadAacPceChannelElements(DemuxerBitReader& bitReader, uint8_t count, AacPcePosition position, AacPceInfo& info)
+{
+    for (uint8_t index = 0; index < count; ++index) {
+        uint32_t isCpe = 0;
+        if (!ReadAacBits(bitReader, AAC_PCE_ELEMENT_IS_CPE_BITS, isCpe) ||
+            !SkipAacBits(bitReader, AAC_PCE_ELEMENT_TAG_BITS) ||
+            !AddAacPceElement(info, isCpe != 0, position)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReadAacPceLfeElements(DemuxerBitReader& bitReader, uint8_t count, AacPceInfo& info)
+{
+    for (uint8_t index = 0; index < count; ++index) {
+        if (!SkipAacBits(bitReader, AAC_PCE_ELEMENT_TAG_BITS) ||
+            !AddAacPceElement(info, false, AacPcePosition::LFE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReadAacPceComment(DemuxerBitReader& bitReader)
+{
+    uint8_t bitOffset = bitReader.GetBitOffset();
+    if (bitOffset != 0 && !SkipAacBits(bitReader, AAC_BITS_PER_BYTE - bitOffset)) {
+        return false;
+    }
+    uint32_t commentBytes = 0;
+    return ReadAacBits(bitReader, AAC_PCE_COMMENT_LENGTH_BITS, commentBytes) &&
+        SkipAacBits(bitReader, static_cast<size_t>(commentBytes) * AAC_BITS_PER_BYTE);
+}
+
+bool ParseAacProgramConfigElement(DemuxerBitReader& bitReader, AacPceInfo& info)
+{
+    AacPceElementCounts counts;
+    if (!SkipAacBits(bitReader, AAC_PCE_ELEMENT_TAG_BITS) ||
+        !ReadAacPceElementCounts(bitReader, counts) || !SkipAacPceMixdownFields(bitReader)) {
+        return false;
+    }
+    if (!ReadAacPceChannelElements(bitReader, counts.front, AacPcePosition::FRONT, info) ||
+        !ReadAacPceChannelElements(bitReader, counts.side, AacPcePosition::SIDE, info) ||
+        !ReadAacPceChannelElements(bitReader, counts.back, AacPcePosition::BACK, info) ||
+        !ReadAacPceLfeElements(bitReader, counts.lfe, info) ||
+        !SkipAacBits(bitReader, static_cast<size_t>(counts.assocData) * AAC_PCE_ELEMENT_TAG_BITS) ||
+        !SkipAacBits(bitReader, static_cast<size_t>(counts.cc) * AAC_PCE_CC_ELEMENT_BITS) ||
+        !ReadAacPceComment(bitReader) || info.channels == 0) {
+        return false;
+    }
+    return true;
+}
+
+using AacPceChannelMap = std::array<uint64_t, AAC_PCE_CHANNELS_PER_POSITION>;
+using AacPcePositionMap = std::array<AacPceChannelMap, AAC_PCE_POSITION_COUNT>;
+
+constexpr uint64_t AAC_PCE_NO_CHANNEL = 0;
+constexpr std::array<AacPcePositionMap, AAC_PCE_LAYER_COUNT> AAC_PCE_CHANNEL_MAP = {{
+    {{{static_cast<uint64_t>(AudioChannelSet::FRONT_CENTER),
+       static_cast<uint64_t>(AudioChannelSet::FRONT_LEFT_OF_CENTER),
+       static_cast<uint64_t>(AudioChannelSet::FRONT_RIGHT_OF_CENTER),
+       static_cast<uint64_t>(AudioChannelSet::FRONT_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::FRONT_RIGHT), AAC_PCE_NO_CHANNEL},
+      {AAC_PCE_NO_CHANNEL, static_cast<uint64_t>(AudioChannelSet::SIDE_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::SIDE_RIGHT), AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL},
+      {AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL,
+       static_cast<uint64_t>(AudioChannelSet::BACK_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::BACK_RIGHT),
+       static_cast<uint64_t>(AudioChannelSet::BACK_CENTER)},
+      {static_cast<uint64_t>(AudioChannelSet::LOW_FREQUENCY),
+       static_cast<uint64_t>(AudioChannelSet::LOW_FREQUENCY_2), AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL}}},
+    {{{static_cast<uint64_t>(AudioChannelSet::TOP_FRONT_CENTER), AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, static_cast<uint64_t>(AudioChannelSet::TOP_FRONT_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::TOP_FRONT_RIGHT), AAC_PCE_NO_CHANNEL},
+      {AAC_PCE_NO_CHANNEL, static_cast<uint64_t>(AudioChannelSet::TOP_SIDE_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::TOP_SIDE_RIGHT), AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, static_cast<uint64_t>(AudioChannelSet::TOP_CENTER)},
+      {AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL,
+       static_cast<uint64_t>(AudioChannelSet::TOP_BACK_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::TOP_BACK_RIGHT),
+       static_cast<uint64_t>(AudioChannelSet::TOP_BACK_CENTER)},
+      {AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL}}},
+    {{{static_cast<uint64_t>(AudioChannelSet::BOTTOM_FRONT_CENTER), AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, static_cast<uint64_t>(AudioChannelSet::BOTTOM_FRONT_LEFT),
+       static_cast<uint64_t>(AudioChannelSet::BOTTOM_FRONT_RIGHT), AAC_PCE_NO_CHANNEL},
+      {AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL},
+      {AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL},
+      {AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL,
+       AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL, AAC_PCE_NO_CHANNEL}}},
+}};
+
+int32_t CountAacPcePositionChannels(const AacPceInfo& info, AacPcePosition position, size_t& current)
+{
+    // Port of FFmpeg count_paired_channels (libavcodec/aac/aacdec.c). The rule is
+    // intentionally asymmetric, exactly as in FFmpeg: a leading SCE before the first
+    // CPE is absorbed (SCE,CPE,CPE passes) while a trailing SCE after a CPE fails
+    // (CPE,SCE,CPE fails); odd SIDE/BACK counts are deferred to
+    // MapAacPcePositionChannels (FFmpeg assign_channels), which resolves the extra
+    // channel through the position center slot.
+    int32_t channels = 0;
+    bool firstCpe = false;
+    bool sceParity = false;
+    while (current < info.elementCount && info.elements[current].position == position) {
+        bool isCpe = info.elements[current++].isCpe;
+        if (isCpe) {
+            if (sceParity && (position != AacPcePosition::FRONT || firstCpe)) {
+                return -1;
+            }
+            sceParity = false;
+            firstCpe = true;
+            channels += static_cast<int32_t>(AAC_STEREO_CHANNELS);
+        } else {
+            // FFmpeg toggles parity only for non-LFE single elements:
+            // sce_parity ^= (pos != AAC_CHANNEL_LFE).
+            if (position != AacPcePosition::LFE) {
+                sceParity = !sceParity;
+            }
+            channels += static_cast<int32_t>(AAC_MONO_CHANNELS);
+        }
+    }
+    return sceParity && position == AacPcePosition::FRONT && firstCpe ? -1 : channels;
+}
+
+bool AddAacPceMappedChannel(AacPcePosition position, size_t layer, size_t index, uint64_t& layout)
+{
+    size_t positionIndex = static_cast<size_t>(position);
+    if (layer >= AAC_PCE_CHANNEL_MAP.size() || positionIndex >= AAC_PCE_CHANNEL_MAP[layer].size() ||
+        index >= AAC_PCE_CHANNEL_MAP[layer][positionIndex].size()) {
+        return false;
+    }
+    uint64_t channel = AAC_PCE_CHANNEL_MAP[layer][positionIndex][index];
+    if (channel == AAC_PCE_NO_CHANNEL || (layout & channel) != 0) {
+        return false;
+    }
+    layout |= channel;
+    return true;
+}
+
+bool MapAacPcePositionChannels(AacPcePosition position, size_t layer, int32_t channels, uint64_t& layout)
+{
+    if (channels < 0 || channels > static_cast<int32_t>(AAC_PCE_CHANNEL_MAP.front().front().size())) {
+        return false;
+    }
+    if (position == AacPcePosition::LFE) {
+        for (size_t index = 0; index < static_cast<size_t>(channels); ++index) {
+            if (!AddAacPceMappedChannel(position, layer, index, layout)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Port of FFmpeg assign_channels (libavcodec/aac/aacdec.c): an odd channel
+    // count first takes the single-channel slot at index 0 (FRONT_CENTER); then
+    // pairs are filled from index 1/3; any leftover single channel is placed at
+    // index 5 (the position center). FFmpeg's map marks BACK/SIDE index 0 as
+    // AV_CHAN_UNUSED, so odd BACK/SIDE counts skip it and resolve through the
+    // trailing center slot (e.g. back-3 maps to BL/BR/BC).
+    // channels is validated non-negative above, so the parity/arithmetic below
+    // operates on unsigned values (bit operations are only allowed on unsigned).
+    uint32_t remaining = static_cast<uint32_t>(channels);
+    if ((remaining & 1U) != 0U && position == AacPcePosition::FRONT) {
+        if (!AddAacPceMappedChannel(position, layer, 0, layout)) {
+            return false;
+        }
+        --remaining;
+    }
+    size_t index = position != AacPcePosition::SIDE && remaining <= 3 ? 3 : 1;
+    while (remaining >= AAC_STEREO_CHANNELS) {
+        if (!AddAacPceMappedChannel(position, layer, index++, layout) ||
+            !AddAacPceMappedChannel(position, layer, index++, layout)) {
+            return false;
+        }
+        remaining -= AAC_STEREO_CHANNELS;
+    }
+    if ((remaining & 1U) != 0U) {
+        if (!AddAacPceMappedChannel(position, layer, AAC_PCE_CENTER_CHANNEL_INDEX, layout)) {
+            return false;
+        }
+        --remaining;
+    }
+    return remaining == 0;
+}
+
+AudioChannelLayout GetAacPceLayout(const AacPceInfo& info)
+{
+    uint64_t layout = 0;
+    size_t current = 0;
+    constexpr std::array<AacPcePosition, AAC_PCE_POSITION_COUNT> positions = {
+        AacPcePosition::FRONT, AacPcePosition::SIDE, AacPcePosition::BACK, AacPcePosition::LFE};
+    for (size_t layer = 0; layer < AAC_PCE_CHANNEL_MAP.size() && current < info.elementCount; ++layer) {
+        for (AacPcePosition position : positions) {
+            int32_t channels = CountAacPcePositionChannels(info, position, current);
+            if (!MapAacPcePositionChannels(position, layer, channels, layout)) {
+                return AudioChannelLayout::UNKNOWN;
+            }
+        }
+    }
+    return current == info.elementCount ? static_cast<AudioChannelLayout>(layout) : AudioChannelLayout::UNKNOWN;
+}
+
+bool ParseAacGaSpecificConfig(DemuxerBitReader& bitReader, uint8_t audioObjectType, uint8_t channelConfig,
+    AacGaConfigInfo& info)
+{
+    if (audioObjectType == AAC_ER_ELD) {
+        // ELD specific config (ISO 14496-3 / FFmpeg decode_eld_specific_config):
+        // the leading frameLengthFlag selects 480 (short) vs 512 samples, matching
+        // FFmpeg aac_decode_er_frame: (frameLengthFlag ? 960 : 1024) >> 1.
+        uint32_t field = 0;
+        if (!ReadAacBits(bitReader, AAC_GA_FRAME_LENGTH_FLAG_BITS, field)) {
+            return false;
+        }
+        info.frameLengthFlag = field != 0;
+        return true;
+    }
+    if (!IsAacGaSpecificConfig(audioObjectType)) {
+        return true;
+    }
+    uint32_t field = 0;
+    if (!ReadAacBits(bitReader, AAC_GA_FRAME_LENGTH_FLAG_BITS, field)) {
+        return false;
+    }
+    info.frameLengthFlag = field != 0;
+    if (!ReadAacBits(bitReader, AAC_GA_DEPENDS_ON_CORE_CODER_BITS, field)) {
+        return false;
+    }
+    if (field != 0 && !SkipAacBits(bitReader, AAC_GA_CORE_CODER_DELAY_BITS)) {
+        return false;
+    }
+    if (!ReadAacBits(bitReader, AAC_GA_EXTENSION_FLAG_BITS, field)) {
+        return false;
+    }
+    if (channelConfig == 0) {
+        // PCE is only present when channelConfiguration is zero; otherwise the
+        // GASpecificConfig is complete and the already-parsed frameLengthFlag
+        // must be kept (e.g. ER-LD 480/512 selection).
+        info.pceParsed = ParseAacProgramConfigElement(bitReader, info.pce);
+    }
+    return true;
+}
+
+bool ParseAacConfigHeader(DemuxerBitReader& bitReader, AacConfigInfo& info)
+{
+    ReadAACObjectType(bitReader, info.audioObjectType);
+    ReadAACSampleRate(bitReader, info.samplingFreqIndex, info.sampleRate);
+    info.baseSampleRate = info.sampleRate;
+    info.channelConfig = static_cast<uint8_t>(ReadBitsWidePadded(bitReader, AAC_PCE_SAMPLING_INDEX_BITS));
+    return GetAacChannelConfig(info.channelConfig, info.layout, info.channels);
+}
+
+void ParseAacConfigExtensions(DemuxerBitReader& bitReader, AacConfigInfo& info)
+{
+    const bool isImplicitPs = info.audioObjectType == AOT_PS &&
+        !((bitReader.ShowBits(AAC_PS_IMPLICIT_LEADING_BITS) & 0x03) &&
+          !(ShowBitsWide(bitReader, AAC_PS_IMPLICIT_TRAILING_BITS) & 0x3F));
+    const bool hasExplicitSbr = info.audioObjectType == AOT_SBR || isImplicitPs;
+    uint32_t extensionSampleRate = 0;
+    bool hasSyncExtensionSbr = false;
+    bool hasSyncExtensionPs = false;
+    if (info.audioObjectType == AOT_AAC_LC) {
+        (void)HasAacSyncExtensionSbr(bitReader, info.baseSampleRate, extensionSampleRate,
+            hasSyncExtensionSbr, hasSyncExtensionPs);
+    }
+    info.hasSbr = hasExplicitSbr || hasSyncExtensionSbr;
+    AdjustPsChannelConfig(isImplicitPs || (info.channelConfig == AAC_MONO_CHANNELS && hasSyncExtensionPs),
+        info.channels, info.layout);
+    if (hasExplicitSbr) {
+        uint8_t extensionSamplingFreqIndex = 0;
+        ReadAACSampleRate(bitReader, extensionSamplingFreqIndex, extensionSampleRate);
+        ReadAACObjectType(bitReader, info.audioObjectType);
+    }
+    if (extensionSampleRate > 0) {
+        info.sampleRate = extensionSampleRate;
+    }
+}
+
+uint32_t GetAacSamplesPerFrame(const AacConfigInfo& config, const AacGaConfigInfo& gaConfig)
+{
+    uint32_t samplePerFrame = gaConfig.frameLengthFlag ? AAC_SHORT_FRAME_SAMPLES_PER_FRAME :
+        AUDIO_DEFAULT_SAMPLE_PER_FRAME;
+    if (config.hasSbr && config.sampleRate > config.baseSampleRate &&
+        samplePerFrame == AUDIO_DEFAULT_SAMPLE_PER_FRAME) {
+        samplePerFrame *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
+    }
+    if (config.audioObjectType == AAC_ER_LD || config.audioObjectType == AAC_ER_ELD) {
+        // FFmpeg aac_decode_er_frame (libavcodec/aac/aacdec.c): ER LD/ELD frames
+        // are (frame_length_short ? 960 : 1024) >> 1, i.e. 480 or 512 samples.
+        samplePerFrame >>= 1;
+    }
+    return samplePerFrame;
 }
 
 bool GetAv3aChannelConfig(uint8_t channelNumberIndex, AudioChannelLayout& layout, int32_t& channels)
@@ -628,18 +1155,24 @@ void MultiplyDisplayMatrix(const int32_t a[3][3], const int32_t b[3][3], int32_t
     // MPEG4 display matrix的位移量，用于定点数运算
     // [0][0], [1][1] 元素使用16位小数
     // [2][2] 元素使用30位小数
-    const int32_t shift[3] = { 16, 16, 30 };
+    const uint32_t shift[3] = { 16, 16, 30 };
     const int32_t elementCount = 9; // 3x3矩阵有9个元素
     // 初始化结果矩阵
     std::fill(&result[0][0], &result[0][0] + elementCount, 0);
     // 执行矩阵乘法：result = a * b
     for (uint16_t i = 0; i < DISPLAY_MATRIX_ROWS; ++i) {
         for (uint16_t j = 0; j < DISPLAY_MATRIX_COLS; ++j) {
+            int64_t acc = 0;
             for (uint16_t k = 0; k < DISPLAY_MATRIX_COLS; ++k) {
-                // 使用64位避免中间计算溢出，然后右移恢复定点数精度
-                result[i][j] += static_cast<int32_t>(
-                    (static_cast<int64_t>(a[i][k]) * b[k][j]) >> shift[k]);
+                // 使用64位避免中间计算溢出。除法向零取整，因此负数有余数时需要减一，
+                // 以保持原算术右移的向下取整语义。位移操作只作用于无符号整数。
+                const int64_t product = static_cast<int64_t>(a[i][k]) * b[k][j];
+                const int64_t scale = static_cast<int64_t>(uint64_t{1} << shift[k]);
+                const int64_t quotient = product / scale;
+                const int64_t remainder = product % scale;
+                acc += quotient - (product < 0 && remainder != 0);
             }
+            result[i][j] = static_cast<int32_t>(std::clamp<int64_t>(acc, INT32_MIN, INT32_MAX));
         }
     }
 }
@@ -653,7 +1186,7 @@ void PrintMatrixToLog(const int32_t* matrix, const std::string& matrixName)
 }
 
 // LCOV_EXCL_START
-static int64_t ReadChannelSet(uint32_t tag)
+static uint64_t ReadChannelSet(uint32_t tag)
 {
     const uint32_t chanTopBackRightTag = 18;
     const uint32_t chanWideLeftTag = 35;
@@ -666,21 +1199,21 @@ static int64_t ReadChannelSet(uint32_t tag)
 
     switch (tag) {
         case chanWideLeftTag:
-            return static_cast<int64_t>(AudioChannelSet::WIDE_LEFT);
+            return static_cast<uint64_t>(AudioChannelSet::WIDE_LEFT);
         case chanWideRightTag:
-            return static_cast<int64_t>(AudioChannelSet::WIDE_RIGHT);
+            return static_cast<uint64_t>(AudioChannelSet::WIDE_RIGHT);
         case chanLowFrequency2:
-            return static_cast<int64_t>(AudioChannelSet::LOW_FREQUENCY_2);
+            return static_cast<uint64_t>(AudioChannelSet::LOW_FREQUENCY_2);
         case chanStereoLeft:
-            return static_cast<int64_t>(AudioChannelSet::STEREO_LEFT);
+            return static_cast<uint64_t>(AudioChannelSet::STEREO_LEFT);
         case chanStereoRight:
-            return static_cast<int64_t>(AudioChannelSet::STEREO_RIGHT);
+            return static_cast<uint64_t>(AudioChannelSet::STEREO_RIGHT);
         default:
             return 0;
     }
 }
 
-int64_t MPEG4AtomParser::GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap)
+uint64_t MPEG4AtomParser::GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap)
 {
     if (tag == (1 << 0x10)) {
         return bitmap < 0x040000 ? bitmap : 0;
@@ -843,7 +1376,7 @@ Status MPEG4AtomParser::PrepareChildAtomInContainer(int64_t endOffset, ParseCont
     uint8_t atomSizeData[sizeof(uint32_t)] = {0};
     Status sizeRet = dataReader_->ReadUintData(ctx->offset, atomSizeData, sizeof(atomSizeData));
     FALSE_RETURN_V_MSG_E(sizeRet == Status::OK, sizeRet, "Read child atom size failed");
-    uint32_t childSize32 = GetU32Value(atomSizeData);
+    uint32_t childSize32 = GetU32Value(atomSizeData, sizeof(atomSizeData));
     if (childSize32 == 0) {
         MEDIA_LOG_D("Zero-size child atom at offset " PUBLIC_LOG_D64 ", treat remaining container as padding",
             ctx->offset);
@@ -911,7 +1444,7 @@ Status MPEG4AtomParser::ReadExtendedChildAtomSize(int64_t childHeaderEndOffset, 
     Status extSizeRet = dataReader_->ReadUintData(childHeaderEndOffset, extendedSizeData,
         sizeof(extendedSizeData));
     FALSE_RETURN_V_MSG_E(extSizeRet == Status::OK, extSizeRet, "Read child atom extended size failed");
-    childSize = GetU64Value(extendedSizeData);
+    childSize = GetU64Value(extendedSizeData, sizeof(extendedSizeData));
     return Status::OK;
 }
 
@@ -930,7 +1463,6 @@ Status MPEG4AtomParser::ParseFtyp(MPEG4Atom currentAtom, int32_t depth, ParseCon
     FALSE_RETURN_V_MSG_W(IsSupportedBrand(majorBrand),
         Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT, "Unsupported file: brand[%{public}s]", majorBrand.c_str());
     uint32_t compatibleBrandsCount = (currentAtom.dataSize - 8) / 4;
-    FALSE_RETURN_V_MSG_E(compatibleBrandsCount > 0, Status::ERROR_INVALID_DATA, "Invalid compatible brands number");
     // 一次性读取所有compatible brands数据
     bool hasGltfBrand = false;
     if (compatibleBrandsCount > 0) {
@@ -1095,9 +1627,12 @@ void MPEG4AtomParser::SetMvhdMediaInfo(const MvhdInfo& mvhdInfo)
     movieTimeScale_ = static_cast<int32_t>(mvhdInfo.timeScale);
     std::string creationTimeStr;
     if (mvhdInfo.creationTime) {
-        uint64_t creationTime = mvhdInfo.creationTime - QUICKTIME_EPOCH_OFFSET;
-        creationTimeStr = FormatTimestamp(creationTime * CREATION_TIME_SCALE);
-        mediaInfo_.general.Set<Tag::MEDIA_CREATION_TIME>(creationTimeStr);
+        if (mvhdInfo.creationTime >= QUICKTIME_EPOCH_OFFSET &&
+            mvhdInfo.creationTime - QUICKTIME_EPOCH_OFFSET <= UINT64_MAX / CREATION_TIME_SCALE) {
+            uint64_t creationTime = mvhdInfo.creationTime - QUICKTIME_EPOCH_OFFSET;
+            creationTimeStr = FormatTimestamp(creationTime * CREATION_TIME_SCALE);
+            mediaInfo_.general.Set<Tag::MEDIA_CREATION_TIME>(creationTimeStr);
+        }
     }
 
     int64_t durationUs = 0;
@@ -1366,21 +1901,40 @@ void MPEG4AtomParser::CalculateVideoDelay(std::shared_ptr<Track> track)
     if (track->sampleHelper->mimeType_ == MimeType::VIDEO_AVC) {
         if (!track->sampleHelper->cttsEntry_.empty()) {
             videoDelay = track->sampleHelper->EstimateVideoDelay();
-            if (videoDelay == 0) {
-                constexpr uint32_t avcDefaultReorderDelay = 2;
-                videoDelay = avcDefaultReorderDelay;
-            }
-        } else if (track->codecParms.data != nullptr && track->codecParms.extradataSize > 0) {
+        }
+        if (track->codecParms.data != nullptr && track->codecParms.extradataSize > 0) {
             AvcParserImpl avcParser;
             int64_t sampleCount = GetEffectiveSampleCount(track->sampleHelper);
             if (avcParser.ParseMaxReorderPicFromAvcConfig(
                 track->codecParms.data.get(), track->codecParms.extradataSize) &&
                 sampleCount > static_cast<int64_t>(avcParser.GetMaxReorderPic() + 1)) {
-                videoDelay = avcParser.GetMaxReorderPic();
+                // FFmpeg seeds has_b_frames from MOV CTTS, then h264_slice.c applies FFMAX with
+                // SPS num_reorder_frames. Keep the larger value even when both sources are nonzero.
+                videoDelay = std::max(videoDelay, avcParser.GetMaxReorderPic());
             }
         }
     }
     mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_DELAY>(videoDelay);
+}
+
+void MPEG4AtomParser::CalculateCodecFrameRate(std::shared_ptr<Track> track)
+{
+    FALSE_RETURN_MSG(track != nullptr, "Invalid track");
+    if (track->codecParms.trackType != VIDEO_TYPE || track->sampleHelper == nullptr ||
+        track->sampleHelper->mimeType_ != MimeType::VIDEO_AVC ||
+        track->codecParms.data == nullptr || track->codecParms.extradataSize <= 0) {
+        return;
+    }
+    AvcParserImpl avcParser;
+    uint32_t frameRateNum = 0;
+    uint32_t frameRateDen = 0;
+    if (avcParser.ParseSpsFrameRateFromAvcConfig(
+        track->codecParms.data.get(), track->codecParms.extradataSize, frameRateNum, frameRateDen) &&
+        frameRateNum > 0 && frameRateDen > 0) {
+        track->codecFrameRateNum = frameRateNum;
+        track->codecFrameRateDen = frameRateDen;
+        track->codecFrameRateParsed = true;
+    }
 }
 
 // LCOV_EXCL_START
@@ -1417,7 +1971,16 @@ void MPEG4AtomParser::NormalizeAudioAttributes(std::shared_ptr<Track> track)
     }
     if (mime == MimeType::AUDIO_AAC) {
         int32_t samplesPerFrame = 0;
-        keepSamplePerFrame = mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame) &&
+        // FFmpeg only exports frame_size when the probe window reaches the AAC track
+        // (demux.c avformat_find_stream_info + mov_find_next_sample); mirror that.
+        // Fall back to the legacy export when the probe pass did not cover this track (flags empty
+        // or track index out of range), so a standalone NormalizeAudioAttributes call or an early
+        // probe exit never silently drops the AAC frame size.
+        bool probeReached = aacProbeReachedFlags_.empty() ||
+            track->trackIndex >= aacProbeReachedFlags_.size() ||
+            aacProbeReachedFlags_[track->trackIndex] != 0;
+        keepSamplePerFrame = probeReached &&
+            mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame) &&
             samplesPerFrame > 0;
     } else if (mime == MimeType::AUDIO_AVS3DA) {
         AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
@@ -1589,23 +2152,37 @@ void MPEG4AtomParser::UpdateParsedTrackVideoInfo()
 
 Status MPEG4AtomParser::FinalizeParsedTrackSampleTables()
 {
-    if (lastTrack_->sampleHelper) {
-        int32_t movieTimeScale = 0;
-        int32_t trackTimeScale = 0;
-        if (!lastTrack_->editListEntries.empty()) {
-            movieTimeScale = movieTimeScale_;
-            trackTimeScale = lastTrack_->timeScale;
-            lastTrack_->sampleHelper->SetEditListParams(
-                lastTrack_->editListEntries, movieTimeScale, trackTimeScale);
-        }
-        Status finalizeRet = lastTrack_->sampleHelper->FinalizeSampleTables();
-        if (finalizeRet != Status::OK) {
-            MEDIA_LOG_E("Finalize sample tables failed");
-            return finalizeRet;
-        }
-        if (lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
-            Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
-            FALSE_RETURN_V_MSG_E(denseRet == Status::OK, denseRet, "Build dense sample index failed");
+    if (!lastTrack_->sampleHelper) {
+        return Status::OK;
+    }
+    int32_t movieTimeScale = 0;
+    int32_t trackTimeScale = 0;
+    if (!lastTrack_->editListEntries.empty()) {
+        movieTimeScale = movieTimeScale_;
+        trackTimeScale = lastTrack_->timeScale;
+        lastTrack_->sampleHelper->SetEditListParams(
+            lastTrack_->editListEntries, movieTimeScale, trackTimeScale);
+    }
+    Status finalizeRet = lastTrack_->sampleHelper->FinalizeSampleTables();
+    if (finalizeRet != Status::OK) {
+        MEDIA_LOG_E("Finalize sample tables failed");
+        return finalizeRet;
+    }
+    if (!lastTrack_->sampleHelper->ShouldBuildDenseIndex()) {
+        return Status::OK;
+    }
+    Status denseRet = lastTrack_->sampleHelper->BuildSampleIndexEntries();
+    if (denseRet != Status::OK) {
+        // Aligned with FFmpeg mov_build_index(): any failed index build (allocation
+        // failure or sample count over the ceiling) drops the dense index instead of
+        // failing moov parsing.
+        // Non-fragmented tracks keep sequential playback via the sparse index;
+        // dense-only paths (seek, complex edit list) remain limited and report on demand.
+        if (denseRet == Status::ERROR_NO_MEMORY) {
+            MEDIA_LOG_E("Build dense sample index failed, out of memory, degrade, ret="
+                PUBLIC_LOG_D32, denseRet);
+        } else {
+            MEDIA_LOG_W("Build dense sample index failed, degrade, ret=" PUBLIC_LOG_D32, denseRet);
         }
     }
     return Status::OK;
@@ -1691,7 +2268,16 @@ void MPEG4AtomParser::CalculateSARFromTrackInfo(std::shared_ptr<Track> track)
     double sar = 0.0;
 
     if (track->hasPasp && track->hSpacing > 0 && track->vSpacing > 0) {
-        sar = static_cast<double>(track->hSpacing) / static_cast<double>(track->vSpacing);
+        // Reduce to lowest terms like FFmpeg av_reduce so the double ratio
+        // matches av_q2d on the reduced rational (exact below 2^53 products).
+        uint64_t hSpacing = track->hSpacing;
+        uint64_t vSpacing = track->vSpacing;
+        uint64_t gcd = std::gcd(hSpacing, vSpacing);
+        if (gcd > 1) {
+            hSpacing /= gcd;
+            vSpacing /= gcd;
+        }
+        sar = static_cast<double>(hSpacing) / static_cast<double>(vSpacing);
         MEDIA_LOG_D("SAR from pasp: hSpacing=%{public}u, vSpacing=%{public}u, sar=%{public}f",
             track->hSpacing, track->vSpacing, sar);
         mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_SAR>(sar);
@@ -1712,6 +2298,13 @@ void MPEG4AtomParser::CalculateSARFromTrackInfo(std::shared_ptr<Track> track)
             return;
         }
         if (denominator > 0) {
+            // Reduce to lowest terms like FFmpeg av_reduce so the double ratio
+            // matches av_q2d on the reduced rational (exact below 2^53 products).
+            uint64_t gcd = std::gcd(numerator, denominator);
+            if (gcd > 1) {
+                numerator /= gcd;
+                denominator /= gcd;
+            }
             sar = static_cast<double>(numerator) / static_cast<double>(denominator);
             MEDIA_LOG_D("SAR from width/height diff: [%{public}u/%{public}u/%{public}u/%{public}u], sar=%{public}f",
                 track->stsdWidth, track->stsdHeight, track->tkhdWidth, track->tkhdHeight, sar);
@@ -2261,7 +2854,7 @@ Status MPEG4AtomParser::ParseSampleDescriptionEntry(int32_t depth, ParseContext*
         FourccToString(atom.type).c_str(), lastTrack_->codecParms.trackType, mimeType.c_str());
     InferTrackTypeFromMime(mimeType);
     if (lastTrack_->codecParms.trackType == VIDEO_TYPE && IsImageMimeType(mimeType)) {
-        ctx->offset += atom.size;
+        ctx->offset += static_cast<int64_t>(atom.size);
         return Status::OK;
     }
     if (NeedParseVideoInfo(mimeType, lastTrack_->codecParms.trackType) ||
@@ -2290,6 +2883,8 @@ Status MPEG4AtomParser::ParseStsd(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint8_t stsdData[8];
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, stsdData, sizeof(stsdData));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read stsd entry count failed");
+    lastTrack_->stsdParsed = true;
+    lastTrack_->stsdVersion = stsdData[0];
     uint32_t entryCount = GetU32Value(&stsdData[4]);
     FALSE_RETURN_V_MSG_E(entryCount > 0 && entryCount <= 0x0400, Status::ERROR_INVALID_DATA, "Invalid STSD entries");
     lastTrack_->codecConfigs.clear();
@@ -2645,6 +3240,8 @@ Status MPEG4AtomParser::ParseAudioAttributes(MPEG4Atom currentAtom, ParseContext
     uint16_t version = GetU16Value(&sampleEntryInfo[0x08]);
     uint16_t channelCount = GetU16Value(&sampleEntryInfo[0x10]);
     uint16_t sampleSize = GetU16Value(&sampleEntryInfo[0x12]); // bits_per_coded_sample
+    lastTrack_->audioSampleEntryVersion = version;
+    lastTrack_->audioSampleEntryCid = GetU16Value(&sampleEntryInfo[0x14]);
     lastTrack_->audioSampleEntryChannelCount = channelCount;
     lastTrack_->audioSampleEntryBitsPerCodedSample = sampleSize;
     //skip unneed distribute
@@ -2863,48 +3460,32 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
 {
     FALSE_RETURN_V_MSG_E(IsLastTrackValid(), false, "Invalid current track");
     FALSE_RETURN_V_MSG_E(data != nullptr, false, "Invalid AAC config data");
-    constexpr uint8_t channelConfigSize = 4;
     constexpr uint8_t baseConfigSize = 13;
     DemuxerBitReader bitReader(data, size);
     FALSE_RETURN_V(bitReader.HasBits(baseConfigSize), false);
-    uint8_t audioObjectType = 0;
-    ReadAACObjectType(bitReader, audioObjectType);
-    uint8_t samplingFreqIndex = 0;
-    sampleRate = 0;
-    ReadAACSampleRate(bitReader, samplingFreqIndex, sampleRate);
-    const uint32_t baseSampleRate = sampleRate;
-    uint8_t channelConfig = static_cast<uint8_t>(ReadBitsWidePadded(bitReader, channelConfigSize));
-    FALSE_RETURN_V(GetAacChannelConfig(channelConfig, layout, channels), false);
-    const bool isImplicitPs = audioObjectType == AOT_PS &&
-        !((bitReader.ShowBits(0x03) & 0x03) && !(ShowBitsWide(bitReader, 0x09) & 0x3F));
-    const bool hasExplicitSbr = audioObjectType == AOT_SBR || isImplicitPs;
-    uint32_t extensionSampleRate = 0;
-    bool hasSyncExtensionSbr = false;
-    const bool syncExtensionPs = audioObjectType == AOT_AAC_LC &&
-        HasAacSyncExtensionPs(bitReader, baseSampleRate, extensionSampleRate, hasSyncExtensionSbr);
-    const bool hasSyncExtensionPs = channelConfig == 1 && syncExtensionPs;
-    const bool hasSbr = hasExplicitSbr || hasSyncExtensionSbr;
-    AdjustPsChannelConfig(isImplicitPs || hasSyncExtensionPs, channels, layout);
-    if (hasExplicitSbr) {
-        uint8_t extensionSamplingFreqIndex = 0;
-        ReadAACSampleRate(bitReader, extensionSamplingFreqIndex, extensionSampleRate);
-        ReadAACObjectType(bitReader, audioObjectType);
+    AacConfigInfo config;
+    FALSE_RETURN_V(ParseAacConfigHeader(bitReader, config), false);
+    ParseAacConfigExtensions(bitReader, config);
+    AacGaConfigInfo gaConfig;
+    // A truncated GASpecificConfig must not leak half-parsed fields (e.g. a
+    // frameLengthFlag without its PCE) into frame-size/channel computation.
+    if (!ParseAacGaSpecificConfig(bitReader, config.audioObjectType, config.channelConfig, gaConfig)) {
+        gaConfig = AacGaConfigInfo();
     }
-    if (extensionSampleRate > 0) {
-        sampleRate = extensionSampleRate;
+    if (gaConfig.pceParsed) {
+        // FFmpeg's AAC decoder resolves channelConfiguration zero through the global
+        // ASC PCE during stream-info probing. Keep UNKNOWN here so the common
+        // channel-count fallback produces the same public default layout.
+        config.channels = gaConfig.pce.channels;
+        config.layout = GetAacPceLayout(gaConfig.pce);
     }
-    const uint32_t frameLengthFlag = bitReader.HasBits(1) ? bitReader.ReadBits(1) : 0;
-    uint32_t samplePerFrame = frameLengthFlag ? 960 : AUDIO_DEFAULT_SAMPLE_PER_FRAME;
-    if (hasSbr && extensionSampleRate > baseSampleRate &&
-        samplePerFrame == AUDIO_DEFAULT_SAMPLE_PER_FRAME) {
-        samplePerFrame *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
-    }
-    if (audioObjectType == AAC_ER_LD || (audioObjectType == AAC_ER_ELD)) {
-        samplePerFrame >>= 1;
-    }
+    sampleRate = config.sampleRate;
+    channels = config.channels;
+    layout = config.layout;
+    uint32_t samplePerFrame = GetAacSamplesPerFrame(config, gaConfig);
     mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(samplePerFrame);
     MEDIA_LOG_D("AAC Config: objType=" PUBLIC_LOG_U8 ", samplingIdx=" PUBLIC_LOG_U8 ", channels="
-        PUBLIC_LOG_U8, audioObjectType, samplingFreqIndex, channelConfig);
+        PUBLIC_LOG_U8, config.audioObjectType, config.samplingFreqIndex, config.channelConfig);
     return true;
 }
 
@@ -2917,17 +3498,22 @@ bool MPEG4AtomParser::ParseAACSpecificConfig(const uint8_t* data, uint32_t size)
     uint32_t channels = 2;
     AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
     if (ParseAACConfig(data, size, sampleRate, channels, layout)) {
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_COUNT>(static_cast<int32_t>(channels));
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_RATE>(static_cast<int32_t>(sampleRate));
+        int32_t existingChannels = 0;
+        bool hasExistingChannels = mediaInfo_.tracks[lastTrack_->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(
+            existingChannels) && existingChannels > 0;
+        AudioChannelLayout existingLayout = AudioChannelLayout::UNKNOWN;
+        (void)mediaInfo_.tracks[lastTrack_->trackIndex].Get<Tag::AUDIO_CHANNEL_LAYOUT>(existingLayout);
+        if (channels == 0 && hasExistingChannels) {
+            channels = static_cast<uint32_t>(existingChannels);
+            layout = existingLayout;
+        }
         if (channels > 0 && layout == AudioChannelLayout::UNKNOWN) {
-            int32_t channelCount = 0;
             auto audioParser = std::make_shared<MPEG4AudioParser>();
             FALSE_RETURN_V_MSG_E(audioParser != nullptr, false, "Failed create audioParser");
-            FALSE_RETURN_V_MSG_E(
-                mediaInfo_.tracks[lastTrack_->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(channelCount),
-                false, "Channel count missed");
-            layout = audioParser->GetDefaultChannelLayout(channelCount);
+            layout = audioParser->GetDefaultChannelLayout(static_cast<int32_t>(channels));
         }
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_COUNT>(static_cast<int32_t>(channels));
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNELS>(static_cast<int32_t>(channels));
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
@@ -3404,7 +3990,7 @@ Status MPEG4AtomParser::ParseStsz(MPEG4Atom currentAtom, int32_t depth, ParseCon
 Status MPEG4AtomParser::ParseStco(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
     FALSE_RETURN_V_MSG_E(IsLastTrackValid(), Status::ERROR_INVALID_DATA, "Invalid current track");
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     if (currentAtom.size > MIN_BOX_SIZE) {
         Status ret = lastTrack_->sampleHelper->SetChunkOffsetParams(currentAtom.type, ctx->dataOffset,
             currentAtom.dataSize);
@@ -3418,7 +4004,7 @@ Status MPEG4AtomParser::ParseStco(MPEG4Atom currentAtom, int32_t depth, ParseCon
 Status MPEG4AtomParser::ParseSdtp(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
     FALSE_RETURN_V_MSG_E(IsLastTrackValid(), Status::ERROR_INVALID_DATA, "Invalid current track");
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     Status ret = lastTrack_->sampleHelper->SetSampleDependencyTypeParams(ctx->offset, ctx->dataOffset,
         currentAtom.dataSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "SetSampleDependencyTypeParams failed");
@@ -3428,7 +4014,7 @@ Status MPEG4AtomParser::ParseSdtp(MPEG4Atom currentAtom, int32_t depth, ParseCon
 Status MPEG4AtomParser::ParseSbgp(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
     FALSE_RETURN_V_MSG_E(IsLastTrackValid(), Status::ERROR_INVALID_DATA, "Invalid current track");
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     Status ret = lastTrack_->sampleHelper->SetRapSampleGroupParams(ctx->dataOffset, currentAtom.dataSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Set RAP sample group params failed");
     return Status::OK;
@@ -3437,7 +4023,7 @@ Status MPEG4AtomParser::ParseSbgp(MPEG4Atom currentAtom, int32_t depth, ParseCon
 Status MPEG4AtomParser::ParseStps(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
     FALSE_RETURN_V_MSG_E(IsLastTrackValid(), Status::ERROR_INVALID_DATA, "Invalid current track");
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     Status ret = lastTrack_->sampleHelper->SetPartialSyncSampleParams(ctx->dataOffset, currentAtom.dataSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Set partial sync sample params failed");
     return Status::OK;
@@ -3447,14 +4033,14 @@ Status MPEG4AtomParser::ParseStps(MPEG4Atom currentAtom, int32_t depth, ParseCon
 Status MPEG4AtomParser::ParseTrex(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
     FALSE_RETURN_V_MSG_E(depth == MPEG4_DEPTH_TWO, Status::ERROR_INVALID_PARAMETER, "Invalid trex depth");
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     uint32_t trackId = 0;
     if (currentAtom.dataSize >= TREX_TRACK_ID_SIZE) {
         uint8_t trackIdData[TREX_TRACK_ID_SIZE];
         Status ret = dataReader_->ReadUintData(ctx->dataOffset + TREX_TRACK_ID_OFFSET, trackIdData,
             sizeof(trackIdData));
         if (ret == Status::OK) {
-            trackId = GetU32Value(trackIdData);
+            trackId = GetU32Value(trackIdData, sizeof(trackIdData));
         } else {
             MEDIA_LOG_W("Failed to read trex trackId");
         }
@@ -3697,7 +4283,7 @@ Status MPEG4AtomParser::FindNextMoof(int64_t& headerOffset, uint32_t& atomSize)
             FALSE_RETURN_V_MSG_E(atomData != nullptr, Status::ERROR_NO_MEMORY, "atomHeader is nullptr");
             ret = dataReader_->ReadUintData(headerOffset + atomHeaderSize, atomData.get(), atomDataSize);
             FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read atom data failed");
-            headerOffset += atomSize;
+            headerOffset += static_cast<int64_t>(atomSize);
         }
     } while (atomType != FourccType("moof"));
     return Status::OK;
@@ -3727,7 +4313,7 @@ Status MPEG4AtomParser::UpdateFragmentEntryAndOffset(bool inEntry, uint32_t frag
             FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
             size = GetU32Value(&atomHeader[0]);
             type = static_cast<int32_t>(GetU32Value(&atomHeader[typeOffset]));
-            currentOffset += size;
+            currentOffset += static_cast<int64_t>(size);
         } while (type != FourccType("mdat"));
         fragmentEntry_[fragIndex].nextAtomOffset = currentOffset;
     }
@@ -3740,7 +4326,7 @@ Status MPEG4AtomParser::UpdateFragmentEntryAndOffset(bool inEntry, uint32_t frag
         }
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
         uint32_t size = GetU32Value(&atomHeader[0]);
-        currentOffset += size;
+        currentOffset += static_cast<int64_t>(size);
         ret = dataReader_->ReadUintData(currentOffset, atomHeader, sizeof(atomHeader));
         if (ret == Status::END_OF_STREAM) {
             return Status::OK;
@@ -3762,7 +4348,7 @@ bool MPEG4AtomParser::UpdataMoofInfo(
         case FourccType("mfhd"):
             return ProcessMoofMfhd(atom, ret, currentOffset);
         case FourccType("traf"):
-            currentOffset += atom.headerSize;
+            currentOffset += static_cast<int64_t>(atom.headerSize);
             return true;
         case FourccType("tfhd"):
             return ProcessMoofTfhd(atom, ret, currentOffset);
@@ -3807,7 +4393,7 @@ Status MPEG4AtomParser::ParseMoof(const std::shared_ptr<Track>& track, int64_t o
     }
     int64_t sidxDts = inEntry ? fragmentEntry_[fragIndex].firstDts : -1;
     firstTrack_ = (firstTrack_ == nullptr) ? track : firstTrack_;
-    int64_t moofEndOffset = moofOffset_ + atomSize;
+    int64_t moofEndOffset = moofOffset_ + static_cast<int64_t>(atomSize);
     int64_t currentOffset = moofOffset_ + sizeof(uint64_t); // Skip size and type
     currentTrack_ = firstTrack_;
     ClearTrackSaizSaioState();
@@ -3905,19 +4491,13 @@ Status MPEG4AtomParser::ParseUdta(MPEG4Atom currentAtom, int32_t depth, ParseCon
 
 void MPEG4AtomParser::ParseLocationString(const std::string& locationStr)
 {
-    std::regex pattern(R"([+-]\d+\.\d+)");
-    std::sregex_iterator numbers(locationStr.cbegin(), locationStr.cend(), pattern);
-    std::sregex_iterator end;
+    std::array<std::string, MAX_LOCATION_FLOAT_COUNT> numbers {};
+    uint32_t cnt = 0;
+    ScanSignedFloatTokens(locationStr, numbers, cnt);
 
     const uint32_t minLocationNum = 2; // 至少需要两个数字：纬度和经度
-    auto cnt = static_cast<uint32_t>(std::distance(numbers, end));
     FALSE_RETURN_MSG_D(cnt >= minLocationNum, "Info format error");
-    SetToFormatIfConvertSuccess(mediaInfo_.general, Tag::MEDIA_LATITUDE, numbers->str(), ConvertValueType::FLOAT);
-    SetToFormatIfConvertSuccess(mediaInfo_.general, Tag::MEDIA_LONGITUDE, (++numbers)->str(), ConvertValueType::FLOAT);
-    if (cnt > minLocationNum) {
-        SetToFormatIfConvertSuccess(
-            mediaInfo_.general, Tag::MEDIA_ALTITUDE, (++numbers)->str(), ConvertValueType::FLOAT);
-    }
+    SetLocationMeta(mediaInfo_.general, numbers, cnt);
 }
 
 std::string GetCoverMimeType(uint32_t dataType)
@@ -4126,7 +4706,7 @@ Status MPEG4AtomParser::ParseTraditionalMetadata(MPEG4Atom currentAtom, std::str
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, lengthData, sizeof(lengthData));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read string length failed");
 
-    uint16_t stringLength = GetU16Value(lengthData);
+    uint16_t stringLength = GetU16Value(lengthData, sizeof(lengthData));
     constexpr uint16_t defaultSkipSize = 4;
     if (stringLength > currentAtom.dataSize - defaultSkipSize) {
         // 作为原始数据处理
@@ -4222,6 +4802,7 @@ std::string DecodeMacString(const uint8_t* data, size_t size)
 
 bool MPEG4AtomParser::SetMetadataValue(const std::string& key, const std::string& value, bool isTrackMetadata)
 {
+    std::string trimmedValue = TrimMetadataStringAtNul(value);
     static const std::map<std::string, TagType> keyToTagMap = {
         {"title",         Tag::MEDIA_TITLE},
         {"artist",        Tag::MEDIA_ARTIST},
@@ -4244,19 +4825,19 @@ bool MPEG4AtomParser::SetMetadataValue(const std::string& key, const std::string
     auto it = keyToTagMap.find(Converter::ToLower(key));
     if (it != keyToTagMap.end()) {
         std::string resultStr = "";
-        if (!Converter::IsUTF8(value) && Converter::IsGBK(value.c_str())) {
-            resultStr = Converter::ConvertGBKToUTF8(value);
+        if (!Converter::IsUTF8(trimmedValue) && Converter::IsGBK(trimmedValue.c_str())) {
+            resultStr = Converter::ConvertGBKToUTF8(trimmedValue);
         }
-        resultStr = resultStr.length() > 0 ? resultStr : value;
-        if (resultStr.length() > 0) {
-            mediaInfo_.general.SetData(it->second, resultStr);
-            if (isTrackMetadata && it->second == Tag::MEDIA_TITLE && IsLastTrackValid()) {
-                mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::MEDIA_TITLE>(resultStr);
-            }
+        resultStr = resultStr.length() > 0 ? resultStr : trimmedValue;
+        // FFmpeg av_dict_set preserves a recognized key whose value is an empty C string.
+        // TrimMetadataStringAtNul only applies C-string termination; it does not trim whitespace.
+        mediaInfo_.general.SetData(it->second, resultStr);
+        if (isTrackMetadata && it->second == Tag::MEDIA_TITLE && IsLastTrackValid()) {
+            mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::MEDIA_TITLE>(resultStr);
         }
         return true;
     } else if (key == "location") {
-        ParseLocationString(value);
+        ParseLocationString(trimmedValue);
         return true;
     }
     return false;
@@ -4303,13 +4884,51 @@ Status MPEG4AtomParser::SetMetadata(std::string& key, uint8_t* buffer, uint64_t 
         }
         default: { // UTF-8 string
             FALSE_RETURN_V_MSG_D(
-                dataType <= 1 || dataType == SUPPORT_DATA_TYPE, Status::OK, "Unsupport meta %{public}d", dataType);
-            std::string stringValue = std::string(reinterpret_cast<char*>(buffer), size);
-            if (!stringValue.empty()) {
-                userFormat_->SetData(key, stringValue);
-            }
+                dataType <= 1 || dataType == METADATA_TYPE_UTF8_SORT,
+                Status::OK, "Unsupport meta %{public}d", dataType);
+            SetUserStringMetadata(key, buffer, size);
             break;
         }
+    }
+    return Status::OK;
+}
+
+void MPEG4AtomParser::SetUserStringMetadata(const std::string& key, const uint8_t* buffer, uint64_t size)
+{
+    std::string stringValue = TrimMetadataStringAtNul(std::string(reinterpret_cast<const char*>(buffer), size));
+    if (!stringValue.empty()) {
+        userFormat_->SetData(key, stringValue);
+    }
+}
+
+Status MPEG4AtomParser::SetZeroLengthMetadataValue(
+    const std::string& key, uint32_t dataType, bool isTrackMetadata, bool isUserMetadata)
+{
+    if (dataType == METADATA_TYPE_FLOAT) {
+        return Status::OK;
+    }
+    if (isUserMetadata) {
+        const bool isSignedInteger =
+            dataType == METADATA_TYPE_SIGNED_INT || dataType == METADATA_TYPE_SIGNED_INT_ALT;
+        const bool isUnsignedInteger = dataType == METADATA_TYPE_UNSIGNED_INT;
+        if (!isSignedInteger && !isUnsignedInteger) {
+            return Status::OK;
+        }
+        FALSE_RETURN_V_NOLOG(userFormat_ != nullptr, Status::ERROR_NO_MEMORY);
+        if (isSignedInteger) {
+            userFormat_->SetData(key, static_cast<int32_t>(0));
+        } else {
+            // FFmpeg labels type 22 as unknown in its OHOS prefix, so the upper layer exports "0".
+            userFormat_->SetData(key, std::string("0"));
+        }
+        return Status::OK;
+    }
+    const bool isText = dataType == METADATA_TYPE_RESERVED || dataType == METADATA_TYPE_UTF8 ||
+        dataType == METADATA_TYPE_UTF8_SORT;
+    const bool isInteger = dataType == METADATA_TYPE_SIGNED_INT || dataType == METADATA_TYPE_UNSIGNED_INT ||
+        dataType == METADATA_TYPE_SIGNED_INT_ALT;
+    if ((isText || isInteger) && !SetMetadataValue(key, isInteger ? "0" : "", isTrackMetadata)) {
+        MEDIA_LOG_D("Skip unsupported zero-length metadata key: " PUBLIC_LOG_S, key.c_str());
     }
     return Status::OK;
 }
@@ -4317,7 +4936,18 @@ Status MPEG4AtomParser::SetMetadata(std::string& key, uint8_t* buffer, uint64_t 
 Status MPEG4AtomParser::ReadMetadataString(
     std::string& key, int64_t offset, uint64_t size, uint32_t dataType, ParseContext* parseCtx)
 {
-    FALSE_RETURN_V_NOLOG(size > 0, Status::OK);
+    const bool isTrackMeta = parseCtx != nullptr && lastTrack_ != nullptr &&
+        lastTrack_->codecParms.trackType == SUBTITLE_TYPE && parseCtx->path.size() >= 4 &&
+        parseCtx->path[0] == static_cast<uint32_t>(FourccType("moov")) &&
+        parseCtx->path[1] == static_cast<uint32_t>(FourccType("trak")) &&
+        (parseCtx->path[2] == static_cast<uint32_t>(FourccType("udta")) ||
+         parseCtx->path[2] == static_cast<uint32_t>(FourccType("ilst")));
+    if (size == 0) {
+        const bool isUserMeta = parseCtx != nullptr && parseCtx->isUserMeta;
+        // Standard metadata keeps empty text and integer zero. FFmpegFormatHelper skips prefix-only
+        // user text/buffer values, exports integer zero, and ignores float/unsupported values.
+        return SetZeroLengthMetadataValue(key, dataType, isTrackMeta, isUserMeta);
+    }
     FALSE_RETURN_V_MSG_E(size <= std::min(MPEG4_MAX_BOX_DATA_SIZE, static_cast<uint64_t>(SIZE_MAX - 1)),
         Status::ERROR_INVALID_DATA, "Invalid metadata size");
     auto buffer = std::make_unique<uint8_t[]>(size + 1);
@@ -4326,10 +4956,6 @@ Status MPEG4AtomParser::ReadMetadataString(
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read metadata string data failed");
 
     buffer[size] = '\0';
-    const bool isTrackMeta = parseCtx != nullptr && lastTrack_ != nullptr &&
-        lastTrack_->codecParms.trackType == SUBTITLE_TYPE && parseCtx->path.size() >= 4 &&
-        parseCtx->path[0] == FourccType("moov") && parseCtx->path[1] == FourccType("trak") &&
-        (parseCtx->path[2] == FourccType("udta") || parseCtx->path[2] == FourccType("ilst"));
     const bool isUserMeta = parseCtx != nullptr && parseCtx->isUserMeta;
     if (SetMetadataValue(key, std::string(reinterpret_cast<char*>(buffer.get()), size), isTrackMeta) && !isUserMeta) {
         return Status::OK;
@@ -4579,7 +5205,7 @@ Status MPEG4AtomParser::ParseFrma(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint8_t info[sizeof(uint32_t)] = {0};
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, info, sizeof(info));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read frma atom info failed");
-    uint32_t originalFormat = GetU32Value(info);
+    uint32_t originalFormat = GetU32Value(info, sizeof(info));
     std::string originalFormatStr = FourccToString(originalFormat);
     MEDIA_LOG_D("Parsing frma atom with original format: " PUBLIC_LOG_S, originalFormatStr.c_str());
     // For encrypted tracks (encv/enca), set mime type based on original format
@@ -4621,7 +5247,7 @@ Status MPEG4AtomParser::ParseSchm(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint32_t schemeType = GetU32Value(&schmData[4]);
     lastTrack_->drmInfo.schemeType = schemeType;
     MEDIA_LOG_I("ParseSchm: scheme_type=%.4s (0x%08X)", FourccToString(schemeType).c_str(), schemeType);
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     return Status::OK;
 }
 
@@ -4661,7 +5287,7 @@ Status MPEG4AtomParser::ParsePssh(MPEG4Atom currentAtom, int32_t depth, ParseCon
         uint8_t sizeData[sizeof(uint32_t)];
         ret = dataReader_->ReadUintData(dataOffset, sizeData, sizeof(sizeData));
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read pssh data size failed");
-        psshDataSize = GetU32Value(sizeData);
+        psshDataSize = GetU32Value(sizeData, sizeof(sizeData));
         dataOffset += sizeof(sizeData);
     } else if (version == 1) {
         FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= MIN_PSSH_SIZE + sizeof(uint32_t),
@@ -4669,7 +5295,7 @@ Status MPEG4AtomParser::ParsePssh(MPEG4Atom currentAtom, int32_t depth, ParseCon
         uint8_t kidCountData[sizeof(uint32_t)];
         ret = dataReader_->ReadUintData(dataOffset, kidCountData, sizeof(kidCountData));
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read pssh kid count failed");
-        uint32_t kidCount = GetU32Value(kidCountData);
+        uint32_t kidCount = GetU32Value(kidCountData, sizeof(kidCountData));
         dataOffset += sizeof(kidCountData);
         FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= MIN_PSSH_SIZE + sizeof(uint32_t) +
             static_cast<uint64_t>(kidCount) * PSSH_UUID_SIZE + sizeof(uint32_t),
@@ -4678,12 +5304,12 @@ Status MPEG4AtomParser::ParsePssh(MPEG4Atom currentAtom, int32_t depth, ParseCon
         uint8_t sizeData[sizeof(uint32_t)];
         ret = dataReader_->ReadUintData(dataOffset, sizeData, sizeof(sizeData));
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read pssh data size failed");
-        psshDataSize = GetU32Value(sizeData);
+        psshDataSize = GetU32Value(sizeData, sizeof(sizeData));
         dataOffset += sizeof(sizeData);
     }
     ret = BuildPsshInfo(ctx->offset, uuidData, static_cast<uint32_t>(currentAtom.size));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Build pssh info failed");
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     (void) psshDataSize;
     return Status::OK;
 }
@@ -4712,6 +5338,13 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, tencData, readSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tenc data failed");
     uint8_t version = tencData[0];
+    // KID must be fully readable: tenc v0 needs 24 bytes (2 reserved), v1 needs 23 bytes
+    // (patternByte). Rejecting on MIN_TENC_SIZE alone would read uninitialized bytes when
+    // version and box size mismatch. Unknown versions are treated as v1, same as FFmpeg.
+    uint32_t requiredSize = (version == 0) ? TENC_V0_KID_OFFSET + TENC_KID_SIZE :
+        TENC_V1_KID_OFFSET + TENC_KID_SIZE;
+    FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= requiredSize, Status::ERROR_INVALID_DATA,
+        "tenc box too small for version " PUBLIC_LOG_U32, version);
     // tenc v0: [version+flags(4)][reserved(1)][reserved(1)][isProtected(1)][perSampleIvSize(1)][KID(16)]
     // tenc v1: [version+flags(4)][patternByte(1)][isProtected(1)][perSampleIvSize(1)][KID(16)]
     uint32_t isProtectedOffset = (version == 0) ? TENC_V0_IS_PROTECTED_OFFSET : TENC_V1_IS_PROTECTED_OFFSET;
@@ -4724,9 +5357,9 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     lastTrack_->drmInfo.isEncrypted = (defaultIsProtected != 0);
     lastTrack_->drmInfo.perSampleIvSize = defaultPerSampleIvSize;
     errno_t memcpyRet = memcpy_s(lastTrack_->drmInfo.defaultCencInfo.keyId,
-        sizeof(lastTrack_->drmInfo.defaultCencInfo.keyId), &tencData[kidOffset], PSSH_UUID_SIZE);
+        sizeof(lastTrack_->drmInfo.defaultCencInfo.keyId), &tencData[kidOffset], TENC_KID_SIZE);
     FALSE_RETURN_V_MSG_E(memcpyRet == EOK, Status::ERROR_INVALID_OPERATION, "Copy tenc keyId failed");
-    lastTrack_->drmInfo.defaultCencInfo.keyIdLen = PSSH_UUID_SIZE;
+    lastTrack_->drmInfo.defaultCencInfo.keyIdLen = TENC_KID_SIZE;
     bool ivSizeInvalid = false;
     if (defaultPerSampleIvSize != 0 && defaultPerSampleIvSize != DRM_IV_SIZE_8 &&
             defaultPerSampleIvSize != DRM_IV_SIZE_16) {
@@ -4745,7 +5378,7 @@ Status MPEG4AtomParser::ParseTenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     ret = ReadTencDefaultConstantIV(ctx, kidOffset, defaultIsProtected, defaultPerSampleIvSize, ivSizeInvalid);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tenc default constant IV failed");
     lastTrack_->drmInfo.defaultCencInfo.mode = 0; // AV_DRM_CENC_INFO_KEY_IV_SUBSAMPLES_SET
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     return Status::OK;
 }
 
@@ -4788,13 +5421,13 @@ Status MPEG4AtomParser::ParseSenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     // fMP4 per-sample encryption info lives in moof, not moov. Skip moov-level senc to avoid
     // polluting sampleEncryptionEntries with stale/default entries that shift moof indices.
     if (depth > 0) {
-        ctx->offset += currentAtom.size;
+        ctx->offset += static_cast<int64_t>(currentAtom.size);
         return Status::OK;
     }
     // If current fragment already has encryption info (from saiz/saio), ignore duplicate senc.
     // Use currentFragmentIndexBase as the boundary: entries before it belong to previous fragments.
     if (lastTrack_->drmInfo.sampleEncryptionEntries.size() > lastTrack_->currentFragmentIndexBase) {
-        ctx->offset += currentAtom.size;
+        ctx->offset += static_cast<int64_t>(currentAtom.size);
         return Status::OK;
     }
     FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= MIN_SENC_SIZE, Status::ERROR_INVALID_DATA, "senc box too small");
@@ -4805,7 +5438,7 @@ Status MPEG4AtomParser::ParseSenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     bool useSubsamples = (flags & SENC_FLAGS_SUBSAMPLE_ENCRYPTION) != 0 ||
         (flags & SENC_FLAGS_PIFF_SAMPLE_ENCRYPTION) != 0;
     uint32_t sampleCount = GetU32Value(&headerData[4]);
-    uint32_t dataOffset = ctx->dataOffset + sizeof(headerData);
+    uint32_t dataOffset = static_cast<uint32_t>(ctx->dataOffset + static_cast<int64_t>(sizeof(headerData)));
     size_t baseIndex = lastTrack_->drmInfo.sampleEncryptionEntries.size();
     lastTrack_->drmInfo.sampleEncryptionEntries.resize(baseIndex + sampleCount);
     for (uint32_t i = 0; i < sampleCount; ++i) {
@@ -4813,7 +5446,7 @@ Status MPEG4AtomParser::ParseSenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
             ctx->dataOffset + currentAtom.dataSize);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Parse senc sample entry failed");
     }
-    ctx->offset += currentAtom.size;
+    ctx->offset += static_cast<int64_t>(currentAtom.size);
     return Status::OK;
 }
 
@@ -4838,7 +5471,7 @@ Status MPEG4AtomParser::ParseSencSampleEntry(uint32_t& dataOffset, size_t entryI
     uint8_t subsampleCountData[SUBSAMPLE_COUNT_SIZE];
     Status ret = dataReader_->ReadUintData(dataOffset, subsampleCountData, sizeof(subsampleCountData));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read senc subsample count failed");
-    uint16_t subsampleCount = GetU16Value(subsampleCountData);
+    uint16_t subsampleCount = GetU16Value(subsampleCountData, sizeof(subsampleCountData));
     dataOffset += sizeof(subsampleCountData);
     lastTrack_->drmInfo.sampleEncryptionEntries[entryIndex].subSamples.resize(subsampleCount);
     for (uint16_t j = 0; j < subsampleCount; ++j) {
@@ -4894,9 +5527,11 @@ Status MPEG4AtomParser::ParseSaiz(const MPEG4Atom& atom)
                 return Status::OK;
             }
         } else {
-            if ((auxInfoType == FourccType("cenc") || auxInfoType == FourccType("cens") ||
-                 auxInfoType == FourccType("cbc1") || auxInfoType == FourccType("cbcs")) &&
-                auxInfoParam == 0) {
+            if ((auxInfoType == static_cast<uint32_t>(FourccType("cenc")) ||
+                 auxInfoType == static_cast<uint32_t>(FourccType("cens")) ||
+                 auxInfoType == static_cast<uint32_t>(FourccType("cbc1")) ||
+                 auxInfoType == static_cast<uint32_t>(FourccType("cbcs"))) &&
+                 auxInfoParam == 0) {
                 MEDIA_LOG_E("Saw encrypted saiz without schm/tenc");
                 return Status::ERROR_INVALID_DATA;
             } else {
@@ -4950,10 +5585,8 @@ Status MPEG4AtomParser::ParseSaizBody(int64_t dataOffset, const MPEG4Atom& atom)
 Status MPEG4AtomParser::ParseSaio(const MPEG4Atom& atom)
 {
     FALSE_RETURN_V_MSG_E(currentTrack_ != nullptr, Status::ERROR_NULL_POINTER, "Current track is null");
-    if (currentTrack_->drmInfo.auxiliaryOffsetsCount > 0) {
-        MEDIA_LOG_E("Duplicate saio atom within same moof");
-        return Status::ERROR_INVALID_DATA;
-    }
+    FALSE_RETURN_V_MSG_E(currentTrack_->drmInfo.auxiliaryOffsetsCount <= 0, Status::ERROR_INVALID_DATA,
+                         "Duplicate saio atom within same moof");
     FALSE_RETURN_V_MSG_E(atom.dataSize >= MIN_SAIO_SIZE, Status::ERROR_INVALID_DATA, "saio box too small");
 
     uint8_t headerData[MIN_SAIO_SIZE];
@@ -4986,9 +5619,11 @@ Status MPEG4AtomParser::ParseSaio(const MPEG4Atom& atom)
                 return Status::OK;
             }
         } else {
-            if ((auxInfoType == FourccType("cenc") || auxInfoType == FourccType("cens") ||
-                 auxInfoType == FourccType("cbc1") || auxInfoType == FourccType("cbcs")) &&
-                auxInfoParam == 0) {
+            if ((auxInfoType == static_cast<uint32_t>(FourccType("cenc")) ||
+                 auxInfoType == static_cast<uint32_t>(FourccType("cens")) ||
+                 auxInfoType == static_cast<uint32_t>(FourccType("cbc1")) ||
+                 auxInfoType == static_cast<uint32_t>(FourccType("cbcs"))) &&
+                 auxInfoParam == 0) {
                 MEDIA_LOG_E("Saw encrypted saio without schm/tenc");
                 return Status::ERROR_INVALID_DATA;
             } else {
@@ -5014,7 +5649,7 @@ Status MPEG4AtomParser::ReadSaioOffsetEntries(int64_t dataOffset, uint8_t versio
     Status ret = dataReader_->ReadUintData(dataOffset, countData, sizeof(countData));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read saio entry count failed");
 
-    uint32_t entryCount = GetU32Value(countData);
+    uint32_t entryCount = GetU32Value(countData, sizeof(countData));
     dataOffset += SAIO_ENTRY_COUNT_SIZE;
 
     uint32_t offsetSize = (version == 0) ? 4 : 8;
@@ -5027,16 +5662,26 @@ Status MPEG4AtomParser::ReadSaioOffsetEntries(int64_t dataOffset, uint8_t versio
     currentTrack_->drmInfo.auxiliaryOffsetsCount = entryCount;
 
     int64_t baseOffset = moofOffset_;
+    int64_t newDataOffset(0);
+    uint64_t newAuxiliaryOffsets(0);
     for (uint32_t i = 0; i < entryCount; ++i) {
         uint8_t offsetData[8];
         ret = dataReader_->ReadUintData(dataOffset, offsetData, offsetSize);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read saio offset failed");
         if (version == 0) {
-            currentTrack_->drmInfo.auxiliaryOffsets[i] = GetU32Value(offsetData) + baseOffset;
+            newAuxiliaryOffsets = static_cast<uint64_t>(
+                static_cast<int64_t>(GetU32Value(offsetData, sizeof(offsetData))) + baseOffset);
         } else {
-            currentTrack_->drmInfo.auxiliaryOffsets[i] = GetU64Value(offsetData) + baseOffset;
+            newAuxiliaryOffsets = static_cast<uint64_t>(
+                static_cast<int64_t>(GetU64Value(offsetData, sizeof(offsetData))) + baseOffset);
         }
-        dataOffset += offsetSize;
+        currentTrack_->drmInfo.auxiliaryOffsets[i] = newAuxiliaryOffsets;
+        if (__builtin_add_overflow(dataOffset, static_cast<int64_t>(offsetSize), &newDataOffset)) {
+            MEDIA_LOG_E("ReadSaioOffsetEntries dataOffset overflow");
+            continue;
+        }
+        dataOffset = newDataOffset;
+        newDataOffset = 0;
     }
 
     if (currentTrack_->drmInfo.auxiliaryInfoSampleCount > 0) {
@@ -5096,7 +5741,7 @@ Status MPEG4AtomParser::ParseAuxiliarySampleEntry(int64_t& auxiliaryOffset, size
         entry.iv.resize(drmInfo.perSampleIvSize);
         Status ret = dataReader_->ReadUintData(auxiliaryOffset, entry.iv.data(), drmInfo.perSampleIvSize);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read auxiliary IV failed");
-        auxiliaryOffset += drmInfo.perSampleIvSize;
+        auxiliaryOffset += static_cast<int64_t>(drmInfo.perSampleIvSize);
     }
 
     if (sampleInfoSize <= drmInfo.perSampleIvSize) {
@@ -5107,7 +5752,7 @@ Status MPEG4AtomParser::ParseAuxiliarySampleEntry(int64_t& auxiliaryOffset, size
     uint8_t subsampleCountData[SUBSAMPLE_COUNT_SIZE];
     Status ret = dataReader_->ReadUintData(auxiliaryOffset, subsampleCountData, sizeof(subsampleCountData));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read auxiliary subsample count failed");
-    uint16_t subsampleCount = GetU16Value(subsampleCountData);
+    uint16_t subsampleCount = GetU16Value(subsampleCountData, sizeof(subsampleCountData));
     auxiliaryOffset += SUBSAMPLE_COUNT_SIZE;
 
     uint32_t expectedSize = drmInfo.perSampleIvSize + SUBSAMPLE_COUNT_SIZE +
@@ -5144,8 +5789,8 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint32_t bitmap = GetU32Value(&chanData[8]);
     uint32_t entryNum = GetU32Value(&chanData[12]);
     uint32_t currentOffset = entryOffset;
-    int64_t channelSets = 0;
-    int64_t channelLayoutMask = 0;
+    uint64_t channelSets = 0;
+    uint64_t channelLayoutMask = 0;
     uint64_t requiredSize = entryOffset + static_cast<uint64_t>(entryNum) * chanEntrySize;
     FALSE_RETURN_V(currentAtom.dataSize >= requiredSize, Status::OK);
 
@@ -5153,20 +5798,22 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
         uint32_t channelLabel = GetU32Value(&chanData[currentOffset]);
         currentOffset += chanEntrySize;
         if (layoutTag == 0) {
-            int64_t channelSet = ReadChannelSet(channelLabel);
+            uint64_t channelSet = ReadChannelSet(channelLabel);
             if (channelSet == 0) {
                 channelSets = 0;
                 break;
             }
-            uint64_t tempChannelSets = static_cast<uint64_t>(channelSets);
-            channelSets = static_cast<int64_t>(tempChannelSets | tempChannelSets);
+            channelSets = channelSets | channelSet;
         }
     }
     channelLayoutMask = layoutTag == 0 ? (channelSets ? channelSets : 0) : GetChannelLayoutByBitmap(layoutTag, bitmap);
     if (channelLayoutMask) {
         auto audioParser = std::make_shared<MPEG4AudioParser>();
         FALSE_RETURN_V_MSG_E(audioParser != nullptr, Status::ERROR_NO_MEMORY, "Failed create audioParser");
-        AudioChannelLayout layout = audioParser->FindValidChannelLayout(static_cast<uint64_t>(channelLayoutMask));
+        AudioChannelLayout layout = audioParser->FindValidChannelLayout(channelLayoutMask);
+        // Aligned with the full FFmpeg pipeline (ff_mov_read_chan + ffmpeg_demuxer
+        // ConvertFFToOHAudioChannelLayoutV2): when the chan mask maps to no standard OH
+        // layout, both sides fall back to GetDefaultChannelLayout(channelCount).
         if (layout == AudioChannelLayout::UNKNOWN) {
             int32_t channelCount = 0;
             FALSE_RETURN_V_MSG_E(
@@ -5212,9 +5859,25 @@ Status MPEG4AtomParser::MPEG4ParseHeader(const std::shared_ptr<DataSource>& sour
     while ((seekable == Seekable::UNSEEKABLE && !(moovFound_ && hasMdatBox_)) ||
            (seekable == Seekable::SEEKABLE && !hasMoofBox_) ||
            (seekable == Seekable::SEEKABLE && hasMoofBox_)) {
-        if (sizeRet == Status::OK && ctx_.offset >= static_cast<int64_t>(dataSourceSize)) {
-            MEDIA_LOG_D("Reached end of data source at offset: " PUBLIC_LOG_D64, ctx_.offset);
-            break;
+        if (sizeRet == Status::OK && ctx_.offset >= 0) {
+            // FFmpeg's mov demuxer stops at EOF when fewer than a full atom header remains and
+            // keeps the already parsed moov. Trailing bytes that cannot form an atom header
+            // (e.g. an mp4 with 7 trailing invalid bytes) are ignored instead of failing init.
+            // GetSize returns an unsigned size, so the comparison deliberately stays unsigned:
+            // casting a size beyond INT64_MAX to int64 would wrap negative and turn every
+            // offset into EOF, while a non-OK GetSize (unknown size) skips this check and
+            // parsing continues until the reader reports end of stream. Files smaller than
+            // MP4_ATOM_HEADER_SIZE stop here and are rejected by the moovFound_ check below.
+            // The offset >= 0 guard keeps a negative (corrupt) offset out of this EOF
+            // tolerance: wrapping it to uint64 would satisfy offset >= dataSourceSize and
+            // break, silently masking the real parse error once moovFound_ is set. A negative
+            // offset instead falls through to the atom reader and fails with the real error.
+            const uint64_t offset = static_cast<uint64_t>(ctx_.offset);
+            if (offset >= dataSourceSize || dataSourceSize - offset <
+                static_cast<uint64_t>(DEFAULT_HEAD_SIZE)) {
+                MEDIA_LOG_D("Reached end of data source at offset: " PUBLIC_LOG_D64, ctx_.offset);
+                break;
+            }
         }
         int64_t originalOffset = ctx_.offset;
         int32_t depth = 0;
@@ -5462,6 +6125,7 @@ Status MPEG4AtomParser::HandleAtomSourceRange(MPEG4Atom& atom, const std::string
             FALSE_RETURN_V_MSG_E(remainingSize >= atomInfoSize, Status::ERROR_INVALID_DATA,
                 "Invalid trailing unknown atom size");
             atom.effectiveSize = remainingSize;
+            atom.trailingTrimmed = true;
             MEDIA_LOG_W("Trim trailing unknown atom: offset " PUBLIC_LOG_D64 ", type " PUBLIC_LOG_S
                 ", source size " PUBLIC_LOG_U64, ctx->offset, typeStr.c_str(), dataSourceSize);
         } else if (atomExceedsSource) {
@@ -5539,7 +6203,10 @@ Status MPEG4AtomParser::MPEG4ParseAtom(int32_t depth, ParseContext* ctx)
     FALSE_RETURN_V_MSG_E(atom.effectiveSize >= static_cast<uint64_t>(ctx->dataOffset - ctx->offset),
         Status::ERROR_INVALID_DATA, "Invalid atom effective size");
     atom.dataSize = atom.effectiveSize - static_cast<uint64_t>(ctx->dataOffset - ctx->offset);
-    if (atom.type != MDAT_ATOM_TYPE && atom.dataSize > MAX_NON_MDAT_ATOM_PAYLOAD_SIZE) {
+    // A trailing unknown atom trimmed to the source end is skipped by length without reading
+    // its payload, so the non-mdat payload limit does not apply to it.
+    if (!atom.trailingTrimmed && atom.type != MDAT_ATOM_TYPE &&
+        atom.dataSize > MAX_NON_MDAT_ATOM_PAYLOAD_SIZE) {
         MEDIA_LOG_E("Non-mdat atom payload too large: type " PUBLIC_LOG_S ", payload " PUBLIC_LOG_U64
             ", max " PUBLIC_LOG_U64, atomTypeStr.c_str(), atom.dataSize, MAX_NON_MDAT_ATOM_PAYLOAD_SIZE);
         return Status::ERROR_INVALID_DATA;
@@ -5594,9 +6261,856 @@ auto MPEG4AtomParser::FindAtomParser(const MPEG4Atom& atom, ParseContext* ctx) -
 }
 
 
+namespace {
+struct AacProbeStream {
+    std::shared_ptr<MPEG4AtomParser::Track> track;
+    uint32_t sampleIndex = 0;
+    MPEG4SampleHelper::SampleIndexView view;
+    bool hasView = false;
+    int64_t dtsUs = 0;
+    bool isAac = false;
+    // FFmpeg avformat_find_stream_info per-stream probe state (demux.c).
+    uint32_t nbFrames = 0;          // codec_info_nb_frames
+    uint32_t durationCount = 0;     // packets with strictly increasing dts
+    int64_t codecInfoDuration = 0;  // codec_info_duration in track time-scale ticks
+    int64_t firstDtsUs = 0;
+    int64_t lastDtsUs = 0;
+    bool hasDts = false;
+    bool aacFrameValid = false;     // a reached AAC sample passed the probe check
+    std::vector<uint8_t> aacProbeScratch;  // reused sample buffer, grown on demand
+};
+
+bool LoadAacProbeStreamView(AacProbeStream& stream)
+{
+    if (stream.hasView) {
+        return true;
+    }
+    if (stream.sampleIndex >= stream.track->sampleHelper->GetSampleCount()) {
+        return false;
+    }
+    if (stream.track->sampleHelper->GetSampleIndexView(stream.sampleIndex, stream.view) != Status::OK) {
+        stream.sampleIndex = UINT32_MAX;
+        return false;
+    }
+    stream.dtsUs = 0;
+    if (ConvertRoundedTimeScale(stream.view.dts, FFMPEG_AV_TIME_BASE_US, stream.track->timeScale,
+        &stream.dtsUs) != Status::OK) {
+        stream.sampleIndex = UINT32_MAX;
+        stream.hasView = false;
+        return false;
+    }
+    stream.hasView = true;
+    return true;
+}
+
+bool CollectAacProbeStreams(const std::shared_ptr<MPEG4AtomParser::Track>& firstTrack, const MediaInfo& mediaInfo,
+    std::vector<AacProbeStream>& streams, size_t& pendingAacTracks)
+{
+    for (auto track = firstTrack; track != nullptr; track = track->next) {
+        if (track->sampleHelper == nullptr || track->trackIndex >= mediaInfo.tracks.size() ||
+            track->timeScale <= 0 || track->sampleHelper->GetSampleCount() == 0) {
+            continue;
+        }
+        AacProbeStream stream;
+        stream.track = track;
+        std::string mime;
+        stream.isAac = mediaInfo.tracks[track->trackIndex].Get<Tag::MIME_TYPE>(mime) &&
+            mime == MimeType::AUDIO_AAC;
+        if (stream.isAac) {
+            pendingAacTracks++;
+        }
+        streams.push_back(stream);
+    }
+    return pendingAacTracks > 0;
+}
+
+bool IsAacProbeStreamBetter(const AacProbeStream& stream, const AacProbeStream& best, bool orderByPosOnly)
+{
+    if (orderByPosOnly) {
+        return stream.view.pos < best.view.pos;
+    }
+    // |dtsUs - best.dtsUs| can exceed INT64_MAX, so subtract larger from smaller and saturate.
+    const int64_t laterDts = stream.dtsUs > best.dtsUs ? stream.dtsUs : best.dtsUs;
+    const int64_t earlierDts = stream.dtsUs > best.dtsUs ? best.dtsUs : stream.dtsUs;
+    int64_t dtsDiff = 0;
+    if (__builtin_sub_overflow(laterDts, earlierDts, &dtsDiff)) {
+        dtsDiff = std::numeric_limits<int64_t>::max();
+    }
+    if (dtsDiff <= FFMPEG_MOV_TIEBREAK_DIFF_US) {
+        return stream.view.pos < best.view.pos;
+    }
+    return stream.dtsUs < best.dtsUs;
+}
+
+int32_t SelectNextAacProbeStream(std::vector<AacProbeStream>& streams, bool orderByPosOnly)
+{
+    int32_t bestStream = -1;
+    AacProbeStream best;
+    for (size_t i = 0; i < streams.size(); ++i) {
+        AacProbeStream& stream = streams[i];
+        if (!LoadAacProbeStreamView(stream)) {
+            continue;
+        }
+        if (bestStream < 0 || IsAacProbeStreamBetter(stream, best, orderByPosOnly)) {
+            bestStream = static_cast<int32_t>(i);
+            best = stream;
+        }
+    }
+    return bestStream;
+}
+
+// AAC raw-data-stream element ids and bit counts (ISO/IEC 14496-3); the probe
+// mirrors the checks the FFmpeg AAC decoder applies to the first reached packet:
+// it validates the first audio element (FIL/DSE skipped) up to the first channel's
+// band types, which is where valid frames and structurally broken frames diverge in
+// the FFmpeg decode path (decode_frame_ga -> decode_cpe/ff_aac_decode_ics ->
+// decode_band_types). Later scalefactor/spectrum Huffman data is left unchecked.
+constexpr uint32_t AAC_ELEMENT_TYPE_BITS = 3;
+constexpr uint32_t AAC_ELEMENT_ID_BITS = 4;
+constexpr uint32_t AAC_ELEMENT_SCE = 0;
+constexpr uint32_t AAC_ELEMENT_CPE = 1;
+constexpr uint32_t AAC_ELEMENT_CCE = 2;
+constexpr uint32_t AAC_ELEMENT_LFE = 3;
+constexpr uint32_t AAC_ELEMENT_DSE = 4;
+constexpr uint32_t AAC_ELEMENT_PCE = 5;
+constexpr uint32_t AAC_ELEMENT_FIL = 6;
+constexpr uint32_t AAC_ELEMENT_END = 7;
+constexpr uint32_t AAC_ASC_MIN_SIZE = 2;
+constexpr uint32_t AAC_FIL_COUNT_ESCAPE = 15;
+constexpr uint32_t AAC_FIL_COUNT_ESCAPE_BASE = 14;
+constexpr uint32_t AAC_DSE_COUNT_ESCAPE = 255;
+constexpr uint32_t AAC_DSE_COUNT_BITS = 8;
+constexpr uint32_t AAC_CCE_NUM_COUPLED_BITS = 3;
+constexpr uint32_t AAC_CCE_ID_SELECT_BITS = 4;
+constexpr uint32_t AAC_CCE_CH_SELECT_BITS = 2;
+constexpr uint32_t AAC_CCE_SCALE_BITS = 2;
+constexpr uint32_t AAC_PCE_OBJECT_TYPE_BITS = 2;
+constexpr uint32_t AAC_PCE_SAMPLING_INDEX_BITS = 4;
+constexpr uint32_t AAC_PCE_CHANNEL_COUNT_BITS = 4;
+constexpr uint32_t AAC_PCE_NUM_LFE_BITS = 2;
+constexpr uint32_t AAC_PCE_NUM_ASSOC_BITS = 3;
+constexpr uint32_t AAC_PCE_TAG_BITS = 4;
+constexpr uint32_t AAC_PCE_MATRIX_MIXDOWN_BITS = 3;
+constexpr uint32_t AAC_PCE_COMMENT_LEN_BITS = 8;
+constexpr uint32_t AAC_EXTENSION_TYPE_BITS = 4;
+constexpr uint32_t AAC_GLOBAL_GAIN_BITS = 8;
+// A single AAC raw-data block never approaches the probe budget; this bounds the
+// per-sample validation buffer so a corrupt stsz cannot force a multi-MB allocation.
+constexpr int64_t AAC_MAX_FRAME_VALIDATE_SIZE = 16 * 1024;
+constexpr uint32_t AAC_ICS_RESERVED_BITS = 1;
+constexpr uint32_t AAC_WINDOW_SEQUENCE_BITS = 2;
+constexpr uint32_t AAC_WINDOW_SHAPE_BITS = 1;
+// FFmpeg enum WindowSequence (libavcodec/aac.h): ONLY_LONG_SEQUENCE=0,
+// LONG_START_SEQUENCE=1, EIGHT_SHORT_SEQUENCE=2, LONG_STOP_SEQUENCE=3.
+constexpr uint32_t AAC_WINDOW_SEQUENCE_EIGHT_SHORT = 2;
+constexpr uint32_t AAC_MAX_SFB_SHORT_BITS = 4;
+constexpr uint32_t AAC_MAX_SFB_LONG_BITS = 6;
+constexpr uint32_t AAC_SCALE_FACTOR_GROUPING_BITS = 7;
+constexpr uint32_t AAC_SECTION_TYPE_BITS = 4;
+// FFmpeg decode_band_types rejects sect_band_type == 12 ("invalid band type");
+// all other 4-bit values, including ZERO_HCB(0), NOISE_HCB(13) and the two
+// INTENSITY codes, are accepted and consume the same sect_len_incr field.
+constexpr uint32_t AAC_SECTION_TYPE_INVALID = 12;
+constexpr uint32_t AAC_BAND_INCR_LONG_BITS = 5;
+constexpr uint32_t AAC_BAND_INCR_SHORT_BITS = 3;
+constexpr uint32_t AAC_MS_MASK_PRESENT_BITS = 2;
+constexpr uint32_t AAC_MS_MASK_PRESENT_INVALID = 3;
+constexpr uint32_t AAC_SINGLE_BIT = 1;
+constexpr uint32_t AAC_PROBE_MAX_READ_BITS = 8;
+constexpr int32_t AAC_PROBE_READ_FAILED = -1;
+static_assert(AAC_PROBE_MAX_READ_BITS <= 8, "AacProbeBitReader::Read narrowing cast relies on at most 8 bits");
+constexpr uint32_t AAC_ASC_SF_INDEX_MASK = 0x07;
+constexpr uint32_t AAC_ASC_SF_INDEX_SHIFT = 1;
+constexpr uint32_t AAC_ASC_SF_INDEX_HIGH_BIT_SHIFT = 7;
+constexpr uint32_t AAC_NUM_SWB_TABLE_SIZE = 13;
+constexpr std::array<uint8_t, AAC_NUM_SWB_TABLE_SIZE> AAC_NUM_SWB_1024 = {
+    41, 41, 47, 49, 49, 51, 47, 47, 43, 43, 43, 40, 40};
+constexpr std::array<uint8_t, AAC_NUM_SWB_TABLE_SIZE> AAC_NUM_SWB_128 = {
+    12, 12, 12, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15};
+
+class AacProbeBitReader {
+public:
+    AacProbeBitReader(const uint8_t* data, size_t size) : data_(data)
+    {
+        if (__builtin_mul_overflow(size, AAC_BITS_PER_BYTE, &totalBits_)) {
+            totalBits_ = 0;
+        }
+    }
+
+    size_t BitsLeft() const
+    {
+        return totalBits_ > pos_ ? totalBits_ - pos_ : 0;
+    }
+
+    int32_t Read(uint8_t numBits)
+    {
+        if (numBits == 0 || static_cast<uint32_t>(numBits) > AAC_PROBE_MAX_READ_BITS ||
+            static_cast<size_t>(numBits) > BitsLeft()) {
+            return AAC_PROBE_READ_FAILED;
+        }
+        uint32_t value = 0;
+        for (uint8_t i = 0; i < numBits; ++i) {
+            const size_t bitPos = pos_ + i;
+            const uint32_t byteValue = static_cast<uint32_t>(data_[bitPos / AAC_BITS_PER_BYTE]);
+            const uint32_t bitOffset = static_cast<uint32_t>(bitPos % AAC_BITS_PER_BYTE);
+            const uint32_t bitShift = static_cast<uint32_t>(AAC_BITS_PER_BYTE - 1U) - bitOffset;
+            value = (value << 1U) | ((byteValue >> bitShift) & AAC_SINGLE_BIT);
+        }
+        pos_ += numBits;
+        // numBits is capped at AAC_PROBE_MAX_READ_BITS (8), so value never exceeds 255 and the
+        // narrowing cast to int32_t is always well-defined (never touches the sign bit).
+        return static_cast<int32_t>(value);
+    }
+
+    bool Skip(uint32_t numBits)
+    {
+        if (numBits > BitsLeft()) {
+            return false;
+        }
+        pos_ += numBits;
+        return true;
+    }
+
+    bool AlignToByte()
+    {
+        const size_t toSkip = (AAC_BITS_PER_BYTE - pos_ % AAC_BITS_PER_BYTE) % AAC_BITS_PER_BYTE;
+        return Skip(toSkip);
+    }
+
+    size_t Pos() const
+    {
+        return pos_;
+    }
+
+    // FFmpeg relative_align_get_bits: skip to the byte phase of referencePosition.
+    // The reference is the raw-data-block start, so the current position is usually
+    // already past it; FFmpeg computes (ref - count) & 7 with signed ints, where a
+    // negative delta still maps to the next byte phase via modulo-8 bit arithmetic.
+    // Convert explicitly instead of relying on a signed-to-unsigned cast: when the
+    // position is already past the reference, the negative delta is normalized with
+    // (8 - diff % 8) % 8, so all arithmetic and the bitwise mask stay on unsigned.
+    bool AlignToByteRelative(size_t referencePosition)
+    {
+        if (referencePosition > totalBits_ || pos_ > totalBits_) {
+            return false;
+        }
+        size_t toSkip = 0;
+        if (referencePosition >= pos_) {
+            toSkip = (referencePosition - pos_) & (AAC_BITS_PER_BYTE - 1);
+        } else {
+            toSkip = (AAC_BITS_PER_BYTE - (pos_ - referencePosition) % AAC_BITS_PER_BYTE) %
+                AAC_BITS_PER_BYTE;
+        }
+        return Skip(toSkip);
+    }
+
+private:
+    const uint8_t* data_;
+    size_t totalBits_ = 0;
+    size_t pos_ = 0;
+};
+
+bool IsProbeVideoStream(const AacProbeStream& stream)
+{
+    const auto& helper = stream.track->sampleHelper;
+    return helper != nullptr && NeedParseVideoInfo(helper->mimeType_, helper->trackType_);
+}
+
+double GetProbeAvgFrameRate(const AacProbeStream& stream)
+{
+    if (!IsProbeVideoStream(stream) || stream.track->timeScale <= 0) {
+        return 0;
+    }
+    const auto& helper = stream.track->sampleHelper;
+    const int64_t totalSamples = helper->GetRawSampleCount();
+    const int64_t totalDuration = helper->GetRawTotalDuration();
+    if (totalSamples > 0 && totalDuration > 0) {
+        return static_cast<double>(stream.track->timeScale) * totalSamples / totalDuration;
+    }
+    return 0;
+}
+
+bool IsProbeStreamFpsDone(const AacProbeStream& stream)
+{
+    if (!IsProbeVideoStream(stream)) {
+        return true;
+    }
+    const auto& helper = stream.track->sampleHelper;
+    if (helper == nullptr) {
+        return true;
+    }
+    const int64_t totalDuration = helper->GetRawTotalDuration();
+    const uint32_t sttsCount = helper->GetSttsEntryCount();
+    // mov.c sets r_frame_rate only for a single stts entry (or one trailing sample),
+    // so the fps analysis is done when avg_frame_rate is known and r_frame_rate is
+    // set, or once fps_analyze_framecount frames with increasing dts were read.
+    if (totalDuration > 0 && (sttsCount == 1 ||
+        (sttsCount == PROBE_STTS_TRAILING_SAMPLE_ENTRY_COUNT &&
+            helper->GetSampleCountOfSttsEntry(1) == 1))) {
+        return true;
+    }
+    const uint32_t analyzeFrameCount = stream.track->timeScale < FFMPEG_COARSE_TIMEBASE_TIMESCALE ?
+        FFMPEG_FPS_ANALYZE_FRAMECOUNT * FFMPEG_COARSE_TIMEBASE_FPS_ANALYZE_MULTIPLIER :
+        FFMPEG_FPS_ANALYZE_FRAMECOUNT;
+    return stream.durationCount >= analyzeFrameCount;
+}
+
+bool IsProbeStreamAnalyzed(const AacProbeStream& stream)
+{
+    // FFmpeg loop-top: a stream forces more reads while its first dts is unknown
+    // or (video) the frame rate has not been established yet.
+    if (stream.nbFrames == 0) {
+        return false;
+    }
+    return IsProbeStreamFpsDone(stream);
+}
+
+bool AreAllProbeStreamsAnalyzed(const std::vector<AacProbeStream>& streams)
+{
+    for (const auto& stream : streams) {
+        if (!IsProbeStreamAnalyzed(stream)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsProbeDurationExhausted(const AacProbeStream& stream)
+{
+    // FFmpeg demux.c: t = max(codec_info_duration, nb_frames/avg_frame_rate) in
+    // microseconds, with a dts-span fallback when both are zero.
+    int64_t t = 0;
+    if (stream.track->timeScale > 0) {
+        int64_t scaled = 0;
+        if (!__builtin_mul_overflow(stream.codecInfoDuration, FFMPEG_AV_TIME_BASE_US, &scaled)) {
+            t = scaled / stream.track->timeScale;
+        }
+    }
+    const double avgFps = GetProbeAvgFrameRate(stream);
+    if (avgFps > 0 && stream.nbFrames > 0) {
+        int64_t avgTerm = 0;
+        if (!__builtin_mul_overflow(stream.nbFrames, FFMPEG_AV_TIME_BASE_US, &avgTerm)) {
+            t = std::max(t, static_cast<int64_t>(avgTerm / avgFps));
+        }
+    }
+    if (t == 0 && stream.nbFrames > FFMPEG_FPS_DTS_FALLBACK_FRAMES && stream.hasDts &&
+        stream.lastDtsUs > stream.firstDtsUs) {
+        if (__builtin_sub_overflow(stream.lastDtsUs, stream.firstDtsUs, &t) || t < 0) {
+            t = std::numeric_limits<int64_t>::max();
+        }
+    }
+    return t >= FFMPEG_MAX_STREAM_ANALYZE_DURATION_US;
+}
+
+bool ParseAacProbeIcsInfo(AacProbeBitReader& bitReader, uint32_t samplingIndex, int32_t& maxSfb,
+    int32_t& windowSequence, int32_t& numWindowGroups)
+{
+    // Mirrors FFmpeg decode_ics_info (aac/aacdec.c): the scale_factor_grouping bits
+    // count window groups (a zero bit opens a new group) and both band types and the
+    // ms_mask iterate over num_window_groups * max_sfb. This matches decode_ics_info,
+    // where a set bit extends the current group and a zero bit starts a new one.
+    if (samplingIndex >= AAC_NUM_SWB_1024.size() ||
+        bitReader.Read(AAC_ICS_RESERVED_BITS) < 0) {
+        return false;
+    }
+    windowSequence = bitReader.Read(AAC_WINDOW_SEQUENCE_BITS);
+    if (windowSequence < 0 || bitReader.Read(AAC_WINDOW_SHAPE_BITS) < 0) {
+        return false;
+    }
+    if (windowSequence == AAC_WINDOW_SEQUENCE_EIGHT_SHORT) {
+        maxSfb = bitReader.Read(AAC_MAX_SFB_SHORT_BITS);
+        if (maxSfb < 0) {
+            return false;
+        }
+        numWindowGroups = 1;
+        for (uint32_t i = 0; i < AAC_SCALE_FACTOR_GROUPING_BITS; ++i) {
+            const int32_t groupBit = bitReader.Read(AAC_SINGLE_BIT);
+            if (groupBit < 0) {
+                return false;
+            }
+            if (groupBit == 0) {
+                numWindowGroups++;
+            }
+        }
+        return maxSfb <= AAC_NUM_SWB_128[samplingIndex];
+    }
+    maxSfb = bitReader.Read(AAC_MAX_SFB_LONG_BITS);
+    if (maxSfb < 0) {
+        return false;
+    }
+    const int32_t predictorPresent = bitReader.Read(AAC_SINGLE_BIT);
+    // FFmpeg decode_ics_info reads predictor_data_present for long windows; AAC-LC
+    // rejects such frames ("Prediction is not allowed in AAC-LC"). The probe does
+    // not carry the object type, so a frame enabling prediction is treated as
+    // invalid, matching the AAC-LC behavior that dominates MP4 content.
+    if (predictorPresent < 0 || predictorPresent == 1) {
+        return false;
+    }
+    numWindowGroups = 1;
+    return maxSfb <= AAC_NUM_SWB_1024[samplingIndex];
+}
+
+bool ParseAacProbeBandIncrements(AacProbeBitReader& bitReader, int32_t incrBits, int32_t maxIncr,
+    int32_t maxSfb, int32_t& k)
+{
+    // One section may span several increments when sect_len_incr saturates (== maxIncr).
+    // FFmpeg decode_band_types re-reads a saturated increment even when the section
+    // end already equals max_sfb; that exact case then overflows max_sfb and errors
+    // in both implementations, so the loop below is not guarded by k < maxSfb.
+    int32_t incr = 0;
+    do {
+        incr = bitReader.Read(incrBits);
+        if (incr < 0) {
+            return false;
+        }
+        k += incr;
+        if (k > maxSfb) {
+            return false;
+        }
+    } while (incr == maxIncr);
+    return true;
+}
+
+bool ParseAacProbeBandTypes(AacProbeBitReader& bitReader, int32_t maxSfb, int32_t windowSequence,
+    int32_t numWindowGroups)
+{
+    // Mirrors FFmpeg decode_band_types: k restarts at zero for every window group,
+    // a zero sect_len_incr is legal (the section simply does not advance), and the
+    // only failures are overreads and a section end beyond max_sfb.
+    const uint32_t incrBits = windowSequence == AAC_WINDOW_SEQUENCE_EIGHT_SHORT ?
+        AAC_BAND_INCR_SHORT_BITS : AAC_BAND_INCR_LONG_BITS;
+    const int32_t maxIncr = (1 << incrBits) - 1;
+    for (int32_t group = 0; group < numWindowGroups; ++group) {
+        int32_t k = 0;
+        while (k < maxSfb) {
+            const int32_t sectionType = bitReader.Read(AAC_SECTION_TYPE_BITS);
+            if (sectionType < 0 || sectionType == AAC_SECTION_TYPE_INVALID) {
+                return false;
+            }
+            if (!ParseAacProbeBandIncrements(bitReader, incrBits, maxIncr, maxSfb, k)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ParseAacProbeCpeCommonWindow(AacProbeBitReader& bitReader, uint32_t samplingIndex,
+    int32_t& maxSfb, int32_t& windowSequence, int32_t& numWindowGroups)
+{
+    if (!ParseAacProbeIcsInfo(bitReader, samplingIndex, maxSfb, windowSequence, numWindowGroups)) {
+        return false;
+    }
+    const int32_t msMaskPresent = bitReader.Read(AAC_MS_MASK_PRESENT_BITS);
+    if (msMaskPresent < 0 || msMaskPresent == AAC_MS_MASK_PRESENT_INVALID) {
+        return false;
+    }
+    if (msMaskPresent == 1) {
+        // decode_mid_side_stereo reads num_window_groups * max_sfb mask bits.
+        for (int32_t i = 0; i < numWindowGroups * maxSfb; ++i) {
+            if (bitReader.Read(AAC_SINGLE_BIT) < 0) {
+                return false;
+            }
+        }
+    }
+    // First channel global_gain only; the first channel's band types are the
+    // earliest structural check shared by valid and broken frames.
+    return bitReader.Read(AAC_GLOBAL_GAIN_BITS) >= 0;
+}
+
+bool SkipAacProbeFillElement(AacProbeBitReader& bitReader, int32_t elementId)
+{
+    int32_t count = elementId;
+    if (count == AAC_FIL_COUNT_ESCAPE) {
+        const int32_t v = bitReader.Read(AAC_GLOBAL_GAIN_BITS);
+        if (v < 0) {
+            return false;
+        }
+        count = AAC_FIL_COUNT_ESCAPE_BASE + v;
+    }
+    if (count == 0) {
+        return true;
+    }
+    if (bitReader.BitsLeft() < static_cast<size_t>(count) * AAC_BITS_PER_BYTE) {
+        return false;
+    }
+    if (bitReader.Read(AAC_EXTENSION_TYPE_BITS) < 0) {
+        return false;
+    }
+    return bitReader.Skip(static_cast<size_t>(count) * AAC_BITS_PER_BYTE -
+        AAC_EXTENSION_TYPE_BITS);
+}
+
+bool SkipAacProbeDataStreamElement(AacProbeBitReader& bitReader)
+{
+    // Mirrors FFmpeg skip_data_stream_element: element_id was already read, then
+    // data_byte_align_flag, count (255 -> +8), optional byte alignment, count bytes.
+    const int32_t byteAlign = bitReader.Read(AAC_SINGLE_BIT);
+    if (byteAlign < 0) {
+        return false;
+    }
+    int32_t count = bitReader.Read(AAC_DSE_COUNT_BITS);
+    if (count < 0) {
+        return false;
+    }
+    if (count == AAC_DSE_COUNT_ESCAPE) {
+        const int32_t v = bitReader.Read(AAC_DSE_COUNT_BITS);
+        if (v < 0) {
+            return false;
+        }
+        count += v;
+    }
+    if (byteAlign == 1 && !bitReader.AlignToByte()) {
+        return false;
+    }
+    if (bitReader.BitsLeft() < static_cast<size_t>(count) * AAC_BITS_PER_BYTE) {
+        return false;
+    }
+    return bitReader.Skip(static_cast<size_t>(count) * AAC_BITS_PER_BYTE);
+}
+
+bool ParseAacProbeSingleChannelElement(AacProbeBitReader& bitReader, uint32_t samplingIndex)
+{
+    if (bitReader.Read(AAC_GLOBAL_GAIN_BITS) < 0) {
+        return false;
+    }
+    int32_t maxSfb = 0;
+    int32_t windowSequence = 0;
+    int32_t numWindowGroups = 1;
+    if (!ParseAacProbeIcsInfo(bitReader, samplingIndex, maxSfb, windowSequence, numWindowGroups)) {
+        return false;
+    }
+    return ParseAacProbeBandTypes(bitReader, maxSfb, windowSequence, numWindowGroups);
+}
+
+bool ParseAacProbeCouplingChannelElement(AacProbeBitReader& bitReader, uint32_t samplingIndex)
+{
+    // Mirrors FFmpeg decode_cce (aacdec_proc_template.c, table 4.8) up to its first
+    // ff_aac_decode_ics: coupling_point bit0, num_coupled, per-couple is_cpe/id_select
+    // (/ch_select), then coupling_point bit1, sign, scale and the first channel's
+    // global_gain/ics/band types.
+    if (bitReader.Read(AAC_SINGLE_BIT) < 0) {
+        return false;
+    }
+    const int32_t numCoupled = bitReader.Read(AAC_CCE_NUM_COUPLED_BITS);
+    if (numCoupled < 0) {
+        return false;
+    }
+    for (int32_t c = 0; c <= numCoupled; ++c) {
+        const int32_t isCpe = bitReader.Read(AAC_SINGLE_BIT);
+        if (isCpe < 0 || bitReader.Read(AAC_CCE_ID_SELECT_BITS) < 0) {
+            return false;
+        }
+        if (isCpe == 1 && bitReader.Read(AAC_CCE_CH_SELECT_BITS) < 0) {
+            return false;
+        }
+    }
+    if (bitReader.Read(AAC_SINGLE_BIT) < 0 || bitReader.Read(AAC_SINGLE_BIT) < 0 ||
+        bitReader.Read(AAC_CCE_SCALE_BITS) < 0) {
+        return false;
+    }
+    return ParseAacProbeSingleChannelElement(bitReader, samplingIndex);
+}
+
+bool SkipAacProbePceMixdownTags(AacProbeBitReader& bitReader)
+{
+    // Optional mixdown fields of decode_pce: present flags with their payload bits.
+    const int32_t monoMixdownPresent = bitReader.Read(AAC_SINGLE_BIT);
+    if (monoMixdownPresent < 0 || (monoMixdownPresent == 1 && bitReader.Read(AAC_PCE_TAG_BITS) < 0)) {
+        return false;
+    }
+    const int32_t stereoMixdownPresent = bitReader.Read(AAC_SINGLE_BIT);
+    if (stereoMixdownPresent < 0 || (stereoMixdownPresent == 1 && bitReader.Read(AAC_PCE_TAG_BITS) < 0)) {
+        return false;
+    }
+    const int32_t matrixMixdownPresent = bitReader.Read(AAC_SINGLE_BIT);
+    if (matrixMixdownPresent < 0 ||
+        (matrixMixdownPresent == 1 && bitReader.Read(AAC_PCE_MATRIX_MIXDOWN_BITS) < 0)) {
+        return false;
+    }
+    return true;
+}
+
+struct AacProbePceCounts {
+    int32_t numFront = 0;
+    int32_t numSide = 0;
+    int32_t numBack = 0;
+    int32_t numLfe = 0;
+    int32_t numAssoc = 0;
+    int32_t numCc = 0;
+};
+
+bool SkipAacProbePceElementCounts(AacProbeBitReader& bitReader, AacProbePceCounts& counts)
+{
+    // decode_pce element counts (table 4.2); any failed read invalidates the element.
+    counts.numFront = bitReader.Read(AAC_PCE_CHANNEL_COUNT_BITS);
+    counts.numSide = bitReader.Read(AAC_PCE_CHANNEL_COUNT_BITS);
+    counts.numBack = bitReader.Read(AAC_PCE_CHANNEL_COUNT_BITS);
+    counts.numLfe = bitReader.Read(AAC_PCE_NUM_LFE_BITS);
+    counts.numAssoc = bitReader.Read(AAC_PCE_NUM_ASSOC_BITS);
+    counts.numCc = bitReader.Read(AAC_PCE_CHANNEL_COUNT_BITS);
+    return counts.numFront >= 0 && counts.numSide >= 0 && counts.numBack >= 0 &&
+        counts.numLfe >= 0 && counts.numAssoc >= 0 && counts.numCc >= 0;
+}
+
+bool SkipAacProbePceTaggedChannels(AacProbeBitReader& bitReader, int32_t numFront, int32_t numSide,
+    int32_t numBack)
+{
+    // Front/side/back entries carry an is_cpe flag plus a tag.
+    for (int32_t i = 0; i < numFront + numSide + numBack; ++i) {
+        if (bitReader.Read(AAC_SINGLE_BIT) < 0 || bitReader.Read(AAC_PCE_TAG_BITS) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SkipAacProbePceSimpleChannels(AacProbeBitReader& bitReader, int32_t numLfe, int32_t numAssoc,
+    int32_t numCc)
+{
+    // LFE and associated data carry only a tag; coupling channels repeat the
+    // is_cpe/tag pattern.
+    for (int32_t i = 0; i < numLfe + numAssoc; ++i) {
+        if (bitReader.Read(AAC_PCE_TAG_BITS) < 0) {
+            return false;
+        }
+    }
+    for (int32_t i = 0; i < numCc; ++i) {
+        if (bitReader.Read(AAC_SINGLE_BIT) < 0 || bitReader.Read(AAC_PCE_TAG_BITS) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SkipAacProbeProgramConfigElement(AacProbeBitReader& bitReader, size_t frameStartBitPos)
+{
+    // Mirrors FFmpeg decode_pce (table 4.2): object_type/sampling_index, the element
+    // counts, optional mixdown tags, the channel maps, byte alignment relative to the
+    // raw-data-block start, and the comment field. Only overreads fail the element.
+    if (bitReader.Read(AAC_PCE_OBJECT_TYPE_BITS) < 0 ||
+        bitReader.Read(AAC_PCE_SAMPLING_INDEX_BITS) < 0) {
+        return false;
+    }
+    AacProbePceCounts counts;
+    if (!SkipAacProbePceElementCounts(bitReader, counts)) {
+        return false;
+    }
+    if (!SkipAacProbePceMixdownTags(bitReader)) {
+        return false;
+    }
+    if (!SkipAacProbePceTaggedChannels(bitReader, counts.numFront, counts.numSide, counts.numBack)) {
+        return false;
+    }
+    if (!SkipAacProbePceSimpleChannels(bitReader, counts.numLfe, counts.numAssoc, counts.numCc)) {
+        return false;
+    }
+    if (!bitReader.AlignToByteRelative(frameStartBitPos)) {
+        return false;
+    }
+    const int32_t commentBytes = bitReader.Read(AAC_PCE_COMMENT_LEN_BITS);
+    if (commentBytes < 0 || bitReader.BitsLeft() < static_cast<size_t>(commentBytes) * AAC_BITS_PER_BYTE) {
+        return false;
+    }
+    return bitReader.Skip(static_cast<size_t>(commentBytes) * AAC_BITS_PER_BYTE);
+}
+
+bool ParseAacProbeChannelPairElement(AacProbeBitReader& bitReader, uint32_t samplingIndex)
+{
+    const int32_t commonWindow = bitReader.Read(AAC_SINGLE_BIT);
+    if (commonWindow < 0) {
+        return false;
+    }
+    if (commonWindow != 0) {
+        int32_t maxSfb = 0;
+        int32_t windowSequence = 0;
+        int32_t numWindowGroups = 1;
+        if (!ParseAacProbeCpeCommonWindow(bitReader, samplingIndex, maxSfb, windowSequence,
+            numWindowGroups)) {
+            return false;
+        }
+        return ParseAacProbeBandTypes(bitReader, maxSfb, windowSequence, numWindowGroups);
+    }
+    return ParseAacProbeSingleChannelElement(bitReader, samplingIndex);
+}
+
+bool ValidateAacProbeFrame(const uint8_t* data, size_t size, uint32_t samplingIndex)
+{
+    AacProbeBitReader bitReader(data, size);
+    // FFmpeg decode_pce aligns relative to the raw-data-block start (payload_alignment).
+    const size_t frameStartBitPos = bitReader.Pos();
+    for (;;) {
+        const int32_t elementType = bitReader.Read(AAC_ELEMENT_TYPE_BITS);
+        if (elementType < 0 || elementType == AAC_ELEMENT_END) {
+            return false;
+        }
+        const int32_t elementId = bitReader.Read(AAC_ELEMENT_ID_BITS);
+        if (elementId < 0) {
+            return false;
+        }
+        if (elementType == AAC_ELEMENT_FIL) {
+            if (!SkipAacProbeFillElement(bitReader, elementId)) {
+                return false;
+            }
+            continue;
+        }
+        if (elementType == AAC_ELEMENT_DSE) {
+            if (!SkipAacProbeDataStreamElement(bitReader)) {
+                return false;
+            }
+            continue;
+        }
+        if (elementType == AAC_ELEMENT_PCE) {
+            if (!SkipAacProbeProgramConfigElement(bitReader, frameStartBitPos)) {
+                return false;
+            }
+            continue;
+        }
+        if (elementType == AAC_ELEMENT_CCE) {
+            return ParseAacProbeCouplingChannelElement(bitReader, samplingIndex);
+        }
+        if (elementType == AAC_ELEMENT_SCE || elementType == AAC_ELEMENT_LFE) {
+            return ParseAacProbeSingleChannelElement(bitReader, samplingIndex);
+        }
+        if (elementType == AAC_ELEMENT_CPE) {
+            return ParseAacProbeChannelPairElement(bitReader, samplingIndex);
+        }
+        return false;
+    }
+}
+
+bool ValidateAacProbeSample(AacProbeStream& stream,
+    const std::shared_ptr<DemuxerDataReader>& dataReader)
+{
+    const auto& parms = stream.track->codecParms;
+    if (parms.data == nullptr || parms.extradataSize < AAC_ASC_MIN_SIZE) {
+        return true;
+    }
+    const uint32_t samplingIndex = static_cast<uint32_t>(
+        ((parms.data[0] & AAC_ASC_SF_INDEX_MASK) << AAC_ASC_SF_INDEX_SHIFT) |
+        (parms.data[1] >> AAC_ASC_SF_INDEX_HIGH_BIT_SHIFT));
+    if (samplingIndex >= AAC_NUM_SWB_1024.size() || dataReader == nullptr ||
+        stream.view.size <= 0 || stream.view.pos < 0) {
+        return true;
+    }
+    // Cap the validation buffer so a corrupt sample size cannot force a multi-MB
+    // allocation; a raw-data block beyond this size is not a valid AAC frame.
+    if (static_cast<int64_t>(stream.view.size) > AAC_MAX_FRAME_VALIDATE_SIZE) {
+        stream.aacFrameValid = false;
+        return false;
+    }
+    // Reuse the per-stream scratch buffer so repeated samples do not allocate anew.
+    stream.aacProbeScratch.resize(static_cast<size_t>(stream.view.size));
+    if (dataReader->ReadUintData(stream.view.pos, stream.aacProbeScratch.data(),
+        stream.aacProbeScratch.size()) != Status::OK) {
+        return true;
+    }
+    stream.aacFrameValid = ValidateAacProbeFrame(stream.aacProbeScratch.data(),
+        stream.aacProbeScratch.size(), samplingIndex);
+    return stream.aacFrameValid;
+}
+
+int64_t AccumulateAacProbeReadSize(int64_t readSize, int32_t sampleSize)
+{
+    // A non-positive sample size only comes from a corrupt stsz and would let
+    // readSize regress below the probe budget; stop probing instead.
+    if (sampleSize <= 0 || readSize > FFMPEG_AAC_PROBE_SIZE - sampleSize) {
+        return FFMPEG_AAC_PROBE_SIZE;
+    }
+    return readSize + sampleSize;
+}
+
+void ReachAacProbeTrack(AacProbeStream& stream,
+    const std::shared_ptr<DemuxerDataReader>& dataReader, std::vector<uint8_t>& reachedFlags,
+    size_t& pendingAacTracks)
+{
+    if (!stream.isAac || stream.track->trackIndex >= reachedFlags.size() ||
+        reachedFlags[stream.track->trackIndex] != 0) {
+        return;
+    }
+    // The AAC frame size is only exported when the probe decoder would have produced
+    // a frame from a reached packet; a failed first sample can still recover on a
+    // later packet, mirroring try_decode_frame.
+    if (stream.aacFrameValid || ValidateAacProbeSample(stream, dataReader)) {
+        reachedFlags[stream.track->trackIndex] = 1;
+        if (pendingAacTracks > 0) {
+            pendingAacTracks--;
+        }
+    }
+}
+
+void AdvanceAacProbeStreamState(AacProbeStream& stream)
+{
+    // codec_info_duration accumulates packet durations from the third packet on
+    // (demux.c guards the block with codec_info_nb_frames > 1), feeding the t-check.
+    if (stream.nbFrames > 1 && stream.view.duration > 0) {
+        stream.codecInfoDuration += stream.view.duration;
+    }
+    if (!stream.hasDts) {
+        stream.firstDtsUs = stream.dtsUs;
+        stream.hasDts = true;
+    } else if (stream.dtsUs > stream.lastDtsUs) {
+        stream.durationCount++;
+    }
+    stream.lastDtsUs = stream.dtsUs;
+    stream.nbFrames++;
+}
+} // namespace
+
+
+void MPEG4AtomParser::CalculateAacProbeSamplePerFrame()
+{
+    // Emulate the FFmpeg stream-info probe window (mov.c mov_find_next_sample +
+    // demux.c avformat_find_stream_info) for AAC tracks: the AAC decoder only sees
+    // packets read before the probe exits (probesize, "All info found", or the
+    // max_stream_analyze_duration 5s cap). mpeg4 has no AAC decoder, so the
+    // reachability is replicated exactly and a lightweight frame-structure check
+    // stands in for the decoder output; the value itself stays ASC-derived.
+    aacProbeReachedFlags_.assign(mediaInfo_.tracks.size(), 0);
+    // Unseekable fragmented inputs only parse the first moof during header init, so
+    // per-track sample counts are incomplete and the ffmpeg interleave model does not
+    // apply; keep the legacy ASC-exported value there instead of a false drop.
+    if (hasMoofBox_ && seekable_ != Seekable::SEEKABLE) {
+        std::fill(aacProbeReachedFlags_.begin(), aacProbeReachedFlags_.end(), 1);
+        return;
+    }
+    std::vector<AacProbeStream> streams;
+    size_t pendingAacTracks = 0;
+    if (!CollectAacProbeStreams(firstTrack_, mediaInfo_, streams, pendingAacTracks)) {
+        return;
+    }
+    // mov_find_next_sample falls back to pure file-offset order on non-seekable
+    // input (mov.c no_interleave); the hybrid dts/pos rule only applies to seekable files.
+    const bool orderByPosOnly = seekable_ != Seekable::SEEKABLE;
+    int64_t readSize = 0;
+    while (pendingAacTracks > 0) {
+        // "All info found" stops probing once every stream has a known first dts and
+        // video fps analysis is complete; the probesize cap applies as well.
+        if (readSize >= FFMPEG_AAC_PROBE_SIZE || AreAllProbeStreamsAnalyzed(streams)) {
+            break;
+        }
+        const int32_t bestStream = SelectNextAacProbeStream(streams, orderByPosOnly);
+        if (bestStream < 0) {
+            break;
+        }
+        AacProbeStream& selected = streams[bestStream];
+        // max_stream_analyze_duration is checked before the current packet reaches
+        // the decoder and before codec_info_duration accumulates it (demux.c).
+        if (selected.nbFrames > 1 && IsProbeDurationExhausted(selected)) {
+            break;
+        }
+        readSize = AccumulateAacProbeReadSize(readSize, selected.view.size);
+        ReachAacProbeTrack(selected, dataReader_, aacProbeReachedFlags_, pendingAacTracks);
+        AdvanceAacProbeStreamState(selected);
+        selected.sampleIndex++;
+        selected.hasView = false;
+    }
+}
+
 void MPEG4AtomParser::CalculateMPEG4Attributes()
 {
     MEDIA_LOG_D("In");
+    CalculateAacProbeSamplePerFrame();
     mediaInfo_.general.Set<Tag::MEDIA_HAS_VIDEO>(false);
     mediaInfo_.general.Set<Tag::MEDIA_HAS_AUDIO>(false);
     mediaInfo_.general.Set<Tag::MEDIA_HAS_SUBTITLE>(false);
@@ -5610,12 +7124,17 @@ void MPEG4AtomParser::CalculateMPEG4Attributes()
         if (NeedParseVideoInfo(track->sampleHelper->mimeType_, track->codecParms.trackType)) {
             CalculateVideoFrameRate(track);
             CalculateVideoDelay(track);
+            CalculateCodecFrameRate(track);
         }
         if (NeedParseAudioInfo(track->sampleHelper->mimeType_, track->codecParms.trackType)) {
             int32_t channelCount = 0;
             AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
             if (!mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout) &&
-                mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(channelCount)) {
+                mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(channelCount) &&
+                // AVS3DA layout comes from the dca3 entry only; FFmpeg ParseAudioTrackInfo
+                // forces UNKNOWN for AVS3DA instead of the generic mask fallback.
+                (track->sampleHelper == nullptr ||
+                    track->sampleHelper->mimeType_ != MimeType::AUDIO_AVS3DA)) {
                 layout = Converter::GetDefaultChannelLayout(channelCount);
                 mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
                 mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
@@ -5725,7 +7244,7 @@ bool MPEG4AtomParser::ProcessMoofTrun(MPEG4Atom& atom, Status& ret, int64_t& cur
 
 bool MPEG4AtomParser::ProcessMoofSenc(MPEG4Atom& atom, Status& ret, int64_t& currentOffset)
 {
-    currentOffset += atom.size;
+    currentOffset += static_cast<int64_t>(atom.size);
     auto savedLastTrack = lastTrack_;
     lastTrack_ = currentTrack_;
     MEDIA_LOG_I("ParseMoof senc: currentTrackId=%d, currentFragmentIndexBase=%u, "
@@ -5743,14 +7262,14 @@ bool MPEG4AtomParser::ProcessMoofSenc(MPEG4Atom& atom, Status& ret, int64_t& cur
 
 bool MPEG4AtomParser::ProcessMoofSaiz(MPEG4Atom& atom, Status& ret, int64_t& currentOffset)
 {
-    currentOffset += atom.size;
+    currentOffset += static_cast<int64_t>(atom.size);
     ret = ParseSaiz(atom);
     return true;
 }
 
 bool MPEG4AtomParser::ProcessMoofSaio(MPEG4Atom& atom, Status& ret, int64_t& currentOffset)
 {
-    currentOffset += atom.size;
+    currentOffset += static_cast<int64_t>(atom.size);
     ret = ParseSaio(atom);
     return true;
 }
@@ -5877,7 +7396,10 @@ int64_t MPEG4AtomParser::GetSidxSampleEndTime(const std::shared_ptr<Track>& trac
     FALSE_RETURN_V_MSG_E(!(__builtin_mul_overflow(sampleDtsEnd, S_TO_US, &durationUs)), 0,
         "Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", sampleDtsEnd, S_TO_US);
     int64_t safeTimeScale = static_cast<int64_t>(timeScale);
-    return (durationUs + safeTimeScale - 1) / safeTimeScale;
+    int64_t endTimeUs = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(durationUs, safeTimeScale - 1, &endTimeUs), 0,
+        "Add overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", durationUs, safeTimeScale);
+    return endTimeUs / safeTimeScale;
 }
 
 int64_t MPEG4AtomParser::FindMaxTrackDuration(int64_t& maxDuration, uint32_t& maxDurationTrackIndex)
@@ -5954,12 +7476,15 @@ double MPEG4AtomParser::CalculateDuration(std::shared_ptr<Track> track, bool isR
     // The edit-list empty duration is still exposed as start_time, but must not be added again to duration.
     int64_t totalDuration = baseDuration;
     if (!hasSidxBox_ || track->sidxDuration <= 0) {
-        totalDuration += track->elstInitEmptyEdit;
+        int64_t totalDurationWithEmptyEdit = 0;
+        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(totalDuration, track->elstInitEmptyEdit,
+            &totalDurationWithEmptyEdit), 0.0, "Add overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]",
+            totalDuration, track->elstInitEmptyEdit);
+        totalDuration = totalDurationWithEmptyEdit;
     }
     int64_t durationUs = 0;
-    if (__builtin_mul_overflow(totalDuration, S_TO_US, &durationUs)) {
-        MEDIA_LOG_E("Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", totalDuration, S_TO_US);
-    }
+    FALSE_RETURN_V_MSG_E(!(__builtin_mul_overflow(totalDuration, S_TO_US, &durationUs)), 0.0,
+        "Mul overflow: [" PUBLIC_LOG_D64 "," PUBLIC_LOG_D64 "]", totalDuration, S_TO_US);
     double duration = static_cast<double>(durationUs) / timeScale;
     duration = (hasMoofBox_ && ctsTail > 0) ? std::floor(duration) : std::round(duration);
     if (!isRawFile && !hasMoofBox_) {
@@ -5967,6 +7492,37 @@ double MPEG4AtomParser::CalculateDuration(std::shared_ptr<Track> track, bool isR
     }
     MEDIA_LOG_D("Track " PUBLIC_LOG_U32 " duration: " PUBLIC_LOG_F, track->trackIndex, duration);
     return duration;
+}
+
+bool SumLeadingEmptyEditDuration(const std::vector<MPEG4SampleHelper::EditListEntry>& editListEntries,
+    int64_t& emptyEditDuration)
+{
+    emptyEditDuration = 0;
+    for (const auto& entry : editListEntries) {
+        if (entry.mediaTime != -1) {
+            break;
+        }
+        int64_t newEmptyEdit = 0;
+        FALSE_RETURN_V(!__builtin_add_overflow(emptyEditDuration, entry.duration, &newEmptyEdit), false);
+        emptyEditDuration = newEmptyEdit;
+    }
+    return true;
+}
+
+bool SetStartTimeFromFirstSamplePts(const std::shared_ptr<MPEG4AtomParser::Track>& track, int64_t& trackStartTime)
+{
+    if (track->sampleHelper && !track->sampleHelper->IsSampleIndexEmpty()) {
+        int64_t firstPts = 0;
+        FALSE_RETURN_V(track->sampleHelper->GetSamplePts(0, firstPts) == Status::OK, false);
+        int32_t timeScale = track->timeScale;
+        if (timeScale > 0) {
+            FALSE_RETURN_V(ConvertTimeScaleRound(firstPts, S_TO_US, timeScale, &trackStartTime) == Status::OK,
+                false);
+        }
+        trackStartTime = std::max<int64_t>(trackStartTime, 0);
+        return true;
+    }
+    return false;
 }
 
 void MPEG4AtomParser::UpdateTrackStartTime(const std::shared_ptr<Track>& track, int64_t& trackStartTime,
@@ -5986,12 +7542,17 @@ void MPEG4AtomParser::UpdateTrackStartTime(const std::shared_ptr<Track>& track, 
         containerStartTimeForTrack = trackStartTime;
         return;
     }
-    if (track->elstInitEmptyEdit > 0) {
+    if (!track->editListEntries.empty()) {
+        // FFmpeg mov_fix_index: start_time equals the sum of the leading empty edit
+        // durations (mediaTime == -1); the first non-empty edit contributes 0. Durations
+        // are in movie time scale and are rescaled to the track time scale first.
         int32_t fileTimeScale = movieTimeScale_;
         int32_t trackTimeScale = track->timeScale;
         if (fileTimeScale > 0 && trackTimeScale > 0) {
             int64_t emptyEditInTrackTime = 0;
-            FALSE_RETURN_MSG(ConvertTimeScaleRoundToTimeBase(track->elstInitEmptyEdit, trackTimeScale,
+            FALSE_RETURN_MSG(SumLeadingEmptyEditDuration(track->editListEntries, emptyEditInTrackTime),
+                "Add overflow");
+            FALSE_RETURN_MSG(ConvertTimeScaleRoundToTimeBase(emptyEditInTrackTime, trackTimeScale,
                 fileTimeScale, &emptyEditInTrackTime) == Status::OK, "Mul overflow");
             FALSE_RETURN_MSG(ConvertTrackTimeToUs(emptyEditInTrackTime, trackTimeScale,
                 &trackStartTime) == Status::OK, "Mul overflow");
@@ -6003,15 +7564,7 @@ void MPEG4AtomParser::UpdateTrackStartTime(const std::shared_ptr<Track>& track, 
             return;
         }
     } else if (track->sampleHelper && !track->sampleHelper->IsSampleIndexEmpty()) {
-        int64_t firstPts = 0;
-        FALSE_RETURN_MSG(track->sampleHelper->GetSamplePts(0, firstPts) == Status::OK,
-            "Get first sample pts failed");
-        int32_t timeScale = track->timeScale;
-        if (timeScale > 0) {
-            FALSE_RETURN_MSG(ConvertTimeScaleRound(firstPts, S_TO_US, timeScale, &trackStartTime) == Status::OK,
-                "Mul overflow");
-        }
-        trackStartTime = std::max<int64_t>(trackStartTime, 0);
+        FALSE_RETURN_MSG(SetStartTimeFromFirstSamplePts(track, trackStartTime), "Get first sample pts failed");
         mediaInfo_.tracks[track->trackIndex].Set<Tag::MEDIA_START_TIME>(trackStartTime);
         containerStartTimeForTrack = trackStartTime;
         return;
@@ -6054,7 +7607,7 @@ void MPEG4AtomParser::SetHEVCDefaultValue()
     MatrixCoefficient colorMatrix = MatrixCoefficient::UNSPECIFIED;
     ChromaLocation chromaLocation = ChromaLocation::UNSPECIFIED;
     for (auto track = firstTrack_; track; track = track->next) {
-        if (track->sampleHelper->mimeType_ == MimeType::VIDEO_HEVC) {
+        if (track->sampleHelper != nullptr && track->sampleHelper->mimeType_ == MimeType::VIDEO_HEVC) {
             if (!mediaInfo_.tracks[track->trackIndex].Get<Tag::VIDEO_COLOR_PRIMARIES>(colorPrimaries)) {
                 mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_COLOR_RANGE>(false);
                 mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_COLOR_PRIMARIES>(ColorPrimary::UNSPECIFIED);

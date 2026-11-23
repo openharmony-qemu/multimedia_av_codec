@@ -288,6 +288,14 @@ int32_t HEncoder::ConfigBEncodeMode(const Format &format)
         return AVCS_ERR_UNSUPPORT;
     }
 
+    // Open GOP only takes effect under B-frame GOP mode;
+    int32_t useOpenGop;
+    if (!format.GetIntValue(OHOS::Media::Tag::VIDEO_ENCODER_ENABLE_OPEN_GOP, useOpenGop)) {
+        useOpenGop = 0;
+    }
+    param.useOpenGop = (useOpenGop != 0);
+    HLOGI("encoder use %s gop", param.useOpenGop ? "open" : "close");
+
     if (!SetParameter(OMX_IndexParamEncBFrameMode, param)) {
         HLOGE("config b gop mode [%d] failed", gopMode);
         return AVCS_ERR_INVALID_VAL;

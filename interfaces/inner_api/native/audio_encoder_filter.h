@@ -29,7 +29,7 @@
 #include "filter/filter.h"
 #ifdef SUPPORT_AUDIO_CONVERT
 #include "audio_format_converter.h"
-#include "audio_suite_pcm_buffer.h"
+#include "audio_suite_base.h"
 #include "audio_stream_info.h"
 #endif
 
@@ -70,6 +70,8 @@ public:
     Status NotifyEos();
     Status SetTranscoderMode();
     Status SetPureAudioMode();
+    void SetClipStartTimeUs(int64_t startTimeUs);
+    void SetClipTimeFilterNeeded();
     void SetParameter(const std::shared_ptr<Meta> &parameter) override;
     void GetParameter(std::shared_ptr<Meta> &parameter) override;
     Status LinkNext(const std::shared_ptr<Filter> &nextFilter, StreamType outType) override;
@@ -159,10 +161,12 @@ private:
     };
 
     std::shared_ptr<AudioStandard::AudioSuite::AudioFormatConverter> channelConverter_;
-    AudioStandard::AudioSuite::PcmBufferFormat converterInputFormat_;
-    AudioStandard::AudioSuite::PcmBufferFormat converterOutputFormat_;
+    AudioStandard::AudioSuite::AudioConverterFormat  converterInputFormat_;
+    AudioStandard::AudioSuite::AudioConverterFormat  converterOutputFormat_;
 #endif
     std::atomic<bool> needChannelConvert_ {false};
+    std::atomic<bool> needClipTimeFilter_ {false};
+    int64_t clipStartTimeUs_ = -1;
 };
 } // namespace Pipeline
 } // namespace MEDIA

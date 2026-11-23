@@ -40,6 +40,7 @@ public:
     int32_t NotifyCamRegister(const bool camRegisterFlag) override;
     void ReportStatisticsEvent(StatisticsEventType type, Media::Meta &meta) override;
     int32_t SetCodecPerformanceWithPid(pid_t pid, CodecPerformanceLevel level) override;
+    int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances) override;
 
 protected:
     // SystemAbility override

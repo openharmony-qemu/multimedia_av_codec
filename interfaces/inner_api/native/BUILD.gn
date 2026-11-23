@@ -217,6 +217,7 @@ ohos_shared_library("av_codec_client") {
   ]
 
   sources = [
+    "$av_codec_root_dir/frameworks/native/avcodec/avcodec_external_comm.cpp",
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_monitor.cpp",
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_suspend.cpp",
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_videocall.cpp",
@@ -300,6 +301,7 @@ ohos_shared_library("av_codec_client") {
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
     "$av_codec_root_dir/services/media_engine/modules:av_codec_media_engine_modules",
     "$av_codec_root_dir/services/services/sa_avcodec/client:statistics_event_ipc",
+    "$av_codec_root_dir/services/utils:av_codec_service_utils",
     "$av_codec_root_dir/frameworks/native/avcodec/pre_processing/fast_kits_interface:fast_image_loader",
     "$av_codec_root_dir/frameworks/native/avcodec/pre_processing/frame_drop:frame_drop",
     "$av_codec_root_dir/frameworks/native/avcodec/pre_processing/cpu_image_processor:cpu_image_processor",

@@ -366,7 +366,7 @@ extern const char *OH_AVCODEC_MIMETYPE_VIDEO_H263;
 /**
  * @brief Enumerates the MIME type of video WMV1 codec.
  *
- * @since 26.2.0
+ * @since 26.1.0
  */
 extern const char *OH_AVCODEC_MIMETYPE_VIDEO_WMV1;
 
@@ -582,6 +582,13 @@ extern const char *OH_AVCODEC_MIMETYPE_AUDIO_DTS;
  * @since 23
  */
 extern const char *OH_AVCODEC_MIMETYPE_AUDIO_COOK;
+
+/**
+ * @brief MIME type of the DSD audio decoder.
+ * @syscap SystemCapability.Multimedia.Media.CodecBase
+ * @since 26.2.0
+ */
+extern const char *OH_AVCODEC_MIMETYPE_AUDIO_DSD;
 
 /**
  * @brief Key for timeStamp in surfacebuffer, value type is int64_t.
@@ -1255,6 +1262,15 @@ extern const char *OH_MD_KEY_ENABLE_MOOV_FRONT;
 extern const char *OH_MD_KEY_VIDEO_ENCODER_ENABLE_B_FRAME;
 
 /**
+ * @brief Key for enabling open GOP encoding for video encoder.
+ * The value type is int32_t (0 or 1): 1 is enabled, 0 otherwise.
+ *
+ * @syscap SystemCapability.Multimedia.Media.CodecBase
+ * @since 26.1.0
+ */
+extern const char *OH_MD_KEY_VIDEO_ENCODER_ENABLE_OPEN_GOP;
+
+/**
  * @brief Key for describing the maximum B-frame count of video encoder, value type is int32_t.
  *
  * Note: This key is only for querying the capability of the codec currently.
@@ -1573,6 +1589,22 @@ extern const char *OH_MD_KEY_VIDEO_ENCODER_REPEAT_HEADER_BEFORE_SYNC_FRAMES;
  * @since 26.0.1
  */
 extern const char *OH_MD_KEY_VIDEO_SET_DMABUF_NAME_SUFFIX;
+
+/**
+ * @brief Configures the key for decoding only I-frames. Value type: int32_t (0 or 1)
+ * - **1**: The video decoder decodes only I frames.
+ * - **0** (default value): The video decoder decodes all frames.
+ * This key is an optional parameter for video decoding and applies only to video decoders.
+ *
+ * Returns {@link AV_ERR_INVALID_VAL} if the key is configured on an unsupported platform.
+ * R&D engineers are advised to reconfigure decoding parameters.
+ * Or use {@link OH_AVCapability_IsFeatureSupported} first.
+ * Query the {@link OH_AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME} and configure the decoder,
+ * This key takes effect only in the {@link OH_VideoDecoder_Configure} configuration.
+ * Phase.
+ * @since 26.1.0
+ */
+extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
 
 /**
  * @brief Media type.

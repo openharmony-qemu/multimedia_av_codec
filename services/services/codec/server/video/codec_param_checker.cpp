@@ -105,8 +105,10 @@ int32_t MatrixCoefficientsChecker(CapabilityData &capData, Format &format, Codec
 int32_t LTRFrameCountChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t ScalingModeChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t OutputInDecodingOrderChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
+int32_t OnlyIFrameChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t PostProcessingChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t BFrameParamChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
+int32_t OpenGopParamChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t TransformTypeChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t VideoCodecScenarioChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
 int32_t MaxFrameDelayCountChecker(CapabilityData &capData, Format &format, CodecScenario scenario);
@@ -131,6 +133,7 @@ const ParamCheckerListType VIDEO_ENCODER_CONFIGURE_CHECKER_LIST = {
     MatrixCoefficientsChecker,
     LTRFrameCountChecker,
     BFrameParamChecker,
+    OpenGopParamChecker,
     VideoCodecScenarioChecker,
     MaxFrameDelayCountChecker,
     CodecDmaTagChecker,
@@ -151,6 +154,7 @@ const ParamCheckerListType VIDEO_ENCODER_TEMPORAL_SCALABILITY_CONFIGURE_CHECKER_
     TransferCharacteristicsChecker,
     MatrixCoefficientsChecker,
     LTRFrameCountChecker,
+    OpenGopParamChecker,
     VideoCodecScenarioChecker,
     MaxFrameDelayCountChecker,
     CodecDmaTagChecker,
@@ -165,6 +169,7 @@ const ParamCheckerListType VIDEO_DECODER_CONFIGURE_CHECKER_LIST = {
     PostProcessingChecker,
     TransformTypeChecker,
     OutputInDecodingOrderChecker,
+    OnlyIFrameChecker,
     CodecDmaTagChecker,
 };
 
@@ -822,6 +827,28 @@ int32_t OutputInDecodingOrderChecker(CapabilityData &capData, Format &format, Co
     return AVCS_ERR_OK;
 }
 
+int32_t OnlyIFrameChecker(CapabilityData &capData, Format &format, CodecScenario scenario)
+{
+    (void)scenario;
+    int32_t onlyIFrame = 0;
+    bool onlyIFrameExist = format.GetIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame);
+    if (!onlyIFrameExist || onlyIFrame == 0) {
+        return AVCS_ERR_OK;
+    }
+
+    auto cap = capData.featuresMap.find(static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME));
+    CHECK_AND_RETURN_RET_LOG(cap != capData.featuresMap.end(), AVCS_ERR_INVALID_VAL,
+        "Not support AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME");
+
+    CHECK_AND_RETURN_RET_LOG(capData.mimeType == CodecMimeType::VIDEO_AVC ||
+                                capData.mimeType == CodecMimeType::VIDEO_HEVC ||
+                                capData.mimeType == CodecMimeType::VIDEO_VVC,
+        AVCS_ERR_INVALID_VAL, "Param invalid, codec type not support decoder only i frame");
+
+    AVCODEC_LOGI("AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME checked successful");
+    return AVCS_ERR_OK;
+}
+
 int32_t BFrameParamChecker(CapabilityData &capData, Format &format, CodecScenario scenario)
 {
     (void)scenario;
@@ -850,6 +877,25 @@ int32_t BFrameParamChecker(CapabilityData &capData, Format &format, CodecScenari
     if (maxBFrameExist) {
         AVCODEC_LOGE("UnSupported config VIDEO_ENCODER_MAX_B_FRAME!");
         format.RemoveKey(Tag::VIDEO_ENCODER_MAX_B_FRAME);
+    }
+    return AVCS_ERR_OK;
+}
+
+int32_t OpenGopParamChecker(CapabilityData &capData, Format &format, CodecScenario scenario)
+{
+    (void)scenario;
+    int32_t enable = 0;
+    bool enableExist =
+        format.GetIntValue(Tag::VIDEO_ENCODER_ENABLE_OPEN_GOP, enable);
+    if (!enableExist || enable <= 0) {
+        return AVCS_ERR_OK;
+    }
+
+    auto openGopCap = capData.featuresMap.find(
+        static_cast<int32_t>(AVCapabilityFeature::VIDEO_ENCODER_OPEN_GOP));
+    if (openGopCap == capData.featuresMap.end()) {
+        AVCODEC_LOGE("Unsupported config VIDEO_ENCODER_ENABLE_OPEN_GOP");
+        return AVCS_ERR_INVALID_VAL;
     }
     return AVCS_ERR_OK;
 }

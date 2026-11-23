@@ -14,10 +14,12 @@
  */
 
 #include "avcodec_video_decoder_impl.h"
+#include <pthread.h>
 #include "avcodec_trace.h"
 #include "avcodec_errors.h"
 #include "avcodec_log.h"
 #include "i_avcodec_service.h"
+#include "thread_utils.h"
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = {LOG_CORE, LOG_DOMAIN_FRAMEWORK, "AVCodecVideoDecoderImpl"};
@@ -106,6 +108,7 @@ AVCodecVideoDecoderImpl::~AVCodecVideoDecoderImpl()
 
 int32_t AVCodecVideoDecoderImpl::Configure(const Format &format)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -114,6 +117,7 @@ int32_t AVCodecVideoDecoderImpl::Configure(const Format &format)
 
 int32_t AVCodecVideoDecoderImpl::Prepare()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
 
@@ -122,6 +126,7 @@ int32_t AVCodecVideoDecoderImpl::Prepare()
 
 int32_t AVCodecVideoDecoderImpl::Start()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -130,6 +135,7 @@ int32_t AVCodecVideoDecoderImpl::Start()
 
 int32_t AVCodecVideoDecoderImpl::Stop()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -138,6 +144,7 @@ int32_t AVCodecVideoDecoderImpl::Stop()
 
 int32_t AVCodecVideoDecoderImpl::Flush()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -146,6 +153,7 @@ int32_t AVCodecVideoDecoderImpl::Flush()
 
 int32_t AVCodecVideoDecoderImpl::Reset()
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -162,6 +170,7 @@ int32_t AVCodecVideoDecoderImpl::Release()
 
 int32_t AVCodecVideoDecoderImpl::SetOutputSurface(sptr<Surface> surface)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -170,6 +179,7 @@ int32_t AVCodecVideoDecoderImpl::SetOutputSurface(sptr<Surface> surface)
 
 int32_t AVCodecVideoDecoderImpl::QueueInputBuffer(uint32_t index, AVCodecBufferInfo info, AVCodecBufferFlag flag)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -178,6 +188,7 @@ int32_t AVCodecVideoDecoderImpl::QueueInputBuffer(uint32_t index, AVCodecBufferI
 
 int32_t AVCodecVideoDecoderImpl::QueueInputBuffer(uint32_t index)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -186,14 +197,24 @@ int32_t AVCodecVideoDecoderImpl::QueueInputBuffer(uint32_t index)
 
 int32_t AVCodecVideoDecoderImpl::GetOutputFormat(Format &format)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
     return codecClient_->GetOutputFormat(format);
 }
 
+int32_t AVCodecVideoDecoderImpl::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+{
+    buffer.reset();
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION,
+        "Codec service is nullptr");
+    return codecClient_->GetDecodedBuffer(index, buffer);
+}
+
 int32_t AVCodecVideoDecoderImpl::ReleaseOutputBuffer(uint32_t index, bool render)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -202,6 +223,7 @@ int32_t AVCodecVideoDecoderImpl::ReleaseOutputBuffer(uint32_t index, bool render
 
 int32_t AVCodecVideoDecoderImpl::RenderOutputBufferAtTime(uint32_t index, int64_t renderTimestampNs)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -210,6 +232,7 @@ int32_t AVCodecVideoDecoderImpl::RenderOutputBufferAtTime(uint32_t index, int64_
 
 int32_t AVCodecVideoDecoderImpl::QueryInputBuffer(uint32_t &index, int64_t timeoutUs)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -218,6 +241,7 @@ int32_t AVCodecVideoDecoderImpl::QueryInputBuffer(uint32_t &index, int64_t timeo
 
 int32_t AVCodecVideoDecoderImpl::QueryOutputBuffer(uint32_t &index, int64_t timeoutUs)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -226,6 +250,7 @@ int32_t AVCodecVideoDecoderImpl::QueryOutputBuffer(uint32_t &index, int64_t time
 
 std::shared_ptr<AVBuffer> AVCodecVideoDecoderImpl::GetInputBuffer(uint32_t index)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), nullptr, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, nullptr, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -234,6 +259,7 @@ std::shared_ptr<AVBuffer> AVCodecVideoDecoderImpl::GetInputBuffer(uint32_t index
 
 std::shared_ptr<AVBuffer> AVCodecVideoDecoderImpl::GetOutputBuffer(uint32_t index)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), nullptr, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, nullptr, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -242,6 +268,7 @@ std::shared_ptr<AVBuffer> AVCodecVideoDecoderImpl::GetOutputBuffer(uint32_t inde
 
 int32_t AVCodecVideoDecoderImpl::SetParameter(const Format &format)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -250,6 +277,7 @@ int32_t AVCodecVideoDecoderImpl::SetParameter(const Format &format)
 
 int32_t AVCodecVideoDecoderImpl::SetCallback(const std::shared_ptr<AVCodecCallback> &callback)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(callback != nullptr, AVCS_ERR_INVALID_VAL, "Callback is nullptr");
 
@@ -259,6 +287,7 @@ int32_t AVCodecVideoDecoderImpl::SetCallback(const std::shared_ptr<AVCodecCallba
 
 int32_t AVCodecVideoDecoderImpl::SetCallback(const std::shared_ptr<MediaCodecCallback> &callback)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(callback != nullptr, AVCS_ERR_INVALID_VAL, "Callback is nullptr");
 
@@ -268,6 +297,7 @@ int32_t AVCodecVideoDecoderImpl::SetCallback(const std::shared_ptr<MediaCodecCal
 
 int32_t AVCodecVideoDecoderImpl::GetCodecInfo(Format &format)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -279,6 +309,7 @@ int32_t AVCodecVideoDecoderImpl::SetDecryptConfig(const sptr<DrmStandard::IMedia
     const bool svpFlag)
 {
     AVCODEC_LOGI_WITH_TAG("AVCodecVideoDecoderImpl SetDecryptConfig proxy");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr,
         AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(keySessionProxy != nullptr,
@@ -291,6 +322,7 @@ int32_t AVCodecVideoDecoderImpl::SetDecryptConfig(const sptr<DrmStandard::IMedia
 
 int32_t AVCodecVideoDecoderImpl::GetChannelId(int32_t &channelId)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -299,6 +331,7 @@ int32_t AVCodecVideoDecoderImpl::GetChannelId(int32_t &channelId)
 
 int32_t AVCodecVideoDecoderImpl::SetLowPowerPlayerMode(bool isLpp)
 {
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
     CHECK_AND_RETURN_RET_LOG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
@@ -307,10 +340,52 @@ int32_t AVCodecVideoDecoderImpl::SetLowPowerPlayerMode(bool isLpp)
 
 int32_t AVCodecVideoDecoderImpl::NotifyMemoryExchange(const bool exchangeFlag)
 {
-    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
+    CHECK_AND_RETURN_RET_LOG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
 
     AVCODEC_SYNC_TRACE;
     return codecClient_->NotifyMemoryExchange(exchangeFlag);
+}
+
+int32_t AVCodecVideoDecoderImpl::SetReclaimCallback(const std::function<void()> &callback)
+{
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(!IsReclaimed(), AVCS_ERR_RECLAIM, "Decoder is reclaimed");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(codecClient_ != nullptr, AVCS_ERR_INVALID_OPERATION, "Codec service is nullptr");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(callback != nullptr, AVCS_ERR_INVALID_VAL, "Callback is nullptr");
+    auto newCallback = std::make_shared<std::function<void()>>(callback);
+    auto oldCallback = std::atomic_exchange(&reclaimCallback_, newCallback);
+    std::weak_ptr<AVCodecVideoDecoderImpl> weakThis = weak_from_this();
+    int32_t ret = codecClient_->SetReclaimCallback([weakThis] {
+        auto impl = weakThis.lock();
+        if (impl != nullptr) {
+            impl->OnReclaim();
+        }
+    });
+    if (ret != AVCS_ERR_OK) {
+        std::atomic_store(&reclaimCallback_, oldCallback);
+    }
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Set reclaim callback failed");
+    return AVCS_ERR_OK;
+}
+
+void AVCodecVideoDecoderImpl::OnReclaim()
+{
+    isReclaimed_.store(true);
+    auto self = weak_from_this().lock();
+    if (self == nullptr) {
+        AVCODEC_LOGE_WITH_TAG("OnReclaim failed, decoder is not held by shared_ptr");
+        return;
+    }
+    auto cb = std::atomic_load(&reclaimCallback_);
+    if (cb == nullptr || *cb == nullptr) {
+        AVCODEC_LOGI_WITH_TAG("OnReclaim callback is null");
+        return;
+    }
+    int32_t ret = ThreadUtils::StartDetachedTask([self, cb] {
+        (void)pthread_setname_np(pthread_self(), "AvcodecReclaim");
+        (*cb)();
+    });
+    CHECK_AND_RETURN_LOG_WITH_TAG(ret == 0, "OnReclaim create thread failed, error: %{public}d", ret);
 }
 } // namespace MediaAVCodec
 } // namespace OHOS

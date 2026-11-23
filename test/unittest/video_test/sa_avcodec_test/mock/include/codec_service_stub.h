@@ -70,6 +70,7 @@ public:
     void NotifyMemoryRecycle();
     void NotifyMemoryWriteBack();
     int32_t NotifySetCodecPerformance(CodecPerformanceLevel level);
+    bool ReclaimInstance();
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

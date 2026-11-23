@@ -34,6 +34,16 @@ void SetCallback(NaluAnalyzerHandle analyzer, NaluStreamAuxInfoCallback cb, void
 
 bool IsNonReferenceFrame(NaluAnalyzerHandle analyzer, const uint8_t* bufferAddr, uint32_t bufferSize);
 
+/*
+ * Returns true if the whole packet should be dropped: the first VCL NAL unit is
+ * not a key frame (IDR for AVC, BLA/IDR/CRA for HEVC, IDR/CRA for VVC; VVC GDR
+ * is treated as non-key).
+ * Non-VCL NAL units follow the same rules as IsNonReferenceFrame: a packet that
+ * carries SPS, or that has no VCL NAL unit at all, returns false (kept);
+ * VPS/PPS/SEI/... do not affect the decision.
+ */
+bool ShouldDropFrame(NaluAnalyzerHandle analyzer, const uint8_t* bufferAddr, uint32_t bufferSize);
+
 #ifdef __cplusplus
 }
 #endif

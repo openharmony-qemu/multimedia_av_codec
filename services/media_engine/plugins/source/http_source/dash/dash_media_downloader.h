@@ -40,6 +40,7 @@ struct DashPreparedAction {
 class DashMediaDownloader : public MediaDownloader, public DashMpdCallback,
     public std::enable_shared_from_this<DashMediaDownloader> {
 public:
+    uint64_t GetLogId() const override { return avcodecUniqueId_; }
     explicit DashMediaDownloader(std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader = nullptr);
     ~DashMediaDownloader() override;
 
@@ -93,14 +94,16 @@ private:
     void ReceiveMpdParseOkEvent();
     void VideoSegmentDownloadFinished(int streamId);
     void GetSegmentToDownload(int downloadStreamId, bool streamSwitchFlag);
+    bool FindNextDownloadableSegment(const std::shared_ptr<DashSegmentDownloader> &segmentDownloader,
+        int32_t downloadStreamId, std::shared_ptr<DashSegment> &segment, DashMpdGetRet &ret);
     void CleanVideoSegmentBuffer(bool &bufferCleanFlag, int64_t &remainLastNumberSeq);
     bool SelectBitrateInternal(bool bufferCleanFlag, int64_t remainLastNumberSeq);
     bool CheckAutoSelectBitrate(int streamId);
     uint32_t GetNextBitrate(std::shared_ptr<DashSegmentDownloader> segmentDownloader);
     bool AutoSelectBitrateInternal(uint32_t bitrate);
     bool IsSeekingInSwitch();
-    int64_t GetVideoSeekTime(int64_t seekTimeMs);
-    void SeekInternal(int64_t seekTimeMs);
+    int64_t GetVideoSeekTime(int64_t seekTimeNs);
+    void SeekInternal(int64_t seekTimeNs);
     Status SelectAudio(const std::shared_ptr<DashStreamDescription> &streamDesc);
     Status SelectAudioInternal(const std::shared_ptr<DashStreamDescription> &streamDesc);
     Status SelectSubtitle(const std::shared_ptr<DashStreamDescription> &streamDesc);
@@ -118,7 +121,7 @@ private:
     std::shared_ptr<DashSegmentDownloader> GetSegmentDownloaderByType(MediaAVCodec::MediaType type) const;
     void OpenInitSegment(const std::shared_ptr<DashStreamDescription> &streamDesc,
                          const std::shared_ptr<DashSegment> &seg);
-    void HandleSeekReady(int32_t streamType, int32_t streamId, int64_t seekTimeMs, int32_t isEos);
+    void HandleSeekReady(int32_t streamType, int32_t streamId, int64_t seekTimeNs, int32_t isEos);
     bool NeedRestartDecoder(const std::shared_ptr<DashStreamDescription>& oldStream,
         const std::shared_ptr<DashStreamDescription>& newStream);
     void SwitchToPeriod(uint32_t newPeriodIndex);
@@ -128,7 +131,7 @@ private:
         const std::shared_ptr<DashStreamDescription> &newVideoStream,
         const std::shared_ptr<DashStreamDescription> &newAudioStream);
     void SeekToSegment(const std::shared_ptr<DashSegmentDownloader> &segDownloader,
-    int64_t seekTimeMs, bool isSwitching);
+        int64_t seekTimeNs, bool isSwitching);
     bool ApplyPendingPeriodSwitch(const std::shared_ptr<DashSegmentDownloader> &segDownloader);
     bool GetStreamsForPeriodSwitch(uint32_t newPeriodIndex,
         std::shared_ptr<DashStreamDescription> &oldVideoStream,
@@ -139,6 +142,7 @@ private:
     void SwitchAudioStream(const std::shared_ptr<DashStreamDescription> &newAudioStream,
         const std::shared_ptr<DashSegmentDownloader> &segDownloader);
     Status HandleDownloadError();
+    void HandleParseFailed();
 
 private:
 
@@ -151,7 +155,8 @@ private:
 
     std::atomic<bool> isInterruptNeeded_{false};
     bool isAutoSelectBitrate_ {false};
-    bool downloadErrorState_ {false};
+    std::atomic<bool> downloadErrorState_ {false};
+    std::atomic<bool> downloadErrorHandled_ {false};
     int64_t breakpoint_ {0};
     DashMpdBitrateParam bitrateParam_;
     DashMpdTrackParam trackParam_;

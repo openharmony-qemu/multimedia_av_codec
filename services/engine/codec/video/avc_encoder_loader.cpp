@@ -14,9 +14,9 @@
  */
 #include "avc_encoder_loader.h"
 #include <dlfcn.h>
+#include "avc_encoder.h"
 #include "avcodec_errors.h"
 #include "avcodec_log.h"
-#include "avc_encoder.h"
 
 namespace OHOS {
 namespace MediaAVCodec {
@@ -32,7 +32,7 @@ std::shared_ptr<CodecBase> AvcEncoderLoader::CreateByName(const std::string &nam
 {
     AvcEncoderLoader &loader = GetInstance();
 
-    std::lock_guard<std::mutex> lock(loader.mutex_);
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, nullptr, "Create codec by name failed: init error");
     std::shared_ptr<CodecBase> noDeletePtr = loader.Create(name);
     if (noDeletePtr == nullptr) {
@@ -46,7 +46,7 @@ int32_t AvcEncoderLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
 {
     AvcEncoderLoader &loader = GetInstance();
 
-    std::lock_guard<std::mutex> lock(loader.mutex_);
+    std::lock_guard<std::recursive_mutex> lock(loader.mutex_);
     CHECK_AND_RETURN_RET_LOG(loader.Init() == AVCS_ERR_OK, AVCS_ERR_UNKNOWN, "Get capability failed: init error");
     int32_t ret = loader.GetCaps(caps);
     if (ret != AVCS_ERR_OK) {
@@ -56,8 +56,10 @@ int32_t AvcEncoderLoader::GetCapabilityList(std::vector<CapabilityData> &caps)
     return ret;
 }
 
-AvcEncoderLoader::AvcEncoderLoader() : VideoCodecLoader(AVC_ENCODER_LIB_PATH,
-    AVC_ENCODER_CREATE_FUNC_NAME, AVC_ENCODER_GETCAPS_FUNC_NAME) {}
+AvcEncoderLoader::AvcEncoderLoader()
+    : VideoCodecLoader(AVC_ENCODER_LIB_PATH, AVC_ENCODER_CREATE_FUNC_NAME, AVC_ENCODER_GETCAPS_FUNC_NAME)
+{
+}
 
 void AvcEncoderLoader::CloseLibrary()
 {

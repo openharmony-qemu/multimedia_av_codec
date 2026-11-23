@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025 Huawei Device Co., Ltd.
+ * Copyright (c) 2023-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -376,6 +376,14 @@ Status AudioDecoderFilter::UpdateNext(const std::shared_ptr<Filter> &nextFilter,
 
 Status AudioDecoderFilter::UnLinkNext(const std::shared_ptr<Filter> &nextFilter, StreamType outType)
 {
+    MEDIA_LOG_I("AudioDecoderFilter::UnLinkNext, outType: %{public}d", static_cast<int32_t>(outType));
+    FALSE_RETURN_V(nextFilter != nullptr, Status::ERROR_INVALID_OPERATION);
+    std::shared_ptr<FilterLinkCallback> filterLinkCallback
+        = std::make_shared<AudioDecoderFilterLinkCallback>(shared_from_this());
+    UnLinkNextInternal(nextFilter, outType, filterLinkCallback);
+    if (nextFilter_ == nextFilter) {
+        nextFilter_ = nullptr;
+    }
     return Status::OK;
 }
 
@@ -395,12 +403,6 @@ Status AudioDecoderFilter::ChangePlugin(std::shared_ptr<Meta> meta)
     meta_ = meta;
     FALSE_RETURN_V_MSG(decoder_ != nullptr, Status::ERROR_NULL_POINTER, "decoder_ is nullptr");
     Status ret = decoder_->ChangePlugin(mime, false, meta);
-#if defined(TV_STANDARD)
-    if (ret != Status::OK && eventReceiver_ != nullptr) {
-        eventReceiver_->OnEvent({"audioDecoder", EventType::EVENT_ERROR,
-            static_cast<int32_t>(MSERR_UNSUPPORT_AUD_DEC_TYPE), mime});
-    }
-#endif
     FALSE_RETURN_V_MSG(ret == Status::OK, ret, "ChangePlugin failed");
 
     if (IsAsyncMode()) {
@@ -443,6 +445,7 @@ Status AudioDecoderFilter::OnLinked(StreamType inType, const std::shared_ptr<Met
         ret = decoder_->Init(true, mime);
         if (ret != Status::OK && eventReceiver_ != nullptr) {
             MEDIA_LOG_I("decoder init fail.");
+            FALSE_RETURN_V_NOLOG(!isPlayerMode_, Status::ERROR_UNSUPPORTED_FORMAT);
             eventReceiver_->OnEvent({"audioDecoder", EventType::EVENT_ERROR,
                 static_cast<int32_t>(MSERR_UNSUPPORT_AUD_DEC_TYPE), ""});
         }
@@ -455,7 +458,8 @@ Status AudioDecoderFilter::OnLinked(StreamType inType, const std::shared_ptr<Met
 
     ret = decoder_->Configure(meta);
     if (ret != Status::OK && ret != Status::ERROR_INVALID_STATE) {
-        MEDIA_LOG_I_SHORT("AudioDecoderFilter unsupport format");
+        MEDIA_LOG_E_SHORT("AudioDecoderFilter configure failed, mime %{public}s", mime.c_str());
+        FALSE_RETURN_V_NOLOG(!isPlayerMode_, Status::ERROR_UNSUPPORTED_FORMAT);
         if (eventReceiver_ != nullptr) {
             eventReceiver_->OnEvent({"audioDecoder", EventType::EVENT_ERROR,
                 static_cast<int32_t>(MSERR_UNSUPPORT_AUD_DEC_TYPE), mime});
@@ -774,6 +778,11 @@ void AudioDecoderFilter::OnOutputFormatChanged(const Format& format)
     meta_->SetData(Tag::AUDIO_OUTPUT_CHANNELS, channels);
     meta_->SetData(Tag::AUDIO_SAMPLE_FORMAT, sampleFormat);
     nextFilter_->HandleFormatChange(meta_);
+}
+
+void AudioDecoderFilter::SetPlayerMode()
+{
+    isPlayerMode_ = true;
 }
 
 AudioDecoderCallback::AudioDecoderCallback(std::shared_ptr<AudioDecoderFilter> audioDecoderFilter)

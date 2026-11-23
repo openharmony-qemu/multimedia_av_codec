@@ -56,7 +56,8 @@ public:
     std::string GetHidumperInfo() override;
     int32_t SetLowPowerPlayerMode(bool isLpp) override;
 
-    int32_t Start() override;
+    int32_t Start(uint32_t *lackSize = nullptr) override;
+    int32_t GetInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>>& inputBuffers) override;
     int32_t Stop() override;
     int32_t Flush() override;
     int32_t Reset() override;
@@ -76,6 +77,7 @@ protected:
         X(SET_INPUT_SURFACE) \
         X(SET_OUTPUT_SURFACE) \
         X(START) \
+        X(GET_INPUT_BUFFERS) \
         X(GET_INPUT_FORMAT) \
         X(GET_OUTPUT_FORMAT) \
         X(SET_PARAMETERS) \
@@ -235,6 +237,12 @@ protected:
 #endif
     };
 
+    struct PortBufferStats {
+        uint32_t requestedCount = 0;
+        uint32_t allocatedCount = 0;
+        uint32_t bufferSize = 0;
+    };
+
 protected:
     HCodec(CodecHDI::CodecCompCapability caps, OMX_VIDEO_CODINGTYPE codingType, bool isEncoder);
     ~HCodec() override;
@@ -291,6 +299,10 @@ protected:
     int32_t AllocateAvLinearBuffers(OMX_DIRTYPE portIndex);
     int32_t AllocateAvHardwareBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM_PORTDEFINITIONTYPE& def);
     int32_t AllocateAvSharedBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM_PORTDEFINITIONTYPE& def);
+    void InitBufferAllocStats(const OMX_PARAM_PORTDEFINITIONTYPE& def);
+    void UpdateBufferAllocSuccStats(OMX_DIRTYPE portIndex, uint32_t actualSize);
+    void UpdateBufferAllocFailStats();
+    void ReportBufferAllocStats();
     std::shared_ptr<CodecHDI::OmxCodecBuffer> SurfaceBufferToOmxBuffer(
         const sptr<SurfaceBuffer>& surfaceBuffer);
     std::shared_ptr<CodecHDI::OmxCodecBuffer> DynamicSurfaceBufferToOmxBuffer();
@@ -308,6 +320,7 @@ protected:
         const sptr<SurfaceBuffer>& surfaceBuffer, int64_t pts, uint32_t flag);
 
     // input buffer circulation
+    virtual void OnGetInputBuffers(const MsgInfo &msg) {}
     virtual void NotifyUserToFillThisInBuffer(BufferInfo &info);
     virtual void OnQueueInputBuffer(const MsgInfo &msg, BufferOperationMode mode);
     int32_t OnQueueInputBuffer(BufferOperationMode mode, BufferInfo* info);
@@ -478,6 +491,8 @@ protected:
 
     std::vector<BufferInfo> inputBufferPool_;
     std::vector<BufferInfo> outputBufferPool_;
+    PortBufferStats portStats_[2] = {};
+    uint32_t lackSize_ = 0;
     std::queue<uint32_t> inputBufIdQueueToOmx_;
     bool isBufferCirculating_ = false;
     bool inputPortEos_ = false;

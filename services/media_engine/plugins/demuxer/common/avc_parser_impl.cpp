@@ -32,11 +32,16 @@ constexpr int32_t AVC_CONFIG_HEADER_SIZE = 6;
 constexpr int32_t AVC_CONFIG_SPS_OFFSET = 5;
 constexpr uint8_t AVC_CONFIG_SPS_COUNT_MASK = 0x1F;
 constexpr int32_t AVC_NAL_HEADER_SIZE = 1;
+constexpr uint8_t AVC_NAL_TYPE_MASK = 0x1F;
 constexpr int32_t H264_SCALING_LIST_MOD = 256;
 constexpr uint32_t H264_EXTENDED_SAR = 255;
 constexpr uint32_t H264_BYTE_BITS = 8;
 constexpr uint32_t H264_SHORT_BITS = 16;
 constexpr uint32_t H264_WORD_BITS = 32;
+constexpr uint32_t H264_MAX_SPS_COUNT = 32;
+constexpr uint32_t H264_MAX_PPS_COUNT = 256;
+constexpr uint32_t H264_MAX_NUM_REF_IDX_L0 = 31;
+constexpr uint32_t AVCC_UNKNOWN_REF_COUNT = std::numeric_limits<uint32_t>::max();
 constexpr uint32_t H264_CHROMA_FORMAT_444 = 3;
 constexpr uint32_t H264_SCALING_LIST_4X4_COUNT = 6;
 constexpr uint32_t H264_SCALING_LIST_4X4_SIZE = 16;
@@ -59,8 +64,40 @@ struct H264SpsInfo {
     uint32_t chromaFormatIdc = 1;
     uint32_t separateColourPlaneFlag = 0;
     uint32_t reorderDelay = 0;
+    uint32_t frameCropLeftOffset = 0;
+    uint32_t frameCropTopOffset = 0;
     double sar = 0.0;
+    uint32_t frameRateNum = 0;
+    uint32_t frameRateDen = 0;
+    bool hasFrameRate = false;
 };
+
+void UpdateSpsCropFromInfo(uint32_t &cropLeftOffset, uint32_t &cropTopOffset, const H264SpsInfo &info)
+{
+    if (info.width > 0) {
+        cropLeftOffset = info.frameCropLeftOffset;
+        cropTopOffset = info.frameCropTopOffset;
+    }
+}
+
+// Light-weight in-band PPS validation: only checks that pps_id/sps_id are
+// decodable (Exp-Golomb) and stay within the H.264 spec ranges
+// (sps_id 0..31, pps_id 0..255). A PPS with valid IDs but truncated payload
+// is intentionally kept; full PPS parsing is not required for this filter.
+bool IsValidH264Pps(const uint8_t *nalData, uint32_t nalSize)
+{
+    if (nalData == nullptr || nalSize <= static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) ||
+        nalSize - static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) >
+        static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    RbspContext reader(nalData + AVC_NAL_HEADER_SIZE,
+        static_cast<int32_t>(nalSize - static_cast<uint32_t>(AVC_NAL_HEADER_SIZE)), true);
+    uint32_t ppsId = 0;
+    uint32_t spsId = 0;
+    return reader.RbspReadUE(ppsId) && reader.RbspReadUE(spsId) &&
+        ppsId < H264_MAX_PPS_COUNT && spsId < H264_MAX_SPS_COUNT;
+}
 
 constexpr std::array<H264SarEntry, 16> H264_SAR_TABLE = {{
     {1u, 1u},     {12u, 11u},   {10u, 11u},   {16u, 11u},
@@ -68,6 +105,16 @@ constexpr std::array<H264SarEntry, 16> H264_SAR_TABLE = {{
     {80u, 33u},   {18u, 11u},   {15u, 11u},   {64u, 33u},
     {160u, 99u},  {4u, 3u},     {3u, 2u},     {2u, 1u},
 }};
+
+uint64_t GcdUint64(uint64_t a, uint64_t b)
+{
+    while (b != 0) {
+        uint64_t remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    return a;
+}
 
 bool SkipH264ScalingList(RbspContext& reader, uint32_t sizeOfScalingList)
 {
@@ -77,7 +124,11 @@ bool SkipH264ScalingList(RbspContext& reader, uint32_t sizeOfScalingList)
         if (nextScale != 0) {
             int32_t deltaScale = 0;
             FALSE_RETURN_V(reader.RbspReadSE(deltaScale), false);
-            nextScale = (lastScale + deltaScale + H264_SCALING_LIST_MOD) % H264_SCALING_LIST_MOD;
+            const int64_t scaleSum = static_cast<int64_t>(lastScale) + deltaScale + H264_SCALING_LIST_MOD;
+            // % 的符号与被除数一致：deltaScale 由 RbspReadSE 读出可为负，scaleSum 可能为负，
+            // 需取非负余数（与 FFmpeg 的 (x + 256) & 255 等价），避免 nextScale 为负值破坏后续解析。
+            nextScale = static_cast<int32_t>(
+                (scaleSum % H264_SCALING_LIST_MOD + H264_SCALING_LIST_MOD) % H264_SCALING_LIST_MOD);
         }
         lastScale = (nextScale == 0) ? lastScale : nextScale;
     }
@@ -215,6 +266,43 @@ bool ReadH264VuiBeforeRestriction(RbspContext& reader, uint32_t& tmp, H264SpsInf
     return true;
 }
 
+bool ReadH264SpsFrameRate(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
+{
+    uint32_t flag = 0;
+    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // timing_info_present_flag
+    if (!flag) {
+        return true;
+    }
+    uint32_t numUnitsInTick = 0;
+    uint32_t timeScale = 0;
+    FALSE_RETURN_V(reader.RbspReadBits(H264_WORD_BITS, numUnitsInTick), false); // num_units_in_tick
+    FALSE_RETURN_V(reader.RbspReadBits(H264_WORD_BITS, timeScale), false); // time_scale
+    // FFmpeg h264_parser derives the codec framerate whenever timing_info_present_flag is set and
+    // never consults fixed_frame_rate_flag, so its value is intentionally not used here.
+    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // fixed_frame_rate_flag
+    if (numUnitsInTick == 0 || timeScale == 0) {
+        return true;
+    }
+    uint64_t num = timeScale;
+    uint64_t den = static_cast<uint64_t>(numUnitsInTick) * 2;
+    uint64_t common = GcdUint64(num, den);
+    if (common == 0) {
+        return true;
+    }
+    uint64_t frameRateNum = num / common;
+    uint64_t frameRateDen = den / common;
+    // A huge num_units_in_tick can make the reduced denominator exceed uint32_t;
+    // drop such implausible rates instead of truncating them.
+    if (frameRateNum == 0 || frameRateDen == 0 ||
+        frameRateDen > std::numeric_limits<uint32_t>::max()) {
+        return true;
+    }
+    info.frameRateNum = static_cast<uint32_t>(frameRateNum);
+    info.frameRateDen = static_cast<uint32_t>(frameRateDen);
+    info.hasFrameRate = true;
+    return true;
+}
+
 bool ReadH264GeometrySyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 {
     uint32_t picWidthInMbsMinus1 = 0;
@@ -240,26 +328,24 @@ bool ReadH264GeometrySyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& inf
         FALSE_RETURN_V(reader.RbspReadUE(frameCropTopOffset), false); // crop_top
         FALSE_RETURN_V(reader.RbspReadUE(frameCropBottomOffset), false); // crop_bottom
     }
+    info.frameCropLeftOffset = frameCropLeftOffset;
+    info.frameCropTopOffset = frameCropTopOffset;
 
     uint32_t frameMbsFactor = frameMbsOnlyFlag ? 1u : 2u;
-    uint32_t width = (picWidthInMbsMinus1 + 1u) * H264_MB_SIZE;
-    uint32_t height = (picHeightInMapUnitsMinus1 + 1u) * H264_MB_SIZE * frameMbsFactor;
-    uint32_t subWidthC = 1u;
-    uint32_t subHeightC = 1u;
-    if (info.chromaFormatIdc == 1u) {
-        subWidthC = 2u;
-        subHeightC = 2u;
-    } else if (info.chromaFormatIdc == 2u) {
-        subWidthC = 2u;
-    }
+    uint64_t width = (static_cast<uint64_t>(picWidthInMbsMinus1) + 1u) * H264_MB_SIZE;
+    uint64_t height = (static_cast<uint64_t>(picHeightInMapUnitsMinus1) + 1u) * H264_MB_SIZE * frameMbsFactor;
+    uint32_t subWidthC = (info.chromaFormatIdc == 1u || info.chromaFormatIdc == 2u) ? 2u : 1u;
+    uint32_t subHeightC = (info.chromaFormatIdc == 1u) ? 2u : 1u;
     uint32_t cropUnitX = (info.chromaFormatIdc == 0u || info.separateColourPlaneFlag) ? 1u : subWidthC;
     uint32_t cropUnitY = (info.chromaFormatIdc == 0u || info.separateColourPlaneFlag) ?
         frameMbsFactor : subHeightC * frameMbsFactor;
-    uint32_t cropX = (frameCropLeftOffset + frameCropRightOffset) * cropUnitX;
-    uint32_t cropY = (frameCropTopOffset + frameCropBottomOffset) * cropUnitY;
-    if (width > cropX && height > cropY) {
-        info.width = width - cropX;
-        info.height = height - cropY;
+    uint64_t cropX = (static_cast<uint64_t>(frameCropLeftOffset) + frameCropRightOffset) * cropUnitX;
+    uint64_t cropY = (static_cast<uint64_t>(frameCropTopOffset) + frameCropBottomOffset) * cropUnitY;
+    if (width > cropX && height > cropY &&
+        width - cropX <= std::numeric_limits<uint32_t>::max() &&
+        height - cropY <= std::numeric_limits<uint32_t>::max()) {
+        info.width = static_cast<uint32_t>(width - cropX);
+        info.height = static_cast<uint32_t>(height - cropY);
     }
     return true;
 }
@@ -296,7 +382,7 @@ bool ReadH264ReorderDelayFromVui(RbspContext& reader, uint32_t& tmp, H264SpsInfo
     return reader.RbspReadUE(info.reorderDelay); // num_reorder_frames
 }
 
-bool ParseH264SpsInfo(const uint8_t* sps, size_t size, H264SpsInfo& info)
+bool ParseH264SpsInfo(const uint8_t* sps, size_t size, H264SpsInfo& info, bool readFrameRate = false)
 {
     FALSE_RETURN_V(sps != nullptr && size > AVC_NAL_HEADER_SIZE, false);
     RbspContext reader(sps + AVC_NAL_HEADER_SIZE, static_cast<int32_t>(size - AVC_NAL_HEADER_SIZE), true);
@@ -319,6 +405,10 @@ bool ParseH264SpsInfo(const uint8_t* sps, size_t size, H264SpsInfo& info)
     FALSE_RETURN_V(reader.RbspReadBit(vuiParametersPresent), false); // vui_parameters_present_flag
     if (!vuiParametersPresent) {
         return false;
+    }
+    if (readFrameRate) {
+        return ReadH264VuiBeforeRestriction(reader, tmp, info) &&
+            ReadH264SpsFrameRate(reader, tmp, info);
     }
     return ReadH264ReorderDelayFromVui(reader, tmp, info);
 }
@@ -470,6 +560,7 @@ void AvcParserImpl::ParseAnnexbExtraData(const uint8_t *sample, int32_t size)
             maxReorderPic_ = info.reorderDelay > 0 ? info.reorderDelay : maxReorderPic_;
             picWidInLumaSamples_ = info.width > 0 ? info.width : picWidInLumaSamples_;
             picHetInLumaSamples_ = info.height > 0 ? info.height : picHetInLumaSamples_;
+            UpdateSpsCropFromInfo(spsCropLeftOffset_, spsCropTopOffset_, info);
             sar_ = info.sar > 0 ? info.sar : sar_;
             if (parseSuccess) {
                 return;
@@ -552,6 +643,7 @@ bool AvcParserImpl::ParseMaxReorderPicFromAvcConfig(const uint8_t *extraData, in
         maxReorderPic_ = info.reorderDelay > 0 ? info.reorderDelay : maxReorderPic_;
         picWidInLumaSamples_ = info.width > 0 ? info.width : picWidInLumaSamples_;
         picHetInLumaSamples_ = info.height > 0 ? info.height : picHetInLumaSamples_;
+        UpdateSpsCropFromInfo(spsCropLeftOffset_, spsCropTopOffset_, info);
         sar_ = info.sar > 0 ? info.sar : sar_;
         if (parseSuccess) {
             return true;
@@ -559,6 +651,169 @@ bool AvcParserImpl::ParseMaxReorderPicFromAvcConfig(const uint8_t *extraData, in
         offset += spsLength;
     }
     return false;
+}
+
+bool AvcParserImpl::ParseSpsFrameRateFromAvcConfig(const uint8_t *extraData, int32_t extraDataSize,
+    uint32_t &frameRateNum, uint32_t &frameRateDen)
+{
+    FALSE_RETURN_V(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
+    size_t offset = AVC_CONFIG_SPS_OFFSET;
+    uint8_t spsCount = extraData[offset++] & AVC_CONFIG_SPS_COUNT_MASK;
+    for (uint8_t i = 0; i < spsCount; ++i) {
+        if (offset + sizeof(uint16_t) > static_cast<size_t>(extraDataSize)) {
+            return false;
+        }
+        uint16_t spsLength = (static_cast<uint16_t>(extraData[offset]) << H264_BYTE_BITS) | extraData[offset + 1];
+        offset += sizeof(uint16_t);
+        if (offset + spsLength > static_cast<size_t>(extraDataSize)) {
+            return false;
+        }
+        H264SpsInfo info;
+        if (ParseH264SpsInfo(extraData + offset, spsLength, info, true) && info.hasFrameRate) {
+            frameRateNum = info.frameRateNum;
+            frameRateDen = info.frameRateDen;
+            return true;
+        }
+        offset += spsLength;
+    }
+    return false;
+}
+
+bool AvcParserImpl::ParseSpsMaxNumRefFrames(const uint8_t *nal, uint32_t nalSize,
+    uint32_t &spsId, uint32_t &maxNumRefFrames)
+{
+    FALSE_RETURN_V(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
+        (nal[0] & AVC_NAL_TYPE_MASK) == AVC_NAL_SPS &&
+        nalSize <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), false);
+    RbspContext reader(nal + AVC_NAL_HEADER_SIZE,
+        static_cast<int32_t>(nalSize - static_cast<uint32_t>(AVC_NAL_HEADER_SIZE)), true);
+    H264SpsInfo info;
+    uint32_t profileIdc = 0;
+    uint32_t tmp = 0;
+    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, profileIdc), false); // profile_idc
+    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // constraint + reserved
+    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // level_idc
+    FALSE_RETURN_V(reader.RbspReadUE(spsId), false); // seq_parameter_set_id
+    if (IsH264HighProfile(profileIdc) && !ReadH264HighProfileSyntax(reader, tmp, info)) {
+        return false;
+    }
+    FALSE_RETURN_V(SkipH264PictureOrderSyntax(reader, tmp), false);
+    return reader.RbspReadUE(maxNumRefFrames); // max_num_ref_frames
+}
+
+bool AvcParserImpl::ParsePpsNumRefIdxL0(const uint8_t *nal, uint32_t nalSize,
+    uint32_t &ppsId, uint32_t &spsId, uint32_t &numRefIdxL0)
+{
+    FALSE_RETURN_V(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
+        (nal[0] & AVC_NAL_TYPE_MASK) == AVC_NAL_PPS &&
+        nalSize <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), false);
+    RbspContext reader(nal + AVC_NAL_HEADER_SIZE,
+        static_cast<int32_t>(nalSize - static_cast<uint32_t>(AVC_NAL_HEADER_SIZE)), true);
+    uint32_t dummy = 0;
+    uint32_t sliceGroupsMinus1 = 0;
+    uint32_t refCountMinus1 = 0;
+    FALSE_RETURN_V(reader.RbspReadUE(ppsId), false); // pic_parameter_set_id
+    FALSE_RETURN_V(reader.RbspReadUE(spsId), false); // seq_parameter_set_id
+    FALSE_RETURN_V(reader.RbspReadBit(dummy), false); // entropy_coding_mode_flag
+    FALSE_RETURN_V(reader.RbspReadBit(dummy), false); // bottom_field_pic_order_in_frame_present_flag
+    FALSE_RETURN_V(reader.RbspReadUE(sliceGroupsMinus1), false); // num_slice_groups_minus1
+    if (sliceGroupsMinus1 > 0) {
+        // FMO streams: slice group fields must be skipped, ref counts are not directly usable.
+        return false;
+    }
+    FALSE_RETURN_V(reader.RbspReadUE(refCountMinus1), false); // num_ref_idx_l0_default_active_minus1
+    FALSE_RETURN_V(refCountMinus1 <= H264_MAX_NUM_REF_IDX_L0, false);
+    numRefIdxL0 = refCountMinus1 + 1;
+    return true;
+}
+
+bool AvcParserImpl::ParseSliceHeaderInfo(const uint8_t *nal, uint32_t nalSize,
+    uint32_t &firstMbInSlice, uint32_t &sliceType, uint32_t &ppsId)
+{
+    const uint8_t nalType = nal != nullptr ? nal[0] & AVC_NAL_TYPE_MASK : 0;
+    FALSE_RETURN_V(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
+        (nalType == AVC_NAL_SLICE || nalType == AVC_NAL_IDR_SLICE) &&
+        nalSize <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), false);
+    RbspContext reader(nal + AVC_NAL_HEADER_SIZE,
+        static_cast<int32_t>(nalSize - static_cast<uint32_t>(AVC_NAL_HEADER_SIZE)), true);
+    return reader.RbspReadUE(firstMbInSlice) && reader.RbspReadUE(sliceType) &&
+        reader.RbspReadUE(ppsId);
+}
+
+bool AvcParserImpl::ParseAvcConfigSpsRefCounts(const uint8_t *extraData, int32_t extraDataSize, size_t &offset,
+    std::vector<uint32_t> &spsRefFrameCounts)
+{
+    uint8_t spsCount = extraData[offset++] & AVC_CONFIG_SPS_COUNT_MASK;
+    for (uint8_t i = 0; i < spsCount; ++i) {
+        if (offset + sizeof(uint16_t) > static_cast<size_t>(extraDataSize)) {
+            return false;
+        }
+        uint16_t spsLength = (static_cast<uint16_t>(extraData[offset]) << H264_BYTE_BITS) | extraData[offset + 1];
+        offset += sizeof(uint16_t);
+        if (offset + spsLength > static_cast<size_t>(extraDataSize)) {
+            return false;
+        }
+        uint32_t spsId = 0;
+        uint32_t maxNumRefFrames = 0;
+        if (ParseSpsMaxNumRefFrames(extraData + offset, spsLength, spsId, maxNumRefFrames) &&
+            spsId < H264_MAX_SPS_COUNT) {
+            spsRefFrameCounts.resize(std::max(spsRefFrameCounts.size(), static_cast<size_t>(spsId) + 1),
+                AVCC_UNKNOWN_REF_COUNT);
+            spsRefFrameCounts[spsId] = maxNumRefFrames;
+        }
+        offset += spsLength;
+    }
+    return true;
+}
+
+bool AvcParserImpl::ParseAvcConfigPpsRefCounts(const uint8_t *extraData, int32_t extraDataSize, size_t &offset,
+    std::vector<uint32_t> &ppsSpsIds, std::vector<uint32_t> &ppsRefCountsL0)
+{
+    uint8_t ppsCount = extraData[offset++];
+    for (uint8_t i = 0; i < ppsCount; ++i) {
+        if (offset + sizeof(uint16_t) > static_cast<size_t>(extraDataSize)) {
+            return false;
+        }
+        uint16_t ppsLength = (static_cast<uint16_t>(extraData[offset]) << H264_BYTE_BITS) | extraData[offset + 1];
+        offset += sizeof(uint16_t);
+        if (offset + ppsLength > static_cast<size_t>(extraDataSize)) {
+            return false;
+        }
+        uint32_t ppsId = 0;
+        uint32_t spsId = 0;
+        uint32_t numRefIdxL0 = 0;
+        if (ParsePpsNumRefIdxL0(extraData + offset, ppsLength, ppsId, spsId, numRefIdxL0) &&
+            ppsId < H264_MAX_PPS_COUNT && spsId < H264_MAX_SPS_COUNT) {
+            ppsSpsIds.resize(std::max(ppsSpsIds.size(), static_cast<size_t>(ppsId) + 1),
+                AVCC_UNKNOWN_REF_COUNT);
+            ppsRefCountsL0.resize(std::max(ppsRefCountsL0.size(), static_cast<size_t>(ppsId) + 1),
+                AVCC_UNKNOWN_REF_COUNT);
+            ppsSpsIds[ppsId] = spsId;
+            ppsRefCountsL0[ppsId] = numRefIdxL0;
+        }
+        offset += ppsLength;
+    }
+    return true;
+}
+
+bool AvcParserImpl::ParseAvcConfigRefCounts(const uint8_t *extraData, int32_t extraDataSize,
+    std::vector<uint32_t> &spsRefFrameCounts, std::vector<uint32_t> &ppsSpsIds,
+    std::vector<uint32_t> &ppsRefCountsL0)
+{
+    spsRefFrameCounts.clear();
+    ppsSpsIds.clear();
+    ppsRefCountsL0.clear();
+    FALSE_RETURN_V(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
+    size_t offset = AVC_CONFIG_SPS_OFFSET;
+    if (!ParseAvcConfigSpsRefCounts(extraData, extraDataSize, offset, spsRefFrameCounts)) {
+        return false;
+    }
+    if (offset >= static_cast<size_t>(extraDataSize)) {
+        // ISO 14496-15 requires the numOfPictureParameterSets byte even when it is 0; reaching the
+        // end of extraData without it means the avcC is truncated and the parse cannot be trusted.
+        return false;
+    }
+    return ParseAvcConfigPpsRefCounts(extraData, extraDataSize, offset, ppsSpsIds, ppsRefCountsL0);
 }
 
 void AvcParserImpl::ConvertExtradata(uint8_t **packet, int32_t &packetSize)
@@ -742,7 +997,9 @@ bool AvcParserImpl::FilterPsFromPacket(const uint8_t *packet, int32_t packetSize
             state.sps.insert(state.sps.end(), ANNEXB_START_CODE, ANNEXB_START_CODE + sizeof(ANNEXB_START_CODE));
             state.sps.insert(state.sps.end(), buf, buf + nalSize);
             ++spsCount;
-        } else if (unitType == AvcNalType::AVC_NAL_PPS) {
+        } else if (unitType == AvcNalType::AVC_NAL_PPS && IsValidH264Pps(buf, nalSize)) {
+            // Only valid in-band PPS enters the parameter-set state, so an invalid
+            // PPS cannot replace the avcC PPS inserted before IDR/SEI.
             if (ppsCount == 0) {
                 state.pps.clear();
             }
@@ -851,6 +1108,21 @@ bool AvcParserImpl::HandlePacketNal(const NalUnitInfo &nal, PacketState &state,
     return AppendPacketNalUnit(nal, state, outBuffer, outBufferSize, outDataSize);
 }
 
+bool AvcParserImpl::IsZeroLengthAvccPacket(const uint8_t *packet, int32_t packetSize) const
+{
+    if (packet == nullptr || packetSize <= 0 || naluLength_ == 0 || naluLength_ > SIZE_CODE_LEN ||
+        static_cast<uint32_t>(packetSize) < naluLength_ ||
+        static_cast<uint32_t>(packetSize) % naluLength_ != 0) {
+        return false;
+    }
+    for (int32_t index = 0; index < packetSize; ++index) {
+        if (packet[index] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool AvcParserImpl::BuildAnnexbPacket(const uint8_t *packet, int32_t packetSize, PacketState &state,
     PacketOutputInfo &output)
 {
@@ -860,8 +1132,15 @@ bool AvcParserImpl::BuildAnnexbPacket(const uint8_t *packet, int32_t packetSize,
     FALSE_RETURN_V(FilterPsFromPacket(packet, packetSize, state), false);
     std::vector<NalUnitInfo> nalUnits;
     FALSE_RETURN_V_MSG_W(ParseNalUnits(nalUnits, packet, packetSize), false, "ParseNalUnits failed");
-    FALSE_RETURN_V(!nalUnits.empty(), false);
+    FALSE_RETURN_V(!nalUnits.empty() || IsZeroLengthAvccPacket(packet, packetSize), false);
     for (const auto &nal : nalUnits) {
+        // Same filtering rule as FilterPsFromPacket above: drop invalid in-band
+        // PPS from the output. If every NAL is filtered the result is an empty
+        // packet (dataSize 0), consistent with the zero-length NAL path and
+        // treated as a no-op packet by the caller.
+        if (nal.nalType == AvcNalType::AVC_NAL_PPS && !IsValidH264Pps(nal.data, nal.size)) {
+            continue;
+        }
         FALSE_RETURN_V(HandlePacketNal(nal, state, output.buffer, output.bufferSize, output.dataSize), false);
     }
     return true;

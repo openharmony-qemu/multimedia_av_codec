@@ -33,6 +33,7 @@ namespace HttpPlugin {
 
 namespace {
 constexpr int64_t DEFAULT_UUID = 123456789;
+constexpr int64_t SECOND = 2;
 
 class SourceLoader : public IMediaSourceLoader {
 public:
@@ -58,6 +59,7 @@ public:
         (void)requestedLength;
         std::unique_lock lk(mutex_);
         isWaitRespond_ = true;
+        cond_.notify_all();
         return static_cast<int32_t>(requestedLength);
     }
 
@@ -78,6 +80,39 @@ struct RequestDataInfo {
     const RequestInfo requestInfo;
     const HandleResponseCbFunc completeCb;
 };
+
+
+class MockAVSharedMemory : public AVSharedMemory {
+public:
+    explicit MockAVSharedMemory(int32_t size) : size_(size)
+    {
+        if (size <= 0) {
+            data_ = nullptr;
+            size_ = 0;
+            return;
+        }
+        data_ = new uint8_t[size];
+    }
+    ~MockAVSharedMemory() override
+    {
+        delete[] data_;
+    }
+    uint8_t *GetBase() const override
+    {
+        return data_;
+    }
+    int32_t GetSize() const override
+    {
+        return size_;
+    }
+    uint32_t GetFlags() const override
+    {
+        return FLAGS_READ_WRITE;
+    }
+private:
+    uint8_t* data_;
+    int32_t size_;
+};
 }
 
 class AppClientUnitTest : public testing::Test {
@@ -92,6 +127,22 @@ protected:
         (void)buffer;
         (void)userParam;
         return size * nitems;
+    }
+
+    static size_t RxBodyDataZero(void* buffer, size_t size, size_t nitems, void* userParam)
+    {
+        (void)buffer;
+        (void)userParam;
+        (void)size;
+        (void)nitems;
+        return 0;
+    }
+
+    static size_t RxBodyDataPartial(void* buffer, size_t size, size_t nitems, void* userParam)
+    {
+        (void)buffer;
+        (void)userParam;
+        return (size * nitems) / SECOND;
     }
 
     static size_t RxHeaderData(void* buffer, size_t size, size_t nitems, void* userParam)
@@ -158,7 +209,8 @@ HWTEST_F(AppClientUnitTest, AppClient_Construct, TestSize.Level0)
     auto appClient = std::make_shared<AppClient>(headerCallback, bodyCallback, nullptr);
     auto mockLoader = std::make_shared<SourceLoader>();
     appClient->SetLoader(mockLoader);
-    EXPECT_NE(appClient->sourceLoader_, nullptr);
+    Status status = appClient->Init();
+    ASSERT_EQ(status, Status::OK);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_Init, TestSize.Level1)
@@ -255,7 +307,8 @@ HWTEST_F(AppClientUnitTest, AppClient_SetLoader, TestSize.Level1)
     appClient_->SetLoader(mockLoader);
     int32_t appUid = 0;
     appClient_->SetAppUid(appUid);
-    EXPECT_NE(appClient_->sourceLoader_, nullptr);
+    Status status = appClient_->Init();
+    ASSERT_EQ(status, Status::OK);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_SetLoader_Null, TestSize.Level1)
@@ -265,7 +318,8 @@ HWTEST_F(AppClientUnitTest, AppClient_SetLoader_Null, TestSize.Level1)
     auto appClient = std::make_shared<AppClient>(headerCallback, bodyCallback, nullptr);
     std::shared_ptr<IMediaSourceLoader> nullLoader = nullptr;
     appClient->SetLoader(nullLoader);
-    EXPECT_EQ(appClient->sourceLoader_, nullptr);
+    Status status = appClient->Deinit();
+    ASSERT_EQ(status, Status::OK);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_SetUuid, TestSize.Level1)
@@ -374,43 +428,49 @@ HWTEST_F(AppClientUnitTest, AppClient_RespondData_NullMemory, TestSize.Level1)
 HWTEST_F(AppClientUnitTest, AppClient_FinishLoading, TestSize.Level1)
 {
     int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
     LoadingRequestError state = LoadingRequestError::LOADING_ERROR_SUCCESS;
-
-    std::thread finishLoadingThread([uuid, state, this] {
-        appClient_->FinishLoading(uuid, state);
+    int32_t result = -1;
+    std::thread finishLoadingThread([uuid, state, this, &result] {
+        result = appClient_->FinishLoading(uuid, state);
     });
 
     if (finishLoadingThread.joinable()) {
         finishLoadingThread.join();
     }
+    ASSERT_EQ(result, 0);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_FinishLoading_ErrorState, TestSize.Level1)
 {
     int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
     LoadingRequestError state = LoadingRequestError::LOADING_ERROR_NOT_READY;
-
-    std::thread finishLoadingThread([uuid, state, this] {
-        appClient_->FinishLoading(uuid, state);
+    int32_t result = -1;
+    std::thread finishLoadingThread([uuid, state, this, &result] {
+        result = appClient_->FinishLoading(uuid, state);
     });
 
     if (finishLoadingThread.joinable()) {
         finishLoadingThread.join();
     }
+    ASSERT_EQ(result, 0);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_FinishLoading_Timeout, TestSize.Level1)
 {
     int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
     LoadingRequestError state = LoadingRequestError::LOADING_ERROR_NOT_READY;
-
-    std::thread finishLoadingThread([uuid, state, this] {
-        appClient_->FinishLoading(uuid, state);
+    int32_t result = -1;
+    std::thread finishLoadingThread([uuid, state, this, &result] {
+        result = appClient_->FinishLoading(uuid, state);
     });
 
     if (finishLoadingThread.joinable()) {
         finishLoadingThread.join();
     }
+    ASSERT_EQ(result, 0);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_RequestData_StartPosMinusOne, TestSize.Level1)
@@ -641,7 +701,8 @@ HWTEST_F(AppClientUnitTest, AppClient_NetworkClient_GetAppInstance, TestSize.Lev
     RxBody bodyCallback = &RxBodyData;
 
     auto client = NetworkClient::GetAppInstance(headerCallback, bodyCallback, nullUserParam);
-    EXPECT_NE(client, nullptr);
+    Status status = client->Init();
+    ASSERT_EQ(status, Status::OK);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_NetworkClient_GetAppInstance_NullCallbacks, TestSize.Level1)
@@ -651,7 +712,8 @@ HWTEST_F(AppClientUnitTest, AppClient_NetworkClient_GetAppInstance_NullCallbacks
     RxBody nullBodyCallback = nullptr;
 
     auto client = NetworkClient::GetAppInstance(nullHeaderCallback, nullBodyCallback, nullUserParam);
-    EXPECT_NE(client, nullptr);
+    Status status = client->Init();
+    ASSERT_EQ(status, Status::OK);
 }
 
 HWTEST_F(AppClientUnitTest, AppClient_NetworkClient_GetAppInstance_WithUserParam, TestSize.Level1)
@@ -662,8 +724,224 @@ HWTEST_F(AppClientUnitTest, AppClient_NetworkClient_GetAppInstance_WithUserParam
     RxBody bodyCallback = &RxBodyData;
 
     auto client = NetworkClient::GetAppInstance(headerCallback, bodyCallback, &userParamValue);
-    EXPECT_NE(client, nullptr);
+    Status status = client->Deinit();
+    ASSERT_EQ(status, Status::OK);
 }
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_ValidMemory, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    appClient_->len_.store(0);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = appClient_->RespondData(uuid, 0, memory);
+    ASSERT_EQ(result, 100);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_UuidMismatch, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = appClient_->RespondData(uuid + 1, 0, memory);
+    ASSERT_EQ(result, -2);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_OffsetMismatch, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = appClient_->RespondData(uuid, 999, memory);
+    ASSERT_EQ(result, -2);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_BufferFull, TestSize.Level1)
+{
+    RxHeader headerCallback = &RxHeaderData;
+    RxBody bodyCallback = &RxBodyDataZero;
+    auto client = std::make_shared<AppClient>(headerCallback, bodyCallback, nullptr);
+    auto mockLoader = std::make_shared<SourceLoader>();
+    client->SetLoader(mockLoader);
+    int64_t uuid = DEFAULT_UUID;
+    client->SetUuid(uuid);
+    client->curOffset_.store(0);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = client->RespondData(uuid, 0, memory);
+    ASSERT_EQ(result, -3);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_Complete, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    appClient_->len_.store(100);
+    appClient_->dataInFlight_.store(100);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = appClient_->RespondData(uuid, 0, memory);
+    ASSERT_EQ(result, 100);
+    ASSERT_EQ(appClient_->requestState_.load(), LoadingRequestError::LOADING_ERROR_SUCCESS);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_Incomplete, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    appClient_->len_.store(100);
+    appClient_->dataInFlight_.store(1000);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = appClient_->RespondData(uuid, 0, memory);
+    ASSERT_EQ(result, 100);
+    ASSERT_EQ(appClient_->requestState_.load(), LoadingRequestError::LOADING_ERROR_SUCCESS);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondHeader_InvalidUuid, TestSize.Level1)
+{
+    int64_t uuid = 0;
+    std::map<std::string, std::string> httpHeader;
+    httpHeader["Content-Type"] = "video/mp4";
+    std::string redirectUrl = "";
+    int32_t result = appClient_->RespondHeader(uuid, httpHeader, redirectUrl);
+    ASSERT_EQ(result, 0);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_FinishLoading_UuidMismatch, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    LoadingRequestError state = LoadingRequestError::LOADING_ERROR_SUCCESS;
+    int32_t result = appClient_->FinishLoading(uuid + 1, state);
+    ASSERT_EQ(result, 0);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RequestData_ErrorState, TestSize.Level1)
+{
+    long startPos = 0;
+    int len = 1024;
+    RequestInfo requestInfo;
+    requestInfo.url = "http://test.com/video.mp4";
+    requestInfo.httpHeader = {};
+
+    std::mutex m;
+    std::condition_variable cv;
+    Status capturedStatus = Status::OK;
+    bool callbackInvoked = false;
+    auto completedCb = [&callbackInvoked, &m, &cv, &capturedStatus](int32_t clientCode, int32_t serverCode,
+        const std::string &ca, Status status) {
+        (void)clientCode;
+        (void)serverCode;
+        (void)ca;
+        capturedStatus = status;
+        std::unique_lock<std::mutex> lk(m);
+        callbackInvoked = true;
+        cv.notify_all();
+    };
+
+    RequestDataInfo info = {.startPos = startPos, .len = len, .requestInfo = requestInfo, .completeCb = completedCb};
+    ThreadRequestData(appClient_, DEFAULT_UUID, LoadingRequestError::LOADING_ERROR_NOT_READY, info);
+
+    {
+        std::unique_lock lk(m);
+        cv.wait_for(lk, std::chrono::seconds(2), [&callbackInvoked] { return callbackInvoked; });
+    }
+
+    EXPECT_TRUE(callbackInvoked);
+    ASSERT_EQ(capturedStatus, Status::ERROR_CLIENT);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_NegativeUuid, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    appClient_->len_.store(0);
+    auto memory = std::make_shared<MockAVSharedMemory>(50);
+    int32_t result = appClient_->RespondData(-1, 0, memory);
+    ASSERT_EQ(result, -2);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_CurOffsetDefault, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->len_.store(0);
+    auto memory = std::make_shared<MockAVSharedMemory>(100);
+    int32_t result = appClient_->RespondData(uuid, -2, memory);
+    ASSERT_EQ(result, 100);
+}
+
+HWTEST_F(AppClientUnitTest, AppClient_RespondData_AfterComplete, TestSize.Level1)
+{
+    int64_t uuid = DEFAULT_UUID;
+    appClient_->SetUuid(uuid);
+    appClient_->curOffset_.store(0);
+    appClient_->len_.store(50);
+    appClient_->dataInFlight_.store(50);
+    auto memory = std::make_shared<MockAVSharedMemory>(50);
+    int32_t result = appClient_->RespondData(uuid, 0, memory);
+    ASSERT_EQ(result, 50);
+    ASSERT_EQ(appClient_->curOffset_.load(), -2);
+}
+
+HWTEST_F(AppClientUnitTest, CloseWakesRequestAndRejectsLateData, TestSize.Level1)
+{
+    RequestInfo info;
+    bool completed = false;
+    auto loader = std::static_pointer_cast<SourceLoader>(appClient_->sourceLoader_);
+    auto start = std::chrono::steady_clock::now();
+    std::thread download([&] {
+        appClient_->RequestData(-1, 0, info, [&](int32_t, int32_t, const std::string&, Status) {
+            completed = true;
+        });
+    });
+    {
+        std::unique_lock<std::mutex> lock(loader->mutex_);
+        EXPECT_TRUE(loader->cond_.wait_for(lock, std::chrono::seconds(1), [&] { return loader->isWaitRespond_; }));
+    }
+    EXPECT_EQ(appClient_->Close(true), Status::OK);
+    EXPECT_EQ(appClient_->Deinit(), Status::OK);
+    download.join();
+    EXPECT_TRUE(completed);
+    EXPECT_NE(appClient_->RequestData(-1, 0, info, [](int32_t, int32_t, const std::string&, Status) {}), Status::OK);
+    auto memory = std::make_shared<MockAVSharedMemory>(50); // Any nonempty late payload must be rejected after close.
+    EXPECT_LT(appClient_->RespondData(DEFAULT_UUID, 0, memory), 0);
+    EXPECT_EQ(appClient_->Close(true), Status::OK);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+}
+
+HWTEST_F(AppClientUnitTest, DeinitRejectsAllLateCallbacksAndInitAllowsOpen_001, TestSize.Level2)
+{
+    size_t calls = 0;
+    auto receive = [](void*, size_t size, size_t count, void* user) -> size_t {
+        ++*static_cast<size_t*>(user);
+        return size * count;
+    };
+    appClient_->rxHeader_ = receive;
+    appClient_->rxBody_ = receive;
+    appClient_->userParam_ = &calls;
+    auto offset = appClient_->curOffset_.load();
+    auto requestState = appClient_->requestState_.load();
+    auto redirect = appClient_->GetRedirectUrl();
+    constexpr int32_t BUFFER_FULL_ERROR = -3; // AppClient rejects a nonempty late payload with BUFFER_FULL.
+    ASSERT_EQ(appClient_->Deinit(), Status::OK);
+    EXPECT_EQ(appClient_->RespondHeader(DEFAULT_UUID, {{"content-length", "50"}}, "/late"), 0);
+    auto memory = std::make_shared<MockAVSharedMemory>(50); // A nonempty callback must be rejected.
+    EXPECT_EQ(appClient_->RespondData(DEFAULT_UUID, 0, memory), BUFFER_FULL_ERROR);
+    EXPECT_EQ(appClient_->FinishLoading(DEFAULT_UUID, LoadingRequestError::LOADING_ERROR_SUCCESS), 0);
+    EXPECT_EQ(appClient_->curOffset_.load(), offset);
+    EXPECT_EQ(appClient_->requestState_.load(), requestState);
+    EXPECT_EQ(appClient_->GetRedirectUrl(), redirect);
+    EXPECT_EQ(calls, 0u);
+    EXPECT_EQ(appClient_->Open("http://app/no-request", {}, 0), Status::ERROR_INVALID_OPERATION);
+    EXPECT_EQ(appClient_->Init(), Status::OK);
+    EXPECT_EQ(appClient_->Open("http://app/no-request", {}, 0), Status::OK);
+}
+
 }
 }
 }

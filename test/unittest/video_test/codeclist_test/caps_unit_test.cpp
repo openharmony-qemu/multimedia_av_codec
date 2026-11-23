@@ -19,6 +19,7 @@
 #include "gtest/gtest.h"
 #ifdef CODECLIST_CAPI_UNIT_TEST
 #include "native_avmagic.h"
+#include "native_avcodec_videodecoder.h"
 #endif
 
 #include <iostream>
@@ -1998,6 +1999,7 @@ HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_001, TestSize.Level1)
             EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_TEMPORAL_SCALABILITY), false);
             EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_LONG_TERM_REFERENCE), false);
             EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_LOW_LATENCY), false);
+            EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_OPEN_GOP), false);
         }
     }
 }
@@ -2013,6 +2015,8 @@ HWTEST_F(CapsUnitTest, AVCaps_GetFeatureProperties_001, TestSize.Level1)
     OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_WMV3, false, SOFTWARE);
     EXPECT_NE(cap, nullptr);
     OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_B_FRAME);
+    EXPECT_EQ(property, nullptr);
+    property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_OPEN_GOP);
     EXPECT_EQ(property, nullptr);
 }
 
@@ -2036,6 +2040,113 @@ HWTEST_F(CapsUnitTest, AVCaps_GetVideoSupportedPixelFormats_001, TestSize.Level1
         EXPECT_GE(pixFormat, static_cast<int32_t>(VideoPixelFormat::YUVI420));
         EXPECT_LE(pixFormat, static_cast<int32_t>(VideoPixelFormat::RGBA));
     }
+}
+
+/**
+ * @tc.name: AVCaps_IsFeatureSupported_OnlyIFrame_Supported_001
+ * @tc.desc: AVCaps query VIDEO_DECODER_ONLY_I_FRAME supported decoders
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_OnlyIFrame_Supported_001, TestSize.Level1)
+{
+    auto queryAndReport = [](const char *mime, OH_AVCodecCategory category, const char *desc) {
+        OH_AVCapability *capability = OH_AVCodec_GetCapabilityByCategory(mime, false, category);
+        if (capability == nullptr) {
+            cout << desc << " not available." << endl;
+            return;
+        }
+        bool onlyIFrameSupported = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
+        cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << ": "
+             << (onlyIFrameSupported ? "supported." : "not supported.") << endl;
+
+        if (onlyIFrameSupported) {
+            const char *codecName = OH_AVCapability_GetName(capability);
+            ASSERT_NE(codecName, nullptr) << desc << " codec name is null";
+
+            OH_AVCodec *decoder = OH_VideoDecoder_CreateByName(codecName);
+            ASSERT_NE(decoder, nullptr) << desc << " create decoder failed";
+
+            OH_AVFormat *format = OH_AVFormat_Create();
+            ASSERT_NE(format, nullptr) << desc << " create format failed";
+
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, DEFAULT_WIDTH);
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, DEFAULT_HEIGHT);
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT,
+                                      static_cast<int32_t>(VideoPixelFormat::NV12));
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME, 1);
+
+            OH_AVErrCode err = OH_VideoDecoder_Configure(decoder, format);
+            cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << " configure result: " << err << endl;
+            EXPECT_EQ(AV_ERR_OK, err) << desc << " configure only-i-frame should success";
+
+            OH_AVFormat_Destroy(format);
+            OH_VideoDecoder_Destroy(decoder);
+        }
+    };
+
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AVC, HARDWARE, "H.264 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, HARDWARE, "H.265 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VVC, HARDWARE, "H.266 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AVC, SOFTWARE, "H.264 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, SOFTWARE, "H.265 software decoder");
+}
+ 
+/**
+ * @tc.name: AVCaps_IsFeatureSupported_OnlyIFrame_Unsupported_001
+ * @tc.desc: AVCaps query VIDEO_DECODER_ONLY_I_FRAME unsupported decoders
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_IsFeatureSupported_OnlyIFrame_Unsupported_001, TestSize.Level1)
+{
+    auto queryAndReport = [](const char *mime, OH_AVCodecCategory category, const char *desc) {
+        OH_AVCapability *capability = OH_AVCodec_GetCapabilityByCategory(mime, false, category);
+        if (capability == nullptr) {
+            cout << desc << " not available." << endl;
+            return;
+        }
+        bool onlyIFrameSupported = OH_AVCapability_IsFeatureSupported(capability, VIDEO_DECODER_ONLY_I_FRAME);
+        cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << ": "
+             << (onlyIFrameSupported ? "supported." : "not supported.") << endl;
+        EXPECT_EQ(false, onlyIFrameSupported) << desc << " should not support VIDEO_DECODER_ONLY_I_FRAME.";
+
+        if (!onlyIFrameSupported) {
+            const char *codecName = OH_AVCapability_GetName(capability);
+            ASSERT_NE(codecName, nullptr) << desc << " codec name is null";
+
+            OH_AVCodec *decoder = OH_VideoDecoder_CreateByName(codecName);
+            ASSERT_NE(decoder, nullptr) << desc << " create decoder failed";
+
+            OH_AVFormat *format = OH_AVFormat_Create();
+            ASSERT_NE(format, nullptr) << desc << " create format failed";
+
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, DEFAULT_WIDTH);
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, DEFAULT_HEIGHT);
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT,
+                                      static_cast<int32_t>(VideoPixelFormat::NV12));
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME, 1);
+  
+            OH_AVErrCode err = OH_VideoDecoder_Configure(decoder, format);
+            cout << "[VIDEO_DECODER_ONLY_I_FRAME] " << desc << " configure result: " << err << endl;
+            EXPECT_EQ(AV_ERR_INVALID_VAL, err)
+                << desc << " configure only-i-frame should fail with AV_ERR_INVALID_VAL";
+
+            OH_AVFormat_Destroy(format);
+            OH_VideoDecoder_Destroy(decoder);
+        }
+    };
+
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP8, HARDWARE, "VP8 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP9, HARDWARE, "VP9 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AV1, HARDWARE, "AV1 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_MPEG4, HARDWARE, "MPEG4 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_H263, HARDWARE, "H.263 hardware decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP8, SOFTWARE, "VP8 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_VP9, SOFTWARE, "VP9 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_AV1, SOFTWARE, "AV1 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_MPEG4, SOFTWARE, "MPEG4 software decoder");
+    queryAndReport(OH_AVCODEC_MIMETYPE_VIDEO_H263, SOFTWARE, "H.263 software decoder");
 }
 
 #endif

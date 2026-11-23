@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2023 Huawei Device Co., Ltd.
+ * Copyright (c) 2023-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -25,7 +25,6 @@
 #include "avcodec_trace.h"
 #ifdef SUPPORT_AUDIO_CONVERT
 #include "audio_format_converter.h"
-#include "audio_suite_pcm_buffer.h"
 #include "audio_stream_info.h"
 #endif
 
@@ -343,6 +342,7 @@ Status AudioEncoderFilter::DoRelease()
     }
 
     int32_t ret = mediaCodec_->Release();
+    mediaCodec_ = nullptr;
     if (ret != 0) {
         SetFaultEvent("AudioEncoderFilter::DoRelease error", ret);
         MEDIA_LOG_E("audioEncoder release fail");
@@ -368,6 +368,18 @@ Status AudioEncoderFilter::SetTranscoderMode()
     MEDIA_LOG_I("SetTranscoderMode");
     isTranscoderMode_ = true;
     return Status::OK;
+}
+
+void AudioEncoderFilter::SetClipStartTimeUs(int64_t startTimeUs)
+{
+    MEDIA_LOG_I("SetClipStartTimeUs: " PUBLIC_LOG_D64, startTimeUs);
+    clipStartTimeUs_ = startTimeUs;
+}
+
+void AudioEncoderFilter::SetClipTimeFilterNeeded()
+{
+    MEDIA_LOG_I("SetClipTimeFilterNeeded");
+    needClipTimeFilter_.store(true);
 }
 
 Status AudioEncoderFilter::SetPureAudioMode()
@@ -636,7 +648,7 @@ Status AudioEncoderFilter::UpdateParameterToConfigure(const std::shared_ptr<Meta
         configureParameter_->GetData(Tag::MIME_TYPE, outputMime);
     }
     shouldJudgeChange = isPureAudioMode_.load() || (!isPureAudioMode_.load() && outputMime == "audio/mpeg");
-    if (isTranscoderMode_ && shouldJudgeChange.load()) {
+    if (isTranscoderMode_ && shouldJudgeChange.load() && meta != nullptr) {
         int32_t outputbuffersize = 0;
         if (meta->GetData(Tag::AUDIO_MAX_OUTPUT_SIZE, outputbuffersize)) {
             MEDIA_LOG_I("AUDIO_MAX_OUTPUT_SIZE is outputbuffersize: " PUBLIC_LOG_D32,
@@ -671,6 +683,11 @@ Status AudioEncoderFilter::UpdateParameterToConfigure(const std::shared_ptr<Meta
             MEDIA_LOG_I("AUDIO_MAX_INPUT_BUFFER_SIZE buffersize is: " PUBLIC_LOG_D32,
                 static_cast<int32_t>(buffersize));
         }
+    }
+
+    // AMR-NB encoder requires explicit PTS mode to output valid PTS for time-slice clipping
+    if (codecMimeType_ == AMR_NB_FORMAT_CONFIG.mimeType) {
+        configureParameter_->Set<Tag::AUDIO_ENCODE_PTS_MODE>(FIRST_INPUT_START_ENCODE_PTS_MODE);
     }
 
     FALSE_RETURN_V(mediaCodec_ != nullptr, Status::ERROR_NULL_POINTER);
@@ -720,7 +737,7 @@ void AudioEncoderFilter::OnLinkedResult(const sptr<AVBufferQueueProducer> &outpu
 
         if (needChannelConvert_.load() && shouldJudgeChange.load()) {
             // 初始化转换器输入格式（使用 AudioStandard 命名空间的类型）
-            converterInputFormat_.sampleRate = static_cast<AudioStandard::AudioSamplingRate>(inputAudio->sampleRate);
+            converterInputFormat_.sampleRate = static_cast<int32_t>(inputAudio->sampleRate);
             converterInputFormat_.channelLayout =
                 static_cast<AudioStandard::AudioChannelLayout>(inputAudio->channelLayout);
             converterInputFormat_.sampleFormat =
@@ -728,7 +745,7 @@ void AudioEncoderFilter::OnLinkedResult(const sptr<AVBufferQueueProducer> &outpu
             converterInputFormat_.channelCount = static_cast<uint32_t>(inputAudio->channelCount);
 
             // 初始化转换器输出格式（单声道）
-            converterOutputFormat_.sampleRate = static_cast<AudioStandard::AudioSamplingRate>(outputAudio->sampleRate);
+            converterOutputFormat_.sampleRate = static_cast<int32_t>(outputAudio->sampleRate);
             converterOutputFormat_.channelLayout =
                 static_cast<AudioStandard::AudioChannelLayout>(outputAudio->channelLayout);
             converterOutputFormat_.sampleFormat =
@@ -749,13 +766,19 @@ void AudioEncoderFilter::OnLinkedResult(const sptr<AVBufferQueueProducer> &outpu
         }
 #endif
 
-        if (needChannelConvert_.load() && shouldJudgeChange.load()) {
+        // 使用中间队列对需要声道数转换和时间片提取的音频信息进行处理
+        if ((needChannelConvert_.load() && shouldJudgeChange.load()) || needClipTimeFilter_.load()) {
             AddInternalBufferQueue();
             FALSE_RETURN_MSG(intermediateQueueProducer_ != nullptr, "intermediateBufferQueue_ is nullptr");
             onLinkedResultCallback_->OnLinkedResult(intermediateQueueProducer_, transcoderMeta_);
+            if (needChannelConvert_.load() && shouldJudgeChange.load() && needClipTimeFilter_.load()) {
+                MEDIA_LOG_I("channel convert + clip-time mode: also active in ProcessIntermediateBuffer");
+            } else if (needClipTimeFilter_.load()) {
+                MEDIA_LOG_I("clip-time mode: using intermediate buffer queue for audio filtering");
+            }
         } else {
             onLinkedResultCallback_->OnLinkedResult(mediaCodec_->GetInputBufferQueue(), transcoderMeta_);
-            MEDIA_LOG_I("not pura audio mode");
+            MEDIA_LOG_I("no intermediate buffer needed, direct codec input");
         }
 
         MEDIA_LOG_I("OnLinkedResult completed, processing thread started");
@@ -793,7 +816,8 @@ void AudioEncoderFilter::AddInternalBufferQueue()
 
     // 设置监听器（监听器会通知独立线程）
     sptr<IConsumerListener> intermediateListener_ = new IntermediateBufferAvailableListener(shared_from_this());
-    intermediateQueueConsumer_->SetBufferAvailableListener(intermediateListener_);
+    Status listenerRet = intermediateQueueConsumer_->SetBufferAvailableListener(intermediateListener_);
+    FALSE_RETURN_MSG(listenerRet == Status::OK, "SetBufferAvailableListener failed");
 
     // 获取 MediaCodec 的输入队列生产者（必须在启动处理线程前初始化）
     {
@@ -883,15 +907,18 @@ void AudioEncoderFilter::ProcessingThreadFunc()
 Status AudioEncoderFilter::AcquireIntermediateBuffer(std::shared_ptr<AVBuffer>& buffer)
 {
     FALSE_RETURN_V(intermediateQueueConsumer_ != nullptr, Status::ERROR_NULL_POINTER);
-    
+
     buffer = nullptr;
     Status ret = intermediateQueueConsumer_->AcquireBuffer(buffer);
     if (ret != Status::OK || buffer == nullptr) {
-        MEDIA_LOG_E("AcquireBuffer failed, ret: %{public}d", ret);
+        // 降低正常日志的打印频率
+        if (ret != Status::ERROR_NO_DIRTY_BUFFER) {
+            MEDIA_LOG_E("AcquireBuffer failed, ret: %{public}d", ret);
+        }
         buffer = nullptr;
-        return Status::ERROR_UNKNOWN;
+        return ret;
     }
-    
+
     MEDIA_LOG_D("Processing buffer, before flag: 0x%{public}u", buffer->flag_);
     return Status::OK;
 }
@@ -938,12 +965,15 @@ Status AudioEncoderFilter::ConvertAudioData(const std::shared_ptr<AVBuffer>& src
 
     MEDIA_LOG_I("is converting");
     uint32_t outputSize = static_cast<uint32_t>(dstBuffer->memory_->GetCapacity());
+    auto dstAddr = dstBuffer->memory_->GetAddr();
+    FALSE_RETURN_V_MSG_E(dstAddr != nullptr, Status::ERROR_INVALID_PARAMETER,
+        "ConvertAudioData: dst buffer addr is nullptr");
     auto callback = std::make_shared<ConverterInputCallback>(srcBuffer);
     channelConverter_->SetInputCallback(callback);
 
     uint32_t actualOutputSize = 0;
     int32_t convertRet = channelConverter_->Process(
-        dstBuffer->memory_->GetAddr(), outputSize, &actualOutputSize);
+        dstAddr, outputSize, &actualOutputSize);
     FALSE_RETURN_V_MSG_E(convertRet == 0,
         Status::ERROR_UNKNOWN, "Channel conversion failed, ret: %{public}d", convertRet);
 
@@ -1012,12 +1042,25 @@ void AudioEncoderFilter::ProcessIntermediateBuffer()
 {
     FALSE_RETURN_MSG(intermediateQueueConsumer_ != nullptr, "intermediateQueueConsumer_ is nullptr");
 
+    bool clipFilterEnabled = needClipTimeFilter_.load() && clipStartTimeUs_ > 0;
     Status ret;
     do {
         MediaAVCodec::AVCodecTrace trace("AudioEncoderFilter::ProcessIntermediateBuffer");
         std::shared_ptr<AVBuffer> intermediateBuffer;
         ret = AcquireIntermediateBuffer(intermediateBuffer);
         FALSE_BREAK_NOLOG(ret == Status::OK);
+
+        // In clip-time mode, discard input frames before clip start time so the
+        // encoder output PTS starts from the correct position.
+        bool isPreClipFrame = clipFilterEnabled && (intermediateBuffer->flag_ & BUFFER_IS_EOS) == 0 &&
+            intermediateBuffer->pts_ < clipStartTimeUs_;
+        if (isPreClipFrame) {
+            MEDIA_LOG_D("Audio frame before clip start, discarding. pts: "
+                PUBLIC_LOG_D64 " clipStartTime: " PUBLIC_LOG_D64,
+                intermediateBuffer->pts_, clipStartTimeUs_);
+            intermediateQueueConsumer_->ReleaseBuffer(intermediateBuffer);
+            continue;
+        }
 
         std::shared_ptr<AVBuffer> codecBuffer;
         AVBufferConfig config;

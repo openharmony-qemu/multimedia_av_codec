@@ -535,6 +535,34 @@ HWTEST_F(TEST_SUIT, AdvancedFeatureInfo_DifferentApps_001, TestSize.Level1)
 }
 
 /**
+ * @tc.name: AdvancedFeatureInfo_DirectCaller_001
+ * @tc.desc: Test direct codec caller is used as both caller and forward caller.
+ * @tc.type: FUNC
+ */
+HWTEST_F(TEST_SUIT, AdvancedFeatureInfo_DirectCaller_001, TestSize.Level1)
+{
+    meta_->SetData(Tag::AV_CODEC_CALLER_PID, static_cast<pid_t>(1001));
+    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "app2");
+    meta_->SetData(EventInfoExtentedKey::ADVANCED_FEATURE.data(), "ROI");
+    SubmitEventInfo(StatisticsEventType::ADVANCED_FEATURE_INFO);
+}
+
+/**
+ * @tc.name: AdvancedFeatureInfo_ForwardedCaller_001
+ * @tc.desc: Test forwarded codec calls preserve direct and source callers.
+ * @tc.type: FUNC
+ */
+HWTEST_F(TEST_SUIT, AdvancedFeatureInfo_ForwardedCaller_001, TestSize.Level1)
+{
+    meta_->SetData(Tag::AV_CODEC_CALLER_PID, static_cast<pid_t>(1002));
+    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "avrecorder");
+    meta_->SetData(Tag::AV_CODEC_FORWARD_CALLER_PID, static_cast<pid_t>(1003));
+    meta_->SetData(Tag::AV_CODEC_FORWARD_CALLER_PROCESS_NAME, "app1");
+    meta_->SetData(EventInfoExtentedKey::ADVANCED_FEATURE.data(), "ROI");
+    SubmitEventInfo(StatisticsEventType::ADVANCED_FEATURE_INFO);
+}
+
+/**
  * @tc.name: OnSummateEventInfo_InstanceUsage_001
  * @tc.desc: Test OnSummateEventInfo aggregates codec instance usage info correctly.
  *           Verifies instance create action increments currentCount.
@@ -1406,155 +1434,6 @@ HWTEST_F(TEST_SUIT, OnAddEventInfo_NonExistingEventType_001, TestSize.Level1)
 {
     meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "non_existing_event_type_test");
     SubmitEventInfo(static_cast<StatisticsEventType>(0xFFFF));
-}
-
-/**
- * @tc.name: OnAddEventInfo_EventHookNotExist_001
- * @tc.desc: Test OnAddEventInfo handles case when no event hook is registered.
- *           When eventHooks_ doesn't contain the eventType, should continue normally.
- * @tc.type: FUNC
- */
-HWTEST_F(TEST_SUIT, OnAddEventInfo_EventHookNotExist_001, TestSize.Level1)
-{
-    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "no_event_hook_test");
-    meta_->SetData(EventInfoExtentedKey::VIDEO_CODEC_TYPE.data(),
-                   static_cast<int32_t>(VideoCodecType::DECODER_HARDWARE));
-    meta_->SetData(Media::Tag::MIME_TYPE, "video/avc");
-    SubmitEventInfo(StatisticsEventType::BASIC_CREATE_CODEC_SPEC_INFO);
-}
-
-/**
- * @tc.name: OnAddEventInfo_EventHookReturnsTrue_001
- * @tc.desc: Test OnAddEventInfo removes event hook when hook returns true.
- *           When EventHook returns true, the hook should be erased from eventHooks_.
- * @tc.type: FUNC
- */
-HWTEST_F(TEST_SUIT, OnAddEventInfo_EventHookReturnsTrue_001, TestSize.Level1)
-{
-    bool hookCalled = false;
-    StatisticsEventType testEventType = static_cast<StatisticsEventType>(0x1234);
-    StatisticsEventInfo::GetInstance().RegisterEventHook(
-        testEventType, [&hookCalled](const Media::Meta &meta) -> bool {
-            hookCalled = true;
-            return true;
-        });
-
-    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "hook_returns_true_test");
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(true, hookCalled);
-    hookCalled = false;
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(false, hookCalled);
-    StatisticsEventInfo::GetInstance().OnSubmitEventInfo();
-}
-
-/**
- * @tc.name: OnAddEventInfo_EventHookReturnsFalse_001
- * @tc.desc: Test OnAddEventInfo keeps event hook when hook returns false.
- *           When EventHook returns false, the hook should remain in eventHooks_.
- * @tc.type: FUNC
- */
-HWTEST_F(TEST_SUIT, OnAddEventInfo_EventHookReturnsFalse_001, TestSize.Level1)
-{
-    int hookCallCount = 0;
-    StatisticsEventType testEventType = static_cast<StatisticsEventType>(0x2345);
-    StatisticsEventInfo::GetInstance().RegisterEventHook(
-        testEventType, [&hookCallCount](const Media::Meta &meta) -> bool {
-            hookCallCount++;
-            return false;
-        });
-
-    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "hook_returns_false_test");
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(1, hookCallCount);
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(2, hookCallCount);
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(3, hookCallCount);
-    StatisticsEventInfo::GetInstance().OnSubmitEventInfo();
-}
-
-/**
- * @tc.name: OnAddEventInfo_MultipleEventHooks_001
- * @tc.desc: Test OnAddEventInfo handles multiple event hooks for different event types.
- *           Verifies each event type has its own independent hook.
- * @tc.type: FUNC
- */
-HWTEST_F(TEST_SUIT, OnAddEventInfo_MultipleEventHooks_001, TestSize.Level1)
-{
-    bool hook1Called = false;
-    bool hook2Called = false;
-    StatisticsEventType eventType1 = static_cast<StatisticsEventType>(0x3456);
-    StatisticsEventType eventType2 = static_cast<StatisticsEventType>(0x4567);
-    StatisticsEventInfo::GetInstance().RegisterEventHook(
-        eventType1, [&hook1Called](const Media::Meta &meta) -> bool {
-            hook1Called = true;
-            return true;
-        });
-    StatisticsEventInfo::GetInstance().RegisterEventHook(
-        eventType2, [&hook2Called](const Media::Meta &meta) -> bool {
-            hook2Called = true;
-            return true;
-        });
-
-    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "multiple_hooks_test");
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(eventType1, *meta_);
-    ASSERT_EQ(true, hook1Called);
-    ASSERT_EQ(false, hook2Called);
-    hook1Called = false;
-    hook2Called = false;
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(eventType2, *meta_);
-    ASSERT_EQ(false, hook1Called);
-    ASSERT_EQ(true, hook2Called);
-    StatisticsEventInfo::GetInstance().OnSubmitEventInfo();
-}
-
-/**
- * @tc.name: OnAddEventInfo_EventHookWithMetaData_001
- * @tc.desc: Test OnAddEventInfo passes Meta data to event hook correctly.
- *           Verifies event hook receives the correct Meta object.
- * @tc.type: FUNC
- */
-HWTEST_F(TEST_SUIT, OnAddEventInfo_EventHookWithMetaData_001, TestSize.Level1)
-{
-    std::string receivedProcessName;
-    StatisticsEventType testEventType = static_cast<StatisticsEventType>(0x5678);
-    StatisticsEventInfo::GetInstance().RegisterEventHook(
-        testEventType, [&receivedProcessName](const Media::Meta &meta) -> bool {
-            meta.GetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, receivedProcessName);
-            return true;
-        });
-
-    std::string expectedProcessName = "test_process_for_hook";
-    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, expectedProcessName);
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(expectedProcessName, receivedProcessName);
-    StatisticsEventInfo::GetInstance().OnSubmitEventInfo();
-}
-
-/**
- * @tc.name: OnAddEventInfo_EventHookAndEventHandler_001
- * @tc.desc: Test OnAddEventInfo processes both event handler and event hook.
- *           Verifies both eventInfoMap_ handler and eventHooks_ hook are executed.
- * @tc.type: FUNC
- */
-HWTEST_F(TEST_SUIT, OnAddEventInfo_EventHookAndEventHandler_001, TestSize.Level1)
-{
-    bool hookCalled = false;
-    StatisticsEventType testEventType = static_cast<StatisticsEventType>(0x6789);
-    StatisticsEventInfo::GetInstance().RegisterEventHook(
-        testEventType, [&hookCalled](const Media::Meta &meta) -> bool {
-            hookCalled = true;
-            return true;
-        });
-
-    meta_->SetData(Tag::AV_CODEC_CALLER_PROCESS_NAME, "both_handler_and_hook_test");
-    meta_->SetData(EventInfoExtentedKey::VIDEO_CODEC_TYPE.data(),
-                   static_cast<int32_t>(VideoCodecType::DECODER_HARDWARE));
-    meta_->SetData(Media::Tag::MIME_TYPE, "video/avc");
-    StatisticsEventInfo::GetInstance().OnAddEventInfo(testEventType, *meta_);
-    ASSERT_EQ(true, hookCalled);
-    StatisticsEventInfo::GetInstance().OnSubmitEventInfo();
 }
 
 /**

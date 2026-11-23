@@ -16,9 +16,11 @@
 #ifndef I_CODEC_SERVICE_H
 #define I_CODEC_SERVICE_H
 
+#include <functional>
 #include <string>
 #include "avcodec_log_ex.h"
 #include "avcodec_common.h"
+#include "avcodec_errors.h"
 #include "avcodec_info.h"
 #include "avcodec_suspend.h"
 #include "buffer/avsharedmemory.h"
@@ -195,9 +197,21 @@ public:
 
     virtual int32_t SetCodecPerformance(CodecPerformanceLevel level) = 0;
 
+    virtual int32_t SetReclaimCallback(const std::function<void()> &onReclaim)
+    {
+        (void)onReclaim;
+        return AVCODEC_ERROR_EXTEND_START;
+    }
+
     virtual bool IsServiceDied() const
     {
         return false;
+    }
+    virtual int32_t GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+    {
+        (void)index;
+        buffer.reset();
+        return AVCODEC_ERROR_EXTEND_START;
     }
 };
 } // namespace MediaAVCodec

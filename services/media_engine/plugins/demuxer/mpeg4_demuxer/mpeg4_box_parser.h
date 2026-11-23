@@ -96,6 +96,9 @@ public:
         uint32_t currentSampleIndex = 0;
         int32_t currentSamplePos = 0; // 当前帧读取拷贝位置
         uint32_t currentFragmentIndexBase = 0; // 当前fragment在全局sample中的起始索引
+        uint32_t nominalSttsDuration = 0;
+        uint32_t nominalSttsEntryCount = 0;
+        bool nominalSttsDurationParsed = false;
         int64_t duration = 0; // track的duration，mdhd box中定义的
         int32_t timeScale = 1; // mdhd timescale, kept internal and not exported to track meta
         int64_t totalElstDuration = 0; // elst box中所有entry的segment duration之和
@@ -113,6 +116,22 @@ public:
         bool hasPasp = false;
         uint16_t audioSampleEntryChannelCount = 0;
         uint16_t audioSampleEntryBitsPerCodedSample = 0;
+        uint16_t audioSampleEntryVersion = 0;
+        uint16_t audioSampleEntryCid = 0;
+        uint8_t stsdVersion = 0;
+        bool stsdParsed = false;
+        bool codecFrameRateParsed = false;
+        uint32_t codecFrameRateNum = 0;
+        uint32_t codecFrameRateDen = 0;
+        bool rFrameRateParsed = false;
+        uint32_t rFrameRateNum = 0;
+        uint32_t rFrameRateDen = 0;
+        bool frameReassemblyChecked = false;
+        bool frameReassemblyNeeded = false;
+        bool avcKeyHeuristicParsed = false;
+        std::vector<uint32_t> avcSpsRefFrameCounts; // indexed by sps id; UINT32_MAX means unknown
+        std::vector<uint32_t> avcPpsSpsIds;         // indexed by pps id; UINT32_MAX means unknown
+        std::vector<uint32_t> avcPpsRefCountsL0;    // num_ref_idx_l0_default_active_minus1 + 1 by pps id
         CodecParams codecParms{};
         std::vector<std::vector<uint8_t>> codecConfigs;
         uint64_t codecConfigsSize = 0;
@@ -149,6 +168,8 @@ public:
     bool GetHasSidx();
     bool GetHasMoof();
     int32_t GetMovieTimeScale() const;
+    bool IsIsom() const { return isIsom_; }
+    bool HasCompatibleBrand(uint32_t brand) const { return ctx_.compatibleBrands.count(brand) > 0; }
     Status MPEG4ParseHeader(const std::shared_ptr<DataSource>& source, Seekable seekable, int64_t readTimeoutMs = -1,
         Plugins::DemuxerMode mode = Plugins::DemuxerMode::FULL_PARSE);
     Status ParseMoof(const std::shared_ptr<Track>& track, int64_t offset);
@@ -185,6 +206,7 @@ private:
         uint64_t dataSize = 0;
         int64_t dataOffset = 0;
         uint64_t headerSize = 0;
+        bool trailingTrimmed = false; // Size clamped to the end of source as trailing garbage.
     };
 
     struct ParseContext {
@@ -244,6 +266,8 @@ private:
     Plugins::DemuxerMode demuxerMode_ {Plugins::DemuxerMode::FULL_PARSE};
     int32_t movieTimeScale_ = 1;
     MediaInfo mediaInfo_;
+    // Per-track flag: first AAC sample is reached by the FFmpeg probe window.
+    std::vector<uint8_t> aacProbeReachedFlags_;
     Seekable seekable_;
     std::shared_ptr<Meta> userFormat_ = nullptr;
     void InitParseTable();
@@ -273,7 +297,10 @@ private:
     bool HasEnoughSamplesForBitrate(const std::shared_ptr<Track>& track, const std::string& mime);
     bool GetBitrateDurationAndSize(std::shared_ptr<Track> track, int64_t& duration, int64_t& totalSize);
     void CalculateVideoDelay(std::shared_ptr<Track> track);
+    void CalculateCodecFrameRate(std::shared_ptr<Track> track);
     void NormalizeAudioAttributes(std::shared_ptr<Track> track);
+    // FFmpeg probe-window emulation for AAC audio_samples_per_frame.
+    void CalculateAacProbeSamplePerFrame();
     AudioSampleFormat GetAv3aSampleFormat(int32_t bitsPerRawSample) const;
     AudioChannelLayout GetAv3aChannelLayout(int32_t channelCount, int32_t sampleRate) const;
     void CalculateMPEG4Attributes();
@@ -318,7 +345,7 @@ private:
         uint32_t& samplePerFrame;
     };
     Status ParseAudioVersionInfo(MPEG4Atom currentAtom, AudioVersionInfoContext& context);
-    int64_t GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap);
+    uint64_t GetChannelLayoutByBitmap(uint32_t tag, uint32_t bitmap);
     Status SetAudioAttribute();
     void SetHdrTypeInfo(MPEG4Atom currentAtom);
 
@@ -357,7 +384,10 @@ private:
     Status ParseTraditionalMetadata(MPEG4Atom currentAtom, std::string& key, ParseContext* parseCtx);
     Status ReadMetadataString(
         std::string& key, int64_t offset, uint64_t size, uint32_t dataType, ParseContext* parseCtx);
+    Status SetZeroLengthMetadataValue(
+        const std::string& key, uint32_t dataType, bool isTrackMetadata, bool isUserMetadata);
     Status SetMetadata(std::string& key, uint8_t* buffer, uint64_t size, uint32_t dataType);
+    void SetUserStringMetadata(const std::string& key, const uint8_t* buffer, uint64_t size);
     Status ParseDca3Entry(MPEG4Atom currentAtom, ParseContext* ctx);
     Status ParseColorParams(int64_t offset, uint64_t dataSize, const std::string& colorType, ParseContext* parseCtx);
     std::shared_ptr<Track> FindSidxTrack(uint32_t referenceId);

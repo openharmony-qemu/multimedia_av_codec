@@ -30,6 +30,9 @@
 #include "native_window.h"
 #include "hiappevent_util.h"
 #include "api_metrics_util.h"
+#ifdef EMULATOR_ENABLED
+#include "native_avcapability_utils.h"
+#endif
 
 #ifdef SUPPORT_DRM
 #include "native_drm_object.h"
@@ -93,11 +96,12 @@ struct VideoDecoderObject : public OH_AVCodec {
     std::unordered_map<uint32_t, uint8_t> outputBufferStateMap_;
     std::shared_ptr<NativeVideoDecoderCallback> callback_ = nullptr;
     bool isSetMemoryCallback_ = false;
-    bool isOutputSurfaceMode_ = false;
     std::shared_mutex objListMutex_;
+    std::mutex regMutex_;
 };
 
-class NativeVideoDecoderCallback : public AVCodecCallback, public MediaCodecCallback {
+class NativeVideoDecoderCallback : public AVCodecCallback,
+                                   public MediaCodecCallback {
 public:
     NativeVideoDecoderCallback(OH_AVCodec *codec, struct OH_AVCodecAsyncCallback cb, void *userData)
         : codec_(codec), asyncCallback_(cb), userData_(userData)
@@ -183,7 +187,7 @@ public:
             info.presentationTimeUs, info.size, info.offset, flag
         };
         OH_AVMemory *data = nullptr;
-        if (!videoDecObj->isOutputSurfaceMode_) {
+        if (buffer != nullptr) {
             data = videoDecObj->GetTransData(index, buffer, true);
         }
 
@@ -222,10 +226,46 @@ public:
         callback_.onNewOutputBuffer(codec_, index, data, userData_);
     }
 
+    void OnReclaim() override
+    {
+        std::lock_guard<std::recursive_mutex> reclaimGuard(reclaimMutex_);
+        OH_AVCodecOnReclaim cb = nullptr;
+        void *userData = nullptr;
+        OH_AVCodec *codec = nullptr;
+        {
+            std::shared_lock<std::shared_mutex> lock(mutex_);
+            CHECK_AND_RETURN_LOG(codec_ != nullptr, "Codec is nullptr");
+            cb = reclaimCallback_;
+            userData = reclaimUserData_;
+            codec = codec_;
+        }
+        if (cb == nullptr) {
+            return;
+        }
+        cb(codec, userData);
+    }
+
     void StopCallback()
     {
+        {
+            std::lock_guard<std::shared_mutex> lock(mutex_);
+            codec_ = nullptr;
+        }
+        std::lock_guard<std::recursive_mutex> reclaimGuard(reclaimMutex_);
+    }
+
+    struct ReclaimCallbackInfo {
+        OH_AVCodecOnReclaim callback = nullptr;
+        void *userData = nullptr;
+    };
+
+    ReclaimCallbackInfo UpdateReclaimCallback(OH_AVCodecOnReclaim callback, void *userData)
+    {
         std::lock_guard<std::shared_mutex> lock(mutex_);
-        codec_ = nullptr;
+        ReclaimCallbackInfo oldInfo{reclaimCallback_, reclaimUserData_};
+        reclaimCallback_ = callback;
+        reclaimUserData_ = userData;
+        return oldInfo;
     }
 
     void UpdateCallback(const struct OH_AVCodecAsyncCallback &cb, void *userData)
@@ -246,7 +286,10 @@ private:
     struct OH_AVCodec *codec_ = nullptr;
     struct OH_AVCodecAsyncCallback asyncCallback_ = {nullptr, nullptr, nullptr, nullptr};
     struct OH_AVCodecCallback callback_ = {nullptr, nullptr, nullptr, nullptr};
+    OH_AVCodecOnReclaim reclaimCallback_ = nullptr;
+    void *reclaimUserData_ = nullptr;
     void *userData_ = nullptr;
+    std::recursive_mutex reclaimMutex_;
     std::shared_mutex mutex_;
 };
 
@@ -394,6 +437,7 @@ void VideoDecoderObject::ClearBufferList()
 
 void VideoDecoderObject::StopCallback()
 {
+    std::lock_guard<std::mutex> regLock(regMutex_);
     if (callback_ == nullptr) {
         return;
     }
@@ -433,6 +477,11 @@ struct OH_AVCodec *OH_VideoDecoder_CreateByMime(const char *mime)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoDecoder_CreateByMime", appEventReporter);
 
     std::shared_ptr<AVCodecVideoDecoder> videoDecoder = VideoDecoderFactory::CreateByMime(mime);
+#ifdef EMULATOR_ENABLED
+    if (videoDecoder == nullptr && !HasCodecCapabilityOnEmulator(mime, OH_AVCODEC_TYPE_VIDEO_DECODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoDecoder != nullptr, nullptr, "Video decoder create by mime failed!");
 
     struct VideoDecoderObject *object = new (std::nothrow) VideoDecoderObject(videoDecoder);
@@ -451,6 +500,11 @@ struct OH_AVCodec *OH_VideoDecoder_CreateByName(const char *name)
     ApiInvokeRecorder apiInvokeRecorder("OH_VideoDecoder_CreateByName", appEventReporter);
 
     std::shared_ptr<AVCodecVideoDecoder> videoDecoder = VideoDecoderFactory::CreateByName(name);
+#ifdef EMULATOR_ENABLED
+    if (videoDecoder == nullptr && !HasCodecCapabilityOnEmulator(name, OH_AVCODEC_TYPE_VIDEO_DECODER, true)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(videoDecoder != nullptr, nullptr, "Video decoder create by name failed!");
 
     struct VideoDecoderObject *object = new (std::nothrow) VideoDecoderObject(videoDecoder);
@@ -605,7 +659,6 @@ OH_AVErrCode OH_VideoDecoder_Reset(struct OH_AVCodec *codec)
         AVCODEC_LOGE("Video decoder reset failed!");
         return AVCSErrorToOHAVErrCode(static_cast<AVCodecServiceErrCode>(ret));
     }
-    videoDecObj->isOutputSurfaceMode_ = false;
     videoDecObj->ClearBufferList();
     return AV_ERR_OK;
 }
@@ -632,7 +685,6 @@ OH_AVErrCode OH_VideoDecoder_SetSurface(OH_AVCodec *codec, OHNativeWindow *windo
         AVCSErrorToOHAVErrCode(static_cast<AVCodecServiceErrCode>(ret)));
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, AVCSErrorToOHAVErrCode(static_cast<AVCodecServiceErrCode>(ret)),
                              "Video decoder set output surface failed!");
-    videoDecObj->isOutputSurfaceMode_ = true;
 
     return AV_ERR_OK;
 }
@@ -818,6 +870,7 @@ OH_AVErrCode OH_VideoDecoder_QueryInputBuffer(struct OH_AVCodec *codec, uint32_t
     CHECK_AND_RETURN_RET_LOGD(codec != nullptr, AV_ERR_INVALID_VAL, "Codec is nullptr!");
     CHECK_AND_RETURN_RET_LOGD(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_DECODER, AV_ERR_INVALID_VAL,
         "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOGD(index != nullptr, AV_ERR_INVALID_VAL, "Index is nullptr!");
 
     struct VideoDecoderObject *videoDecObj = reinterpret_cast<VideoDecoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOGD(videoDecObj->videoDecoder_ != nullptr, AV_ERR_INVALID_VAL, "Video decoder is nullptr!");
@@ -840,6 +893,7 @@ OH_AVErrCode OH_VideoDecoder_QueryOutputBuffer(struct OH_AVCodec *codec, uint32_
     CHECK_AND_RETURN_RET_LOGD(codec != nullptr, AV_ERR_INVALID_VAL, "Codec is nullptr!");
     CHECK_AND_RETURN_RET_LOGD(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_DECODER, AV_ERR_INVALID_VAL,
         "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOGD(index != nullptr, AV_ERR_INVALID_VAL, "Index is nullptr!");
 
     struct VideoDecoderObject *videoDecObj = reinterpret_cast<VideoDecoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOGD(videoDecObj->videoDecoder_ != nullptr, AV_ERR_INVALID_VAL, "Video decoder is nullptr!");
@@ -921,6 +975,7 @@ OH_AVErrCode OH_VideoDecoder_SetCallback(struct OH_AVCodec *codec, struct OH_AVC
     struct VideoDecoderObject *videoDecObj = reinterpret_cast<VideoDecoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOG(videoDecObj->videoDecoder_ != nullptr, AV_ERR_INVALID_VAL, "Video decoder is nullptr!");
 
+    std::lock_guard<std::mutex> regLock(videoDecObj->regMutex_);
     if (videoDecObj->callback_ == nullptr) {
         videoDecObj->callback_ = std::make_shared<NativeVideoDecoderCallback>(codec, callback, userData);
     } else {
@@ -952,6 +1007,7 @@ OH_AVErrCode OH_VideoDecoder_RegisterCallback(struct OH_AVCodec *codec, struct O
     struct VideoDecoderObject *videoDecObj = reinterpret_cast<VideoDecoderObject *>(codec);
     CHECK_AND_RETURN_RET_LOG(videoDecObj->videoDecoder_ != nullptr, AV_ERR_INVALID_VAL, "Video decoder is nullptr!");
 
+    std::lock_guard<std::mutex> regLock(videoDecObj->regMutex_);
     if (videoDecObj->callback_ == nullptr) {
         videoDecObj->callback_ = std::make_shared<NativeVideoDecoderCallback>(codec, callback, userData);
     } else {
@@ -974,6 +1030,37 @@ OH_AVErrCode OH_VideoDecoder_IsValid(OH_AVCodec *codec, bool *isValid)
                              "Codec magic error!");
     CHECK_AND_RETURN_RET_LOG(isValid != nullptr, AV_ERR_INVALID_VAL, "Input isValid is nullptr!");
     *isValid = true;
+    return AV_ERR_OK;
+}
+
+OH_AVErrCode OH_VideoDecoder_RegisterReclaimCallback(struct OH_AVCodec *codec, OH_AVCodecOnReclaim callback,
+    void *userData)
+{
+    CHECK_AND_RETURN_RET_LOG(codec != nullptr, AV_ERR_INVALID_VAL, "Codec is nullptr!");
+    CHECK_AND_RETURN_RET_LOG(codec->magic_ == AVMagic::AVCODEC_MAGIC_VIDEO_DECODER, AV_ERR_INVALID_VAL,
+                             "Codec magic error!");
+    CHECK_AND_RETURN_RET_LOG(callback != nullptr, AV_ERR_INVALID_VAL, "Callback is nullptr!");
+
+    struct VideoDecoderObject *videoDecObj = reinterpret_cast<VideoDecoderObject *>(codec);
+    CHECK_AND_RETURN_RET_LOG(videoDecObj->videoDecoder_ != nullptr, AV_ERR_INVALID_VAL, "Video decoder is nullptr!");
+
+    std::lock_guard<std::mutex> regLock(videoDecObj->regMutex_);
+
+    if (videoDecObj->callback_ == nullptr) {
+        struct OH_AVCodecCallback emptyCallback = {nullptr, nullptr, nullptr, nullptr};
+        videoDecObj->callback_ = std::make_shared<NativeVideoDecoderCallback>(codec, emptyCallback, nullptr);
+        CHECK_AND_RETURN_RET_LOG(videoDecObj->callback_ != nullptr, AV_ERR_NO_MEMORY,
+                                 "Native callback create failed!");
+    }
+    std::shared_ptr<NativeVideoDecoderCallback> nativeCb =
+        std::static_pointer_cast<NativeVideoDecoderCallback>(videoDecObj->callback_);
+    auto oldInfo = nativeCb->UpdateReclaimCallback(callback, userData);
+    int32_t ret = videoDecObj->videoDecoder_->SetReclaimCallback([nativeCb] { nativeCb->OnReclaim(); });
+    if (ret != AVCS_ERR_OK) {
+        (void)nativeCb->UpdateReclaimCallback(oldInfo.callback, oldInfo.userData);
+    }
+    CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, AVCSErrorToOHAVErrCode(static_cast<AVCodecServiceErrCode>(ret)),
+                             "Video decoder register reclaim callback failed!");
     return AV_ERR_OK;
 }
 

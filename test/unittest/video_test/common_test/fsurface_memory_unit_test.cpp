@@ -573,5 +573,19 @@ HWTEST_F(FSurfaceMemoryUnitTest, fsurface_memory_setcallertobuffer_05, TestSize.
     int32_t ret = fsurfaceMemory->AllocSurfaceBuffer(TEST_WIDTH, TEST_HEIGHT);
     EXPECT_NE(AVCS_ERR_OK, ret);
 }
+HWTEST_F(FSurfaceMemoryUnitTest, fsurface_memory_peek_preserves_entity_and_owner, TestSize.Level1)
+{
+    auto memory = make_unique<FSurfaceMemory>(sInfo_, callerInfo_);
+    auto surface = SurfaceBuffer::Create();
+    ASSERT_NE(surface, nullptr);
+    memory->SetSurfaceBuffer(surface, Owner::OWNED_BY_SURFACE);
+    memory->isAttached = true;
+    // No producer exists: a query must never request a replacement buffer.
+    EXPECT_EQ(memory->PeekSurfaceBuffer(), surface);
+    EXPECT_EQ(memory->owner, Owner::OWNED_BY_SURFACE);
+    memory->ReleaseSurfaceBuffer();
+    EXPECT_EQ(memory->PeekSurfaceBuffer(), nullptr);
+}
+
 } // namespace MediaAVCodec
 } // namespace OHOS

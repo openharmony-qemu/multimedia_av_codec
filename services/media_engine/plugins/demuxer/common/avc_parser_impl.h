@@ -34,6 +34,17 @@ public:
         const uint8_t *sample, int32_t size, uint8_t **extraDataBuf, int32_t *extraDataSize) override { return; };
     bool ConvertExtraDataToAnnexb(uint8_t *extraData, int32_t extraDataSize) override;
     bool ParseMaxReorderPicFromAvcConfig(const uint8_t *extraData, int32_t extraDataSize);
+    bool ParseSpsFrameRateFromAvcConfig(const uint8_t *extraData, int32_t extraDataSize, uint32_t &frameRateNum,
+        uint32_t &frameRateDen);
+    static bool ParseSpsMaxNumRefFrames(const uint8_t *nal, uint32_t nalSize, uint32_t &spsId,
+        uint32_t &maxNumRefFrames);
+    static bool ParsePpsNumRefIdxL0(const uint8_t *nal, uint32_t nalSize, uint32_t &ppsId, uint32_t &spsId,
+        uint32_t &numRefIdxL0);
+    static bool ParseSliceHeaderInfo(const uint8_t *nal, uint32_t nalSize, uint32_t &firstMbInSlice,
+        uint32_t &sliceType, uint32_t &ppsId);
+    static bool ParseAvcConfigRefCounts(const uint8_t *extraData, int32_t extraDataSize,
+        std::vector<uint32_t> &spsRefFrameCounts, std::vector<uint32_t> &ppsSpsIds,
+        std::vector<uint32_t> &ppsRefCountsL0);
     bool ConvertPacketToAnnexb(uint8_t **hvccPacket, int32_t &hvccPacketSize, uint8_t *sideData, size_t sideDataSize,
         bool isExtradata) override;
     bool ConvertPacketToAnnexb(const PacketConvertToBufferInfo &convertInfo) override;
@@ -49,6 +60,8 @@ public:
     uint32_t GetChromaLocation() override { return false; };;
     uint32_t GetPicWidInLumaSamples() override { return picWidInLumaSamples_; };;
     uint32_t GetPicHetInLumaSamples() override { return picHetInLumaSamples_; };;
+    uint32_t GetSpsCropLeftOffset() override { return spsCropLeftOffset_; };
+    uint32_t GetSpsCropTopOffset() override { return spsCropTopOffset_; };
     void ResetXPSSendStatus() override;
     std::vector<uint8_t> GetLogInfo() override { return {}; };;
     uint32_t GetMaxReorderPic() override { return maxReorderPic_; };;
@@ -71,6 +84,11 @@ public:
     };
 
 private:
+    static bool ParseAvcConfigSpsRefCounts(const uint8_t *extraData, int32_t extraDataSize, size_t &offset,
+        std::vector<uint32_t> &spsRefFrameCounts);
+    static bool ParseAvcConfigPpsRefCounts(const uint8_t *extraData, int32_t extraDataSize, size_t &offset,
+        std::vector<uint32_t> &ppsSpsIds, std::vector<uint32_t> &ppsRefCountsL0);
+
     struct DataAddrInfo {
         uint32_t bytesIndex;
         uint32_t bufferSize;
@@ -104,6 +122,8 @@ private:
     uint32_t maxReorderPic_ = 0;
     uint32_t picWidInLumaSamples_ = 0;
     uint32_t picHetInLumaSamples_ = 0;
+    uint32_t spsCropLeftOffset_ = 0;
+    uint32_t spsCropTopOffset_ = 0;
     double sar_ = 0.0;
     bool extradataParsed_ = false;
     bool newIdr_ = false;
@@ -141,6 +161,7 @@ private:
         uint8_t *outBuffer, int32_t outBufferSize, int32_t &outDataSize) const;
     bool HandlePacketNal(const NalUnitInfo &nal, PacketState &state,
         uint8_t *outBuffer, int32_t outBufferSize, int32_t &outDataSize);
+    bool IsZeroLengthAvccPacket(const uint8_t *packet, int32_t packetSize) const;
     bool FilterPsFromPacket(const uint8_t *packet, int32_t packetSize, PacketState &state);
     bool AppendPacketData(uint8_t *outBuffer, int32_t outBufferSize, int32_t &outDataSize,
         const uint8_t *data, size_t size) const;

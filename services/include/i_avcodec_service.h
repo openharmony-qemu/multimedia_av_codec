@@ -20,6 +20,7 @@
 #include <vector>
 #include "avcodec_videocall.h"
 #include "avcodec_suspend.h"
+#include "avcodec_external_comm.h"
 
 #ifdef SUPPORT_CODEC
 #include "i_codec_service.h"
@@ -105,6 +106,16 @@ public:
      * @since 7.0
      */
     virtual void UnRegisterCallback() = 0;
+
+    /**
+     * @brief Report hardware video decoder instances held by external codec processes.
+     *
+     * @param instances Report information; pids, bundleNames and instanceCounts must have the
+     *                  same length.
+     * @return Returns {@link AVCS_ERR_OK} if success; returns an error code otherwise.
+     * @since 26.1.0
+     */
+    virtual int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances) = 0;
 
 #ifdef SUPPORT_CODECLIST
     /**

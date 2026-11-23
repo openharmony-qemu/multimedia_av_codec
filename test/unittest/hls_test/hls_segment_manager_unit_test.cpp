@@ -14,7 +14,9 @@
  */
 #include "hls_segment_manager_unit_test.h"
 #include "http_server_demo.h"
+#include "test_http_port.h"
 #include "source_callback.h"
+#include "utils/time_utils.h"
 
 using namespace OHOS;
 using namespace OHOS::Media;
@@ -30,7 +32,7 @@ const std::map<std::string, std::string> httpHeader = {
     {"User-Agent", "ABC"},
     {"Referer", "DEF"},
 };
-static const std::string TEST_URI_PATH = "http://127.0.0.1:46666/";
+static const std::string TEST_URI_PATH = "http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/";
 static const std::string M3U8_PATH_1 = "test_hls/testHLSEncode.m3u8";
 static const std::string M3U8_PATH_X_MAP = "test_hls/testXMap.m3u8";
 static const std::string M3U8_PATH_BYTE_RANGE = "test_hls/testByteRange.m3u8";
@@ -133,7 +135,7 @@ public:
     bool IsParseAndNotifyFinished() override { return isParseAndNotifyFinished_; }
     bool IsParseFinished() override { return isParseFinished_; }
     bool IsFragmentInCurrentPlayList(const std::string& url, const std::string& rangeUrl,
-        uint32_t offset, uint32_t length) override
+        int64_t offset, int64_t length) override
     {
         (void)url;
         (void)rangeUrl;
@@ -1472,78 +1474,46 @@ HWTEST_F(HlsSegmentManagerUnitTest, ReadDelegate, TestSize.Level1)
     downloader = nullptr;
 }
 
+// throttle condition true + isNeedResume_ pre-set false -> throttle path should set it true
 HWTEST_F(HlsSegmentManagerUnitTest, SaveCacheBufferDataNotblock, TestSize.Level1)
 {
-    std::shared_ptr<HlsSegmentManager> downloader = std::make_shared<HlsSegmentManager>(10, true, header_);
+    auto downloader = std::make_shared<HlsSegmentManager>(MAX_CACHE_BUFFER_SIZE_UT, true, header_);
     downloader->Init();
-    std::string testUrl = TEST_URI_PATH + "test_cbr/720_1M/video_720.m3u8";
-    auto statusCallback = [] (DownloadStatus&& status, std::shared_ptr<Downloader>& downloader,
-        std::shared_ptr<DownloadRequest>& request) {
-    };
-    downloader->SetStatusCallback(statusCallback);
-    downloader->Open(testUrl, httpHeader);
-    downloader->GetSeekable();
-    unsigned char buff[BUFFER_SIZE];
-    ReadDataInfo readDataInfo;
-    readDataInfo.streamId_ = 0;
-    readDataInfo.wantReadLength_ = BUFFER_SIZE;
-    readDataInfo.isEos_ = true;
-    downloader->Read(buff, readDataInfo);
-    uint8_t * data = new uint8_t[10];
-    uint32_t len = BUFFER_SIZE;
-    uint32_t res = downloader->SaveCacheBufferDataNotblock(data, len);
-    delete[] data;
-    EXPECT_EQ(res == 0, true);
+    downloader->cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
+    downloader->cacheMediaBuffer_->Init(1024, CHUNK_SIZE);
+    downloader->memorySize_ = MAX_CACHE_BUFFER_SIZE_UT;
+    downloader->writeTsIndex_ = 0;
+    downloader->writeOffset_ = 0;
+    downloader->tsStorageInfo_[0] = std::make_pair(0, false);
+    downloader->isNeedResume_.store(false);
+    uint8_t data[10] = {0};
+    uint32_t res = downloader->SaveCacheBufferDataNotblock(data, 10);
+    EXPECT_EQ(res, 0u);
+    EXPECT_EQ(downloader->isNeedResume_.load(), true);
+    EXPECT_EQ(downloader->writeOffset_, 0ull);
+    EXPECT_EQ(downloader->tsStorageInfo_[0].first, 0u);
+    downloader = nullptr;
 }
 
+// throttle condition false + isNeedResume_ pre-set false + write full -> should stay false
 HWTEST_F(HlsSegmentManagerUnitTest, SaveCacheBufferDataNotblock_1, TestSize.Level1)
 {
-    std::shared_ptr<HlsSegmentManager> downloader = std::make_shared<HlsSegmentManager>(10, true, header_);
+    auto downloader = std::make_shared<HlsSegmentManager>(MAX_CACHE_BUFFER_SIZE_UT, true, header_);
     downloader->Init();
-    std::string testUrl = TEST_URI_PATH + "test_cbr/720_1M/video_720.m3u8";
-    auto statusCallback = [] (DownloadStatus&& status, std::shared_ptr<Downloader>& downloader,
-        std::shared_ptr<DownloadRequest>& request) {
-    };
-    downloader->SetStatusCallback(statusCallback);
-    downloader->Open(testUrl, httpHeader);
-    downloader->GetSeekable();
-    unsigned char buff[BUFFER_SIZE];
-    ReadDataInfo readDataInfo;
-    readDataInfo.streamId_ = 0;
-    readDataInfo.wantReadLength_ = BUFFER_SIZE;
-    readDataInfo.isEos_ = true;
-    downloader->Read(buff, readDataInfo);
-    uint8_t * data = new uint8_t[BUFFER_SIZE];
-    uint32_t len = BUFFER_SIZE;
-    downloader->isNeedResume_.store(true);
-    uint32_t res = downloader->SaveCacheBufferDataNotblock(data, len);
-    delete[] data;
-    EXPECT_EQ(res == 0, true);
-}
-
-HWTEST_F(HlsSegmentManagerUnitTest, SaveCacheBufferDataNotblock_3, TestSize.Level1)
-{
-    std::shared_ptr<HlsSegmentManager> downloader = std::make_shared<HlsSegmentManager>(10, true, header_);
-    downloader->Init();
-    std::string testUrl = TEST_URI_PATH + "test_cbr/720_1M/video_720.m3u8";
-    auto statusCallback = [] (DownloadStatus&& status, std::shared_ptr<Downloader>& downloader,
-        std::shared_ptr<DownloadRequest>& request) {
-    };
-    downloader->SetStatusCallback(statusCallback);
-    downloader->Open(testUrl, httpHeader);
-    downloader->GetSeekable();
-    unsigned char buff[BUFFER_SIZE];
-    ReadDataInfo readDataInfo;
-    readDataInfo.streamId_ = 0;
-    readDataInfo.wantReadLength_ = BUFFER_SIZE;
-    readDataInfo.isEos_ = true;
-    downloader->Read(buff, readDataInfo);
-    uint8_t * data = new uint8_t[BUFFER_SIZE];
-    uint32_t len = BUFFER_SIZE;
-    downloader->isNeedResume_.store(true);
-    uint32_t res = downloader->SaveCacheBufferDataNotblock(data, len);
-    delete[] data;
-    EXPECT_EQ(res == 0, true);
+    downloader->cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
+    downloader->cacheMediaBuffer_->Init(MAX_CACHE_BUFFER_SIZE_UT, CHUNK_SIZE);
+    downloader->memorySize_ = MAX_CACHE_BUFFER_SIZE_UT;
+    downloader->writeTsIndex_ = 0;
+    downloader->writeOffset_ = 0;
+    downloader->tsStorageInfo_[0] = std::make_pair(0, false);
+    downloader->isNeedResume_.store(false);
+    uint8_t data[10] = {0};
+    uint32_t res = downloader->SaveCacheBufferDataNotblock(data, 10);
+    EXPECT_EQ(res, 10u);
+    EXPECT_EQ(downloader->isNeedResume_.load(), false);
+    EXPECT_EQ(downloader->writeOffset_, 10ull);
+    EXPECT_EQ(downloader->tsStorageInfo_[0].first, 10u);
+    downloader = nullptr;
 }
 
 HWTEST_F(HlsSegmentManagerUnitTest, GET_STREAM_INFO_001, TestSize.Level1)
@@ -1782,10 +1752,10 @@ HWTEST_F(HlsSegmentManagerUnitTest, READ_DELEGATE_001, TestSize.Level1)
     downloader->GetSeekable();
     std::vector<StreamInfo> streams;
     downloader->GetStreamInfo(streams);
-    OSAL::SleepFor(3 * 1000);
+    OSAL::SleepFor(5 * 1000);
     downloader->cacheMediaBuffer_->Clear();
     downloader->writeTsIndex_ = 0;
-    
+
     EXPECT_EQ(downloader->GetDuration() != 0, true);
     EXPECT_EQ(downloader->CheckReadStatus(), true);
     EXPECT_EQ(downloader->GetBufferSize(), 0);
@@ -1802,7 +1772,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, READ_DELEGATE_001, TestSize.Level1)
     EXPECT_EQ(downloader->IsHlsEnd(), false);
     EXPECT_EQ(downloader->writeTsIndex_, 0);
 
-    downloader->seekTime_ = 100000000000;
+    downloader->seekTime_ = 100ULL * S_2_NS;
     EXPECT_EQ(downloader->backPlayList_.size(), 2);
     downloader->readTsIndex_ = 1;
     downloader->tsStorageInfo_[downloader->readTsIndex_] = std::make_pair(0, true);
@@ -1863,10 +1833,10 @@ HWTEST_F(HlsSegmentManagerUnitTest, SEEK_TO_TIME_001, TestSize.Level1)
     downloader->PrepareToSeek();
     downloader->SeekToTime(10000, SeekMode::SEEK_NEXT_SYNC);
     EXPECT_EQ(downloader->isNeedReadHeader_, true);
-    downloader->SeekToTime(50000000000, SeekMode::SEEK_NEXT_SYNC);
+    downloader->SeekToTime(static_cast<int64_t>(50ULL * S_2_NS), SeekMode::SEEK_NEXT_SYNC);
     EXPECT_EQ(downloader->readTsIndex_, 0);
     downloader->backPlayList_.clear();
-    downloader->SeekToTime(50000000000, SeekMode::SEEK_NEXT_SYNC);
+    downloader->SeekToTime(static_cast<int64_t>(50ULL * S_2_NS), SeekMode::SEEK_NEXT_SYNC);
     EXPECT_EQ(downloader->readTsIndex_, 0);
 }
 
@@ -2058,7 +2028,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, SEEK_TO_TIME_002, TestSize.Level1)
     downloader->SetStatusCallback(statusCallback);
     downloader->Open(testUrl, httpHeader);
     downloader->GetSeekable();
-    bool result = downloader->SeekToTime(1000000000, SeekMode::SEEK_NEXT_SYNC);
+    bool result = downloader->SeekToTime(static_cast<int64_t>(1ULL * S_2_NS), SeekMode::SEEK_NEXT_SYNC);
     downloader->Close(true);
     downloader = nullptr;
     EXPECT_TRUE(result);
@@ -2434,7 +2404,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, CLEAR_CHUNKS_IN_LARGE_SEGMENT_002, TestSize.
     downloader->writeTsIndex_ = 1;
     downloader->readTsIndex_ = 0;
     downloader->ClearChunksInLargeSegment();
-    EXPECT_EQ(downloader->writeTsIndex_, 0);
+    EXPECT_EQ(downloader->writeTsIndex_, 1);
 }
 
 // ===== 分支补充：GetCrossTsBuffersize backPlayList_非空且readTsIndex_+1 < size 分支 =====
@@ -2508,17 +2478,16 @@ HWTEST_F(HlsSegmentManagerUnitTest, RequestNewTs_001, TestSize.Level1)
     PlayInfo item;
     item.url_ = "test.ts";
     item.streamId_ = 0;
-    item.duration_ = 10.0;
+    item.duration_ = 10ULL * S_2_NS;
     item.offset_ = 0;
     item.length_ = 1000;
     item.keyIndex_ = 0;
     
     uint64_t seekTime = 5000;
-    double totalDuration = 100.0;
-    double hstTime = 50.0;
-    
+    uint64_t totalDuration = 100;
+
     // Test SEEK_PREVIOUS_SYNC mode with lastTotalDuration <= seekTime
-    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_PREVIOUS_SYNC, totalDuration, hstTime, item);
+    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_PREVIOUS_SYNC, totalDuration, item, false);
     downloader->Close(true);
     EXPECT_EQ(res, -1);
 }
@@ -2539,17 +2508,16 @@ HWTEST_F(HlsSegmentManagerUnitTest, RequestNewTs_002, TestSize.Level1)
     PlayInfo item;
     item.url_ = "test.ts";
     item.streamId_ = 0;
-    item.duration_ = 10.0;
+    item.duration_ = 10ULL * S_2_NS;
     item.offset_ = 0;
     item.length_ = 1000;
     item.keyIndex_ = 0;
     
     uint64_t seekTime = 100;
-    double totalDuration = 100.0;
-    double hstTime = 50.0;
-    
+    uint64_t totalDuration = 100;
+
     // Test else branch (SEEK_CLOSEST) with lastTotalDuration > seekTime
-    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_CLOSEST, totalDuration, hstTime, item);
+    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_CLOSEST, totalDuration, item, false);
     downloader->Close(true);
     EXPECT_EQ(res, -1);
 }
@@ -2569,17 +2537,16 @@ HWTEST_F(HlsSegmentManagerUnitTest, RequestNewTs_003, TestSize.Level1)
     PlayInfo item;
     item.url_ = "test_not_in_playlist.ts";
     item.streamId_ = 0;
-    item.duration_ = 10.0;
+    item.duration_ = 10ULL * S_2_NS;
     item.offset_ = 0;
     item.length_ = 1000;
     item.keyIndex_ = 0;
     
     uint64_t seekTime = 100;
-    double totalDuration = 100.0;
-    double hstTime = 50.0;
-    
+    uint64_t totalDuration = 100;
+
     // Test inCurrentPlaylist == false branch, should return -1
-    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_CLOSEST, totalDuration, hstTime, item);
+    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_CLOSEST, totalDuration, item, false);
     downloader->Close(true);
     EXPECT_EQ(res, -1);
 }
@@ -2600,17 +2567,16 @@ HWTEST_F(HlsSegmentManagerUnitTest, RequestNewTs_004, TestSize.Level1)
     PlayInfo item;
     item.url_ = "test.ts";
     item.streamId_ = 0;
-    item.duration_ = 10.0;
+    item.duration_ = 10ULL * S_2_NS;
     item.offset_ = 0;
     item.length_ = 1000;
     item.keyIndex_ = 0;
     
     uint64_t seekTime = 200;
-    double totalDuration = 100.0;
-    double hstTime = 50.0;
-    
+    uint64_t totalDuration = 100;
+
     // Test SEEK_PREVIOUS_SYNC mode with lastTotalDuration > seekTime
-    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_PREVIOUS_SYNC, totalDuration, hstTime, item);
+    auto res = downloader->RequestNewTs(seekTime, SeekMode::SEEK_PREVIOUS_SYNC, totalDuration, item, false);
     downloader->Close(true);
     EXPECT_EQ(res, -1);
 }
@@ -2626,7 +2592,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, SeekListHelper_001, TestSize.Level1)
     PlayInfo frag1;
     frag1.url_ = "test1.ts";
     frag1.streamId_ = 0;
-    frag1.duration_ = 10.0;
+    frag1.duration_ = 10ULL * S_2_NS;
     frag1.offset_ = 0;
     frag1.length_ = 1000;
     manager->seekCandidates_.push_back(frag1);
@@ -2647,7 +2613,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, SeekListHelper_002, TestSize.Level1)
     PlayInfo frag1;
     frag1.url_ = "test1.ts";
     frag1.streamId_ = 0;
-    frag1.duration_ = 10.0;
+    frag1.duration_ = 10ULL * S_2_NS;
     frag1.offset_ = 0;
     frag1.length_ = 1000;
     manager->seekCandidates_.push_back(frag1);
@@ -2665,7 +2631,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, SeekListHelper_003, TestSize.Level1)
     PlayInfo frag1;
     frag1.url_ = "test1.ts";
     frag1.streamId_ = 0;
-    frag1.duration_ = 10.0;
+    frag1.duration_ = 10ULL * S_2_NS;
     frag1.offset_ = 0;
     frag1.length_ = 1000;
     manager->seekCandidates_.push_back(frag1);
@@ -2696,13 +2662,13 @@ HWTEST_F(HlsSegmentManagerUnitTest, SeekListHelper_005, TestSize.Level1)
     PlayInfo frag1, frag2, frag3;
     frag1.url_ = "test1.ts";
     frag1.streamId_ = 0;
-    frag1.duration_ = 10.0;
+    frag1.duration_ = 10ULL * S_2_NS;
     frag2.url_ = "test2.ts";
     frag2.streamId_ = 0;
-    frag2.duration_ = 10.0;
+    frag2.duration_ = 10ULL * S_2_NS;
     frag3.url_ = "test3.ts";
     frag3.streamId_ = 0;
-    frag3.duration_ = 10.0;
+    frag3.duration_ = 10ULL * S_2_NS;
     manager->seekCandidates_.push_back(frag1);
     manager->seekCandidates_.push_back(frag2);
     manager->seekCandidates_.push_back(frag3);
@@ -2728,10 +2694,10 @@ HWTEST_F(HlsSegmentManagerUnitTest, SeekListHelper_007, TestSize.Level1)
     PlayInfo item1, item2;
     item1.url_ = "vod1.ts";
     item1.streamId_ = 0;
-    item1.duration_ = 10.0;
+    item1.duration_ = 10ULL * S_2_NS;
     item2.url_ = "vod2.ts";
     item2.streamId_ = 0;
-    item2.duration_ = 10.0;
+    item2.duration_ = 10ULL * S_2_NS;
     manager->backPlayList_.push_back(item1);
     manager->backPlayList_.push_back(item2);
     
@@ -2752,12 +2718,12 @@ HWTEST_F(HlsSegmentManagerUnitTest, SeekListHelper_008, TestSize.Level1)
     PlayInfo frag1, frag2;
     frag1.url_ = "test1.ts";
     frag1.streamId_ = 0;
-    frag1.duration_ = 10.0;
+    frag1.duration_ = 10ULL * S_2_NS;
     frag1.offset_ = 0;
     frag1.length_ = 1000;
     frag2.url_ = "test2.ts";
     frag2.streamId_ = 0;
-    frag2.duration_ = 10.0;
+    frag2.duration_ = 10ULL * S_2_NS;
     frag2.offset_ = 1000;
     frag2.length_ = 1000;
     manager->seekCandidates_.push_back(frag1);
@@ -2897,6 +2863,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, HandleSpliceEnd_002, TestSize.Level1)
     hlsSegmentManager_->tsStorageInfo_.clear();
     hlsSegmentManager_->readTsIndex_ = 0;
     hlsSegmentManager_->isFirstFrameArrived_ = true;
+    hlsSegmentManager_->isTsEnd_ = false;
     hlsSegmentManager_->tsStorageInfo_[0] = {100, true};
     hlsSegmentManager_->readOffset_ = 100;
     hlsSegmentManager_->cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
@@ -2904,7 +2871,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, HandleSpliceEnd_002, TestSize.Level1)
     unsigned char buff[16] = {0};
     ReadDataInfo readDataInfo;
     hlsSegmentManager_->HandleSpliceEnd(buff, readDataInfo);
-    EXPECT_TRUE(hlsSegmentManager_->isTsEnd_.load());
+    EXPECT_FALSE(hlsSegmentManager_->isTsEnd_.load());
 }
 
 /**
@@ -2941,6 +2908,30 @@ HWTEST_F(HlsSegmentManagerUnitTest, HandleSpliceEnd_004, TestSize.Level1)
     ReadDataInfo readDataInfo;
     hlsSegmentManager_->HandleSpliceEnd(buff, readDataInfo);
     EXPECT_FALSE(hlsSegmentManager_->isTsEnd_.load());
+}
+
+/**
+ * @tc.name  : Test HandleSpliceEnd guard when next segment not registered
+ * @tc.number: HandleSpliceEnd_005
+ * @tc.desc  : Test HandleSpliceEnd sets isTsEnd_ but does NOT advance readTsIndex_
+ *             when next segment is not yet registered in tsStorageInfo_ (reader-ahead-of-writer guard)
+ */
+HWTEST_F(HlsSegmentManagerUnitTest, HandleSpliceEnd_005, TestSize.Level1)
+{
+    ASSERT_NE(nullptr, hlsSegmentManager_);
+    hlsSegmentManager_->tsStorageInfo_.clear();
+    hlsSegmentManager_->readTsIndex_ = 0;
+    hlsSegmentManager_->isFirstFrameArrived_ = true;
+    hlsSegmentManager_->isTsEnd_ = false;
+    hlsSegmentManager_->tsStorageInfo_[0] = {100, true};
+    hlsSegmentManager_->readOffset_ = 100;
+    hlsSegmentManager_->cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
+    hlsSegmentManager_->cacheMediaBuffer_->Init(MAX_CACHE_BUFFER_SIZE_UT, CHUNK_SIZE);
+    unsigned char buff[16] = {0};
+    ReadDataInfo readDataInfo;
+    hlsSegmentManager_->HandleSpliceEnd(buff, readDataInfo);
+    EXPECT_FALSE(hlsSegmentManager_->isTsEnd_.load());
+    EXPECT_EQ(hlsSegmentManager_->readTsIndex_.load(), 0u);
 }
 
 /**
@@ -3623,7 +3614,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, GET_SEGMENT_OFFSET_LIVE_SUM_001, TestSize.Le
     downloader->readTsIndex_ = 0;
     PlayInfo p;
     p.url_ = "test_url";
-    p.duration_ = 10;
+    p.duration_ = 200;  // ns, > sumDuration_ to trigger sumDuration < lastDuration → offset=0
     p.sumDuration_ = 100;
     downloader->InfoIndexMap_.writeMap[0] = "test_url";
     downloader->InfoIndexMap_.urlMap["test_url"] = p;
@@ -4890,7 +4881,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, ON_PLAYLIST_CHANGED_START_001, TestSize.Leve
     std::vector<PlayInfo> playList;
     PlayInfo p;
     p.url_ = "test.ts";
-    p.duration_ = 10.0;
+    p.duration_ = 10ULL * S_2_NS;
     playList.push_back(p);
     downloader->isDownloadStarted_ = false;
     downloader->OnPlayListChanged(playList);
@@ -5254,7 +5245,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, ON_PLAYLIST_CHANGED_WT_001, TestSize.Level1)
     std::vector<PlayInfo> playList;
     PlayInfo p;
     p.url_ = "test.ts";
-    p.duration_ = 10.0;
+    p.duration_ = 10ULL * S_2_NS;
     playList.push_back(p);
     downloader->isDownloadStarted_ = false;
     downloader->writeTsIndex_ = 0;
@@ -5274,7 +5265,7 @@ HWTEST_F(HlsSegmentManagerUnitTest, ON_PLAYLIST_CHANGED_LIVE_END_001, TestSize.L
     std::vector<PlayInfo> playList;
     PlayInfo p;
     p.url_ = "test.ts";
-    p.duration_ = 10.0;
+    p.duration_ = 10ULL * S_2_NS;
     playList.push_back(p);
     downloader->isDownloadStarted_ = true;
     downloader->OnPlayListChanged(playList);

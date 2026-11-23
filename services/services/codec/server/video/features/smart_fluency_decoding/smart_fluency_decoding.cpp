@@ -27,6 +27,7 @@
 #include "buffer_extra_data_impl.h"
 #include "double_utils.h"
 #include "strategies/retention_strategy_factory.h"
+#include "strategies/iframe_only_strategy.h"
 #include "media_description.h"
 #include "meta/meta_key.h"
 #include "smart_fluency_decoding_types.h"
@@ -57,6 +58,12 @@ bool SmartFluencyDecoding::ShouldReportDfx() const
     return strategy_ ? strategy_->ShouldReportDfx() : false;
 }
 
+bool SmartFluencyDecoding::IsIframeOnly() const
+{
+    std::lock_guard<std::mutex> lock(configMutex_);
+    return config_.subFeature == SfdSubFeature::IFRAME_ONLY;
+}
+
 bool SmartFluencyDecoding::RequiresMvAnalysis() const
 {
     std::lock_guard<std::mutex> lock(configMutex_);
@@ -71,7 +78,7 @@ int32_t SmartFluencyDecoding::Initialize(const SFDConfig& config)
         AVCS_ERR_INVALID_VAL, "Unsupported codec type");
     config_ = config;
     int32_t ret = InitializeInternal();
-    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == 0, AVCS_ERR_UNKNOWN, "Failed to initialize internal components");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, ret, "Failed to initialize internal components");
     isInitialized_ = true;
     AVCODEC_LOGI_WITH_TAG("sfd initialized: %{public}dx%{public}d, codecType=%{public}d, mode=%{public}d",
         config.width, config.height, static_cast<int32_t>(config.codecType), static_cast<int32_t>(config.initMode));
@@ -80,8 +87,33 @@ int32_t SmartFluencyDecoding::Initialize(const SFDConfig& config)
 
 int32_t SmartFluencyDecoding::InitializeInternal()
 {
-    strategy_ = RetentionStrategyFactory::CreateStrategy(config_.initMode, config_.retentionRatio);
-    CHECK_AND_RETURN_RET_LOG_WITH_TAG(strategy_ != nullptr, AVCS_ERR_UNKNOWN, "Failed to create strategy");
+    if (config_.subFeature == SfdSubFeature::IFRAME_ONLY) {
+        if (config_.initMode != RetentionStrategyType::INVALID || config_.retentionRatio.has_value()) {
+            AVCODEC_LOGW_WITH_TAG("I-frame-only is enabled; SFD retention config "
+                "(mode=%{public}d, ratio=%{public}.3f) is ignored",
+                static_cast<int32_t>(config_.initMode), config_.retentionRatio.value_or(-1.0));
+        }
+        EnsureNaluAnalyzer();
+        if (naluAnalyzer_ != nullptr && naluAnalyzer_->IsShouldDropSupported()) {
+            strategy_ = std::make_unique<IframeOnlyStrategy>();
+        } else {
+            // Degrade: follow the ordinary SFD configuration instead.
+            // No packet-level pre-drop happens in this case. fcodec still applies
+            // AVDISCARD_NONINTRA for H.264, which keeps all I slices including non-IDR
+            // I frames, so the decoded output may contain non-IDR I frames.
+            AVCODEC_LOGW_WITH_TAG("I-frame-only unavailable (%{public}s), follow SFD config",
+                (naluAnalyzer_ == nullptr) ? "analyzer-load-failed" : "missing-should-drop-symbol");
+            config_.subFeature = SfdSubFeature::RATIO;
+            if (config_.initMode == RetentionStrategyType::INVALID) {
+                // No SFD config to fall back to: keep the original behavior (no SFD instance).
+                return AVCS_ERR_UNSUPPORT;
+            }
+        }
+    }
+    if (strategy_ == nullptr) {
+        strategy_ = RetentionStrategyFactory::CreateStrategy(config_.initMode, config_.retentionRatio);
+        CHECK_AND_RETURN_RET_LOG_WITH_TAG(strategy_ != nullptr, AVCS_ERR_UNKNOWN, "Failed to create strategy");
+    }
     if (strategy_->RequiresNaluAnalysis()) {
         EnsureNaluAnalyzer();
     }
@@ -222,6 +254,10 @@ void SmartFluencyDecoding::ApplyNewStrategy(RetentionStrategyType newMode, const
 
 int32_t SmartFluencyDecoding::UpdateDynamicConfig(const Media::Format& format)
 {
+    if (IsIframeOnly()) {
+        // I-frame-only does not support runtime reconfiguration; ignore silently.
+        return AVCS_ERR_OK;
+    }
     RetentionStrategyType newMode = config_.initMode;
     std::optional<double> newRatio = config_.retentionRatio;
     ParseRetentionConfig(format, newMode, newRatio);
@@ -330,7 +366,11 @@ void SmartFluencyDecoding::ExecutePreDrop(uint32_t index, std::shared_ptr<AVBuff
         ", flag %{public}u", index, buffer->pts_, buffer->flag_);
     CHECK_AND_RETURN_LOG_WITH_TAG(buffer->flag_ != AVCODEC_BUFFER_FLAG_CODEC_DATA,
         "ExecutePreDrop: skip CODEC_DATA buffer");
-    dropSyncCoordinator_->RecordPreDroppedFrame(buffer->pts_);
+    // Post-decode is bypassed in I-frame-only mode, so nobody would consume the
+    // pre-drop queue: recording here would overflow it and spam error logs.
+    if (!IsIframeOnly()) {
+        dropSyncCoordinator_->RecordPreDroppedFrame(buffer->pts_);
+    }
     AsyncDropInputCallback localCb = nullptr;
     {
         std::lock_guard<std::mutex> lock(configMutex_);
@@ -342,6 +382,7 @@ void SmartFluencyDecoding::ExecutePreDrop(uint32_t index, std::shared_ptr<AVBuff
         });
     }
 }
+
 std::shared_ptr<AVBuffer> SmartFluencyDecoding::FetchInputBufferAndCapabilities(
     uint32_t index, StrategyCaps& caps)
 {
@@ -414,7 +455,9 @@ void SmartFluencyDecoding::RecordPostDecodeDump(
 bool SmartFluencyDecoding::PreparePreDecodeFrame(const std::shared_ptr<AVBuffer>& buffer, const StrategyCaps& caps)
 {
     bool isSyncFrame = (buffer->flag_ & AVCODEC_BUFFER_FLAG_SYNC_FRAME) != 0;
-    if (isSyncFrame) {
+    // syncFramePts_ is consumed only by the post-decode path, which is bypassed in
+    // I-frame-only mode; recording there would leak entries until Flush.
+    if (isSyncFrame && !IsIframeOnly()) {
         std::lock_guard<std::mutex> lock(configMutex_);
         syncFramePts_.insert(buffer->pts_);
     }
@@ -440,7 +483,10 @@ bool SmartFluencyDecoding::MakePreDecodeDecision(uint32_t index)
     }
     bool isSyncFrame = PreparePreDecodeFrame(buffer, caps);
     PreDecResult res;
-    if (naluAnalyzer_ && caps.requiresNalu) {
+    if (IsIframeOnly() && naluAnalyzer_ != nullptr) {
+        // Sub-feature: keep I frames only. Non-VCL packets are kept by ShouldDropFrame.
+        res.shouldRetain = !naluAnalyzer_->ShouldDropFrame(buffer);
+    } else if (naluAnalyzer_ && caps.requiresNalu) {
 #ifdef SFD_DEBUG
         int64_t naluStartUs = GetCurrentSysTimeUs();
 #endif

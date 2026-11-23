@@ -15,10 +15,9 @@
 
 #define HST_LOG_TAG "SampleQueueController"
 
+#include <cinttypes>
 #include "common/log.h"
 #include "sample_queue_controller.h"
-
-#include <cinttypes>
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = { LOG_CORE, LOG_DOMAIN_PLAYER, "SampleQueueController" };
@@ -66,16 +65,25 @@ bool SampleQueueController::ShouldStartConsume(int32_t trackId, std::shared_ptr<
         return false;
     }
     uint64_t cacheDuration = sampleQueue->NewGetCacheDuration();
-    if (cacheDuration < GetPlayBufferingDuration() &&
-        sampleQueue->GetFilledBufferSize() < SampleQueue::DEFAULT_SAMPLE_QUEUE_SIZE - 1 &&
-        (isFirstArrived_[trackId] ||cacheDuration < static_cast<uint64_t>(FIRST_START_CONSUME_WATER_LOOP)) &&
-        !inPreroll) {
+    bool isQueueFull = sampleQueue->GetFilledBufferSize() >= SampleQueue::DEFAULT_SAMPLE_QUEUE_SIZE - 1;
+    bool shouldStart = false;
+    if (inPreroll || isFastConsumeMode_.load()) {
+        shouldStart = true;
+    } else if (isQueueFull) {
+        shouldStart = true;
+    } else if (!isFirstArrived_[trackId]) {
+        shouldStart = cacheDuration >= FIRST_START_CONSUME_WATER_LOOP;
+    } else {
+        shouldStart = cacheDuration >= GetPlayBufferingDuration();
+    }
+    if (!shouldStart) {
         return false;
     }
     DisableFirstBufferingDuration();
 
     if (!task->IsTaskRunning()) {
-        MEDIA_LOG_I("StartConsume, cacheDuration: %{public}" PRIu64 ", trackId: %{public}d", cacheDuration, trackId);
+        MEDIA_LOG_I("StartConsume, cacheDuration: %{public}" PRIu64 ", trackId: %{public}d, filledSize: %{public}u",
+            cacheDuration, trackId, sampleQueue->GetFilledBufferSize());
         task->Start();
         isFirstArrived_[trackId] = true;
     }
@@ -103,10 +111,12 @@ uint64_t SampleQueueController::GetCacheDuration(std::shared_ptr<SampleQueue> sa
     return cacheDuration;
 }
 
-bool SampleQueueController::ShouldStopConsume(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue,
-    const std::unique_ptr<Task> &task)
+bool SampleQueueController::NeedStopConsume(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue,
+    bool isCloudFd)
 {
-    if (sampleQueue == nullptr || task == nullptr) {
+    FALSE_RETURN_V(sampleQueue != nullptr, false);
+    if (isFastConsumeMode_.load()) {
+        // Fast consume mode (closest-seek window): keep consuming regardless of queue depth.
         return false;
     }
     uint64_t cacheDuration = sampleQueue->NewGetCacheDuration();
@@ -119,10 +129,24 @@ bool SampleQueueController::ShouldStopConsume(int32_t trackId, std::shared_ptr<S
     if (stopConsumeStartTime_[trackId] == 0) {
         stopConsumeStartTime_[trackId] = now;
     }
-    FALSE_RETURN_V_NOLOG((now - stopConsumeStartTime_[trackId]) >= MAX_SAMPLE_IDLE_TIME_MS, false);
+    return (now - stopConsumeStartTime_[trackId]) >= MAX_SAMPLE_IDLE_TIME_MS;
+}
+
+bool SampleQueueController::ShouldStopConsume(int32_t trackId, std::shared_ptr<SampleQueue> sampleQueue,
+    const std::unique_ptr<Task> &task)
+{
+    if (sampleQueue == nullptr || task == nullptr) {
+        return false;
+    }
+    if (!NeedStopConsume(trackId, sampleQueue, false)) {
+        return false;
+    }
 
     if (task->IsTaskRunning()) {
-        MEDIA_LOG_I("StopConsume, cacheDuration: %{public}" PRIu64 ", trackId: %{public}d", cacheDuration, trackId);
+        MEDIA_LOG_I("StopConsume, cacheDuration: %{public}" PRIu64 ", trackId: %{public}d, filledSize: %{public}u, "
+            "enterPts: %{public}" PRId64 ", outPts: %{public}" PRId64, sampleQueue->NewGetCacheDuration(), trackId,
+            sampleQueue->GetFilledBufferSize(), sampleQueue->GetLastEnterSamplePts(),
+            sampleQueue->GetLastOutSamplePts());
         task->Pause();
     }
     stopConsumeStartTime_[trackId] = 0;
@@ -136,7 +160,7 @@ bool SampleQueueController::ShouldStartProduce(int32_t trackId, std::shared_ptr<
         return false;
     }
     uint64_t cacheDuration = sampleQueue->NewGetCacheDuration();
-    if (cacheDuration > GetPlayBufferingDuration()) {
+    if (cacheDuration > START_PRODUCE_WATER_LOOP) {
         return false;
     }
     if (!task->IsTaskRunning()) {
@@ -173,6 +197,19 @@ void SampleQueueController::SetSpeed(float speed)
 float SampleQueueController::GetSpeed()
 {
     return speed_.load();
+}
+
+void SampleQueueController::SetFastConsumeMode(bool enable)
+{
+    if (isFastConsumeMode_.load() != enable) {
+        isFastConsumeMode_.store(enable);
+        MEDIA_LOG_I("SetFastConsumeMode: " PUBLIC_LOG_D32, static_cast<int32_t>(enable));
+    }
+}
+
+bool SampleQueueController::IsFastConsumeMode() const
+{
+    return isFastConsumeMode_.load();
 }
 
 void SampleQueueController::ProduceIncrementFrameCount(int32_t trackId)
@@ -239,10 +276,15 @@ uint64_t SampleQueueController::GetBufferingDuration()
 
 uint64_t SampleQueueController::GetPlayBufferingDuration()
 {
-    return isSetFirstBufferingDuration_.load() ? firstBufferingDuration_.load() :
-        (bufferingDuration_.load() > 0 ?
-            std::min(static_cast<uint64_t>(std::ceil(bufferingDuration_.load() * CONSUME_RATE)),
-                START_CONSUME_WATER_LOOP) : START_CONSUME_WATER_LOOP);
+    if (isSetFirstBufferingDuration_.load()) {
+        return firstBufferingDuration_.load();
+    }
+    uint64_t bufferingDuration = bufferingDuration_.load();
+    if (bufferingDuration == 0) {
+        return START_CONSUME_WATER_LOOP;
+    }
+    uint64_t playBufferingDuration = static_cast<uint64_t>(std::ceil(bufferingDuration * CONSUME_RATE));
+    return std::min(playBufferingDuration, START_CONSUME_WATER_LOOP);
 }
 
 void SampleQueueController::DisableFirstBufferingDuration()

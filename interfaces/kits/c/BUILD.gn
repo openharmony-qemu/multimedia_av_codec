@@ -229,6 +229,9 @@ ohos_shared_library("native_media_avsource") {
 ohos_shared_library("native_media_codecbase") {
   branch_protector_ret = "pac_ret"
   install_enable = true
+  if (is_emulator && av_codec_support_codeclist) {
+    defines = [ "EMULATOR_ENABLED" ]
+  }
   sources = [
     "$av_codec_root_dir/frameworks/native/capi/avcodec/native_avcodec_base.cpp",
     "$av_codec_root_dir/frameworks/native/capi/avcodec/native_avcodec_videobase.cpp",
@@ -358,6 +361,9 @@ ohos_shared_library("native_media_aenc") {
 ohos_shared_library("native_media_vdec") {
   branch_protector_ret = "pac_ret"
   install_enable = true
+  if (is_emulator && av_codec_support_codeclist) {
+    defines = [ "EMULATOR_ENABLED" ]
+  }
   sources = [ "$av_codec_root_dir/frameworks/native/capi/avcodec/native_video_decoder.cpp" ]
 
   public_configs = [ ":av_codec_capi_header_config" ]
@@ -415,6 +421,9 @@ ohos_shared_library("native_media_venc") {
   ]
 
   defines = []
+  if (is_emulator && av_codec_support_codeclist) {
+    defines += [ "EMULATOR_ENABLED" ]
+  }
   if (build_variant != "user") {
     defines += [ "BUILD_ENG_VERSION" ]
   }

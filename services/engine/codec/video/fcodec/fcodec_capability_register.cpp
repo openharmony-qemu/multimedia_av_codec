@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+#include <dlfcn.h>
 #include "fcodec.h"
 #include "avcodec_codec_name.h"
 #include "fcodec_surport_codec.h"
@@ -38,6 +39,7 @@ constexpr int32_t VIDEO_BLOCKPERSEC_SIZE = 983040;
 constexpr int32_t AVC_MAX_WIDTH_SIZE = 5120;
 constexpr int32_t AVC_MAX_HEIGHT_SIZE = 5120;
 constexpr int32_t AVC_VIDEO_FRAMERATE_MAX_SIZE = 120;
+constexpr const char *NALU_ANALYZER_LIB_NAME = "libvideo_nalu_analyzer.z.so";
 constexpr int32_t AVC_VIDEO_BLOCKPERFRAME_SIZE = 139264;
 constexpr int32_t AVC_VIDEO_BLOCKPERSEC_SIZE = 16711680;
 #ifdef SUPPORT_CODEC_VC1
@@ -58,8 +60,8 @@ constexpr int32_t WMV1_MAX_WIDTH_SIZE = 4096;
 constexpr int32_t WMV1_MIN_HEIGHT_SIZE = 16;
 constexpr int32_t WMV1_MAX_HEIGHT_SIZE = 4096;
 constexpr int32_t WMV1_BITRATE_MAX_SIZE = 20000000;
-constexpr int32_t WMV1_MAX_BLOCKPERFRAME_SIZE = 139264;
-constexpr int32_t WMV1_MAX_BLOCKPERSEC_SIZE = 8355840;
+constexpr int32_t WMV1_MAX_BLOCKPERFRAME_SIZE = 65536;
+constexpr int32_t WMV1_MAX_BLOCKPERSEC_SIZE = 3932160;
 constexpr int32_t WMV3_ALIGNMENT_SIZE = 2;
 constexpr int32_t WMV3_MAX_FRAMERATE_SIZE = 30;
 constexpr int32_t WMV3_MIN_WIDTH_SIZE = 16;
@@ -254,6 +256,19 @@ void GetH263CapProf(std::vector<CapabilityData> &capaArray)
     return;
 }
 
+bool IsNaluAnalyzerAvailable()
+{
+    static const bool available = [] {
+        void *handle = dlopen(NALU_ANALYZER_LIB_NAME, RTLD_LAZY);
+        if (handle == nullptr) {
+            return false;
+        }
+        dlclose(handle);
+        return true;
+    }();
+    return available;
+}
+
 void GetAvcCapProf(std::vector<CapabilityData> &capaArray)
 {
     if (!capaArray.empty()) {
@@ -276,6 +291,10 @@ void GetAvcCapProf(std::vector<CapabilityData> &capaArray)
         capsData.profileLevelsMap.insert(std::make_pair(static_cast<int32_t>(AVC_PROFILE_BASELINE), levels));
         capsData.featuresMap.insert(std::make_pair(
             static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER), Format()));
+        if (IsNaluAnalyzerAvailable()) {
+            capsData.featuresMap.insert(std::make_pair(
+                static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME), Format()));
+        }
     }
 }
 

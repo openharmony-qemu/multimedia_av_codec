@@ -29,6 +29,10 @@ public:
 
     virtual void SetAuxInfoCallback(OnStreamAuxInfoParsed callback) = 0;
     virtual bool IsNonReferenceFrame(const std::shared_ptr<AVBuffer>& inputBuffer) = 0;
+    // Returns true when the whole packet must be dropped (first VCL NAL is not a key frame).
+    virtual bool ShouldDropFrame(const std::shared_ptr<AVBuffer>& inputBuffer) = 0;
+    // False when the loaded analyzer library predates the ShouldDropFrame symbol.
+    virtual bool IsShouldDropSupported() const = 0;
 };
 
 class NaluAnalyzerFactory {

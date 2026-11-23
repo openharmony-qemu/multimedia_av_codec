@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "audio_common_info.h"
@@ -69,8 +70,8 @@ public:
 
 private:
     bool isHasMeta_;
-    bool isEos_;
-    bool isFirstFrame_;
+    std::atomic<bool> isEos_;
+    std::atomic<bool> isFirstFrame_;
     std::atomic<bool> isUsing;
     std::atomic<BufferStatus> status_;
     uint32_t bufferSize_;
@@ -78,8 +79,9 @@ private:
     std::string_view name_;
     std::shared_ptr<Media::AVSharedMemoryBase> buffer_;
     std::shared_ptr<Media::AVSharedMemoryBase> metadata_;
+    mutable std::mutex bufferAttrMutex_;
     AVCodecBufferInfo info_;
-    AVCodecBufferFlag flag_;
+    std::atomic<AVCodecBufferFlag> flag_;
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

@@ -22,6 +22,7 @@
 #include "qos.h"
 // foundation/resourceschedule/resource_schedule_service/ressched/interfaces/innerkits/ressched_client/include
 #include "res_sched_client.h"
+#include "nlohmann/json.hpp"
 #include "hdf_base.h"
 #include "codec_omx_ext.h"
 #include "hcodec_list.h"
@@ -170,6 +171,9 @@ void HCodec::RemoveCaller()
 
 void HCodec::ReportToRss()
 {
+    if (!isEncoder_) {
+        return;
+    }
     std::unordered_map<std::string, std::string> mapPayload;
     for (const auto& [app, vec] : g_callers[isEncoder_]) {
         nlohmann::json js = {
@@ -179,6 +183,7 @@ void HCodec::ReportToRss()
         };
         string pidStr = to_string(app.pid);
         string jsStr = js.dump();
+        HLOGI("%s, %s", pidStr.c_str(), jsStr.c_str());
         mapPayload[pidStr] = jsStr;
     }
     ResourceSchedule::ResSchedClient::GetInstance().ReportData(
@@ -226,12 +231,30 @@ int32_t HCodec::SetOutputSurface(sptr<Surface> surface)
     return DoSyncCall(MsgWhat::SET_OUTPUT_SURFACE, proc);
 }
 
-int32_t HCodec::Start()
+int32_t HCodec::Start(uint32_t *lackSize)
 {
     SCOPED_TRACE();
     FUNC_TRACKER();
-    return DoSyncCall(MsgWhat::START, nullptr,
-        (isSecure_ ? FIVE_SECONDS_IN_MS * 2 : FIVE_SECONDS_IN_MS)); // 2: Secure mode
+    ParamSP reply;
+    int32_t ret = DoSyncCallAndGetReply(MsgWhat::START, nullptr, reply,
+        (isSecure_ ? FIVE_SECONDS_IN_MS * 2 : FIVE_SECONDS_IN_MS));
+    if (ret == AVCS_ERR_NO_MEMORY && reply != nullptr && lackSize != nullptr) {
+        (void)reply->GetValue("lackSize", *lackSize);
+    }
+    return ret;
+}
+ 
+int32_t HCodec::GetInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>>& inputBuffers)
+{
+    ParamSP reply;
+    int32_t ret = DoSyncCallAndGetReply(MsgWhat::GET_INPUT_BUFFERS, nullptr, reply);
+    if (ret != AVCS_ERR_OK) {
+        HLOGE("failed to get input buffers");
+        return ret;
+    }
+    IF_TRUE_RETURN_VAL_WITH_MSG(!reply->GetValue("inputBuffers", inputBuffers),
+        AVCS_ERR_UNKNOWN, "inputBuffers not replied");
+    return AVCS_ERR_OK;
 }
 
 int32_t HCodec::Stop()
@@ -714,6 +737,48 @@ int32_t HCodec::AllocateAvLinearBuffers(OMX_DIRTYPE portIndex)
     }
 }
 
+void HCodec::InitBufferAllocStats(const OMX_PARAM_PORTDEFINITIONTYPE& def)
+{
+    portStats_[def.nPortIndex] = {
+        .requestedCount = def.nBufferCountActual,
+        .allocatedCount = 0,
+        .bufferSize = def.nBufferSize,
+    };
+    HLOGI("pre-init portStats: port=%s, requestedCount=%u, bufferSize=%u",
+        def.nPortIndex == OMX_DirInput ? "input" : "output", def.nBufferCountActual, def.nBufferSize);
+}
+ 
+void HCodec::UpdateBufferAllocSuccStats(OMX_DIRTYPE portIndex, uint32_t actualSize)
+{
+    if (portStats_[portIndex].bufferSize != actualSize) {
+        HLOGI("portStats updated: port=%s, bufferSize %u->%u",
+            portIndex == OMX_DirInput ? "input" : "output", portStats_[portIndex].bufferSize, actualSize);
+        portStats_[portIndex].bufferSize = actualSize;
+    }
+    portStats_[portIndex].allocatedCount++;
+}
+ 
+void HCodec::UpdateBufferAllocFailStats()
+{
+    lackSize_ = 0;
+    for (int i = 0; i < 2; i++) { // 2 is input/output port index
+        auto& ps = portStats_[i];
+        uint32_t rem = (ps.allocatedCount < ps.requestedCount) ? (ps.requestedCount - ps.allocatedCount) : 0;
+        lackSize_ += rem * ps.bufferSize;
+        ps.allocatedCount = 0;
+    }
+    HLOGI("report lackSize=%u bytes (input+output)", lackSize_);
+}
+ 
+void HCodec::ReportBufferAllocStats()
+{
+    // 动态buffer在解码过程中动态申请，这里上报的时机是start结束，所以上报的是根据surfacebuffer预估的值
+    auto& input = portStats_[OMX_DirInput];
+    auto& output = portStats_[OMX_DirOutput];
+    callback_->OnMemoryChanged(input.bufferSize * input.requestedCount + output.bufferSize * output.requestedCount);
+    output.allocatedCount = 0;
+    input.allocatedCount = 0;
+}
 int32_t HCodec::AllocateAvHardwareBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM_PORTDEFINITIONTYPE& def)
 {
     SCOPED_TRACE();
@@ -731,7 +796,8 @@ int32_t HCodec::AllocateAvHardwareBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM
         int32_t ret = compNode_->AllocateBuffer(portIndex, *omxBuffer, *outBuffer);
         if (ret != HDF_SUCCESS) {
             HLOGE("Failed to AllocateBuffer on %s port", (portIndex == OMX_DirInput ? "input" : "output"));
-            return AVCS_ERR_INVALID_VAL;
+            UpdateBufferAllocFailStats();
+            return AVCS_ERR_NO_MEMORY;
         }
         MemoryFlag memFlag = MEMORY_READ_WRITE;
         std::shared_ptr<AVAllocator> avAllocator = AVAllocatorFactory::CreateHardwareAllocator(
@@ -743,8 +809,10 @@ int32_t HCodec::AllocateAvHardwareBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM
         if (avBuffer == nullptr || avBuffer->memory_ == nullptr ||
             avBuffer->memory_->GetCapacity() != static_cast<int32_t>(def.nBufferSize)) {
             HLOGE("CreateAVBuffer failed");
+            UpdateBufferAllocFailStats();
             return AVCS_ERR_NO_MEMORY;
         }
+        UpdateBufferAllocSuccStats(portIndex, def.nBufferSize);
         SetCallerToBuffer(outBuffer->fd, def.format.video.nFrameWidth, def.format.video.nFrameHeight);
         BufferInfo bufInfo((portIndex == OMX_DirInput), BufferOwner::OWNED_BY_US, record_);
         bufInfo.surfaceBuffer  = nullptr;
@@ -773,8 +841,10 @@ int32_t HCodec::AllocateAvSharedBuffers(OMX_DIRTYPE portIndex, const OMX_PARAM_P
         if (avBuffer == nullptr || avBuffer->memory_ == nullptr ||
             avBuffer->memory_->GetCapacity() != static_cast<int32_t>(def.nBufferSize)) {
             HLOGE("CreateAVBuffer failed");
+            UpdateBufferAllocFailStats();
             return AVCS_ERR_NO_MEMORY;
         }
+        UpdateBufferAllocSuccStats(portIndex, def.nBufferSize);
         std::shared_ptr<OmxCodecBuffer> omxBuffer = std::make_shared<OmxCodecBuffer>();
         omxBuffer->size = sizeof(OmxCodecBuffer);
         omxBuffer->version.version.majorVersion = 1;
@@ -818,8 +888,10 @@ int32_t HCodec::AllocateAvSurfaceBuffers(OMX_DIRTYPE portIndex)
                                                                       static_cast<int32_t>(def.nBufferSize));
         if (avBuffer == nullptr || avBuffer->memory_ == nullptr) {
             HLOGE("CreateAVBuffer failed");
+            UpdateBufferAllocFailStats();
             return AVCS_ERR_NO_MEMORY;
         }
+        UpdateBufferAllocSuccStats(portIndex, def.nBufferSize);
         sptr<SurfaceBuffer> surfaceBuffer = avBuffer->memory_->GetSurfaceBuffer();
         IF_TRUE_RETURN_VAL_WITH_MSG(surfaceBuffer == nullptr, AVCS_ERR_INVALID_VAL, "avbuffer has null surfacebuffer");
         shared_ptr<OmxCodecBuffer> omxBuffer = isEncoder_ ?

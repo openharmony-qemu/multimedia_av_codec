@@ -105,12 +105,12 @@ void MediaSyncManager::SetMediaTimeRangeEnd(int64_t endMediaTime, int32_t trackI
 
 void MediaSyncManager::SetInitialVideoFrameRate(double frameRate)
 {
-    videoInitialFrameRate_ = frameRate;
+    videoInitialFrameRate_.store(frameRate, std::memory_order_relaxed);
 }
 
 double MediaSyncManager::GetInitialVideoFrameRate()
 {
-    return videoInitialFrameRate_;
+    return videoInitialFrameRate_.load(std::memory_order_relaxed);
 }
 
 void MediaSyncManager::SetAllSyncShouldWaitNoLock()
@@ -167,9 +167,9 @@ Status MediaSyncManager::Seek(int64_t mediaTime, bool isClosest)
     OHOS::Media::AutoLock lock(clockMutex_);
     FALSE_RETURN_V_NOLOG(minRangeStartOfMediaTime_ != HST_TIME_NONE && maxRangeEndOfMediaTime_ != HST_TIME_NONE,
         Status::ERROR_INVALID_OPERATION);
-    isSeeking_ = true;
+    seekingMediaTime_.store(mediaTime, std::memory_order_release);
+    isSeeking_.store(true, std::memory_order_release);
     MEDIA_LOG_I("isSeeking_ mediaTime: %{public}" PRId64, mediaTime);
-    seekingMediaTime_ = mediaTime;
     alreadySetSyncersShouldWait_ = false; // set already as false
     SetAllSyncShouldWaitNoLock(); // all suppliers should sync preroll again after seek
     ResetTimeAnchorNoLock(); // reset the time anchor
@@ -206,12 +206,12 @@ Status MediaSyncManager::Stop()
     pausedClockTime_ = HST_TIME_NONE;
     playRate_ = 1.0f;
     alreadySetSyncersShouldWait_ = false;
-    isSeeking_ = false;
+    isSeeking_.store(false, std::memory_order_release);
     seekCond_.notify_all();
-    seekingMediaTime_ = HST_TIME_NONE;
+    seekingMediaTime_.store(HST_TIME_NONE, std::memory_order_release);
     minRangeStartOfMediaTime_ = HST_TIME_NONE;
     maxRangeEndOfMediaTime_ = HST_TIME_NONE;
-    lastVideoBufferAbsPts_ = HST_TIME_NONE;
+    lastVideoBufferAbsPts_.store(HST_TIME_NONE, std::memory_order_release);
     
     return Status::OK;
 }
@@ -262,9 +262,9 @@ bool MediaSyncManager::UpdateTimeAnchor(int64_t clockTime, int64_t delayTime, IM
         SimpleUpdateTimeAnchor(clockTime, iMediaTime.mediaTime);
         MEDIA_LOG_D("update time anchor to priority " PUBLIC_LOG_D32 ", mediaTime " PUBLIC_LOG_D64 ", clockTime "
             PUBLIC_LOG_D64, currentSyncerPriority_, currentAnchorMediaTime_, currentAnchorClockTime_);
-        if (isSeeking_) {
+        if (isSeeking_.load(std::memory_order_acquire)) {
             MEDIA_LOG_I_SHORT("leaving seeking_");
-            isSeeking_ = false;
+            isSeeking_.store(false, std::memory_order_release);
             seekCond_.notify_all();
             UpdateFirstPtsAfterSeek(iMediaTime.mediaTime);
         }
@@ -289,10 +289,11 @@ void MediaSyncManager::SetLastVideoBufferPts(int64_t bufferPts)
 
 bool MediaSyncManager::CheckSeekingMediaTime(int64_t& mediaTime)
 {
-    FALSE_RETURN_V_NOLOG(isSeeking_, true);
+    FALSE_RETURN_V_NOLOG(isSeeking_.load(std::memory_order_acquire), true);
     // no need to bound media progress during seek
-    MEDIA_LOG_D_SHORT("GetMediaTimeNow seekingMediaTime_: %{public}" PRId64, seekingMediaTime_);
-    mediaTime = seekingMediaTime_;
+    MEDIA_LOG_D_SHORT("GetMediaTimeNow seekingMediaTime_: %{public}" PRId64,
+        seekingMediaTime_.load(std::memory_order_acquire));
+    mediaTime = seekingMediaTime_.load(std::memory_order_acquire);
     return false;
 }
 
@@ -329,6 +330,10 @@ int64_t MediaSyncManager::GetMaxMediaProgress()
         currentAnchorMediaTime_ + lastAudioBufferDuration_);
     FALSE_RETURN_V_NOLOG(currentSyncerPriority_ != IMediaSynchronizer::VIDEO_SINK,
         lastVideoBufferPts_);
+    // When no syncer has priority (NONE), e.g. after audio yields via ReportEos,
+    // return INT64_MAX so BoundMediaProgress does not cap video progress to the
+    // stale anchor. Video will re-establish the clock via UpdateTimeAnchor.
+    FALSE_RETURN_V_NOLOG(currentSyncerPriority_ != IMediaSynchronizer::NONE, INT64_MAX);
     return std::max(currentAnchorMediaTime_, lastReportMediaTime_.load());
 }
 
@@ -431,30 +436,30 @@ void MediaSyncManager::ReportPrerolled(IMediaSynchronizer* supplier)
 
 int64_t MediaSyncManager::GetSeekTime()
 {
-    return seekingMediaTime_;
+    return seekingMediaTime_.load(std::memory_order_acquire);
 }
 
 bool MediaSyncManager::InSeeking()
 {
-    return isSeeking_;
+    return isSeeking_.load(std::memory_order_acquire);
 }
 
 void MediaSyncManager::SetMediaStartPts(int64_t startPts)
 {
-    bool isStartPtsValid = startPts_ == HST_TIME_NONE || startPts < startPts_;
-    if (isStartPtsValid) {
-        startPts_ = startPts;
+    int64_t expected = startPts_.load(std::memory_order_relaxed);
+    if (expected == HST_TIME_NONE || startPts < expected) {
+        startPts_.store(startPts, std::memory_order_relaxed);
     }
 }
 
 void MediaSyncManager::ResetMediaStartPts()
 {
-    startPts_ = HST_TIME_NONE;
+    startPts_.store(HST_TIME_NONE, std::memory_order_relaxed);
 }
 
 int64_t MediaSyncManager::GetMediaStartPts()
 {
-    return startPts_;
+    return startPts_.load(std::memory_order_relaxed);
 }
 
 void MediaSyncManager::ReportEos(IMediaSynchronizer* supplier)
@@ -470,22 +475,23 @@ void MediaSyncManager::ReportEos(IMediaSynchronizer* supplier)
 void MediaSyncManager::ReportStreamEos()
 {
     OHOS::Media::AutoLock lock(clockMutex_);
-    FALSE_RETURN_NOLOG(isSeeking_);
+    FALSE_RETURN_NOLOG(isSeeking_.load(std::memory_order_acquire));
     MEDIA_LOG_I_SHORT("reportEos leaving seeking_");
-    isSeeking_ = false;
+    isSeeking_.store(false, std::memory_order_release);
     seekCond_.notify_all();
 }
 
 void MediaSyncManager::SetLastVideoBufferAbsPts(int64_t lastVideoBufferAbsPts)
 {
     MEDIA_LOG_DD("SetLastVideoBufferAbsPts " PUBLIC_LOG_D64, lastVideoBufferAbsPts);
-    lastVideoBufferAbsPts_ = lastVideoBufferAbsPts;
+    lastVideoBufferAbsPts_.store(lastVideoBufferAbsPts, std::memory_order_release);
 }
  
 int64_t MediaSyncManager::GetLastVideoBufferAbsPts() const
 {
-    MEDIA_LOG_DD("GetLastVideoBufferAbsPts" PUBLIC_LOG_D64, lastVideoBufferAbsPts_);
-    return lastVideoBufferAbsPts_;
+    MEDIA_LOG_DD("GetLastVideoBufferAbsPts" PUBLIC_LOG_D64,
+        lastVideoBufferAbsPts_.load(std::memory_order_acquire));
+    return lastVideoBufferAbsPts_.load(std::memory_order_acquire);
 }
 } // namespace Pipeline
 } // namespace Media

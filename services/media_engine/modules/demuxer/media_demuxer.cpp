@@ -51,12 +51,14 @@
 #include "avcodec_log.h"
 #include "scoped_timer.h"
 #include "param_wrapper.h"
+#include "track_selection_filter_util.h"
 #include "parameters.h"
 #include "scope_guard.h"
 #include "syspara/parameters.h"
 #include "avcodec_info.h"
 #include "interstitial_controller.h"
 #include "interstitial_scheduler.h"
+#include "osal/task/thread.h"
 
 namespace {
 const std::string DUMP_PARAM = "a";
@@ -67,11 +69,11 @@ const char DEMUXER_PLUGIN_NAME_DELIMITER = ',';
 static constexpr char PERFORMANCE_STATS[] = "PERFORMANCE";
 static constexpr int32_t INVALID_STREAM_OR_TRACK_ID = -1;
 static constexpr int32_t SKIP_NEXT_OPEN_GOP_CNT = 2;
-constexpr uint32_t THREAD_PRIORITY_41 = 7;
 constexpr uint32_t MAX_VIDEO_LEAD_TIME_ON_MUTE_US = 10000000; // Maximum video frame advance time during video mute
 constexpr int64_t MAX_SUBTITLE_LEAD_TIME = 1000000;
 constexpr uint32_t SAMPLE_QUEUE_ADD_SIZE_ON_MUTE = 20; // When samplequeue is full on mute, samplequeue size add 20
 constexpr int64_t INTERSTITIAL_CHECK_INTERVAL_MS = 200;
+constexpr int64_t PTS_MISSING_MARKER = INT64_MIN;
 std::map<OHOS::Media::TrackType, OHOS::Media::Plugins::StreamType> TRACK_TO_STREAM_MAP = {
     {OHOS::Media::TrackType::TRACK_VIDEO, OHOS::Media::Plugins::StreamType::VIDEO},
     {OHOS::Media::TrackType::TRACK_AUDIO, OHOS::Media::Plugins::StreamType::AUDIO},
@@ -180,8 +182,6 @@ std::unordered_set<FileType> ptsManagedFileTypes = {
 struct MediaDemuxer::FilteredStreamMap {
     std::map<StreamType, std::vector<StreamInfo>> map;
 };
-
-using StreamFilterPredicate = std::function<bool(StreamInfo)>;
 
 class MediaDemuxer::AVBufferQueueProducerListener : public IRemoteStub<IProducerListener> {
 public:
@@ -349,7 +349,13 @@ Status MediaDemuxer::StartReferenceParser(int64_t startTimeMs, bool isForward)
         FALSE_RETURN_V_MSG(source_->GetSeekable() == Plugins::Seekable::SEEKABLE,
             Status::ERROR_INVALID_OPERATION, "Unsupport online video");
         parserRefInfoTask_ = std::make_unique<Task>("ParserRefInfo", playerId_);
-        parserRefInfoTask_->RegisterJob([this] { return ParserRefInfo(); });
+        parserRefInfoTask_->RegisterJob([demuxerWptr = weak_from_this()] {
+            auto demuxer = demuxerWptr.lock();
+            if (demuxer == nullptr) {
+                return static_cast<int64_t>(0);
+            }
+            return demuxer->ParserRefInfo();
+        });
         ReportSceneCodeForDemuxer(SceneCode::AV_META_SCENE_PARSE_REF_FOR_DRAGGING_PLAY);
         parserRefInfoTask_->Start();
     }
@@ -636,6 +642,11 @@ void MediaDemuxer::SetDumpInfo(bool isDump, uint64_t instanceId)
     isDump_ = isDump;
 }
 
+void MediaDemuxer::SetDisableMedia(OHOS::Media::MediaType disableMedia)
+{
+    disableMedia_ = disableMedia;
+}
+
 bool MediaDemuxer::GetDuration(int64_t& durationMs)
 {
     AutoLock lock(mapMutex_);
@@ -903,7 +914,13 @@ Status MediaDemuxer::AddDemuxerCopyTask(int32_t trackId, TaskType type)
 
     taskMap_[trackId] = std::move(task);
     UpdateThreadPriority(trackId);
-    taskMap_[trackId]->RegisterJob([this, trackId] { return ReadLoop(trackId); });
+    taskMap_[trackId]->RegisterJob([demuxerWptr = weak_from_this(), trackId] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return static_cast<int64_t>(0);
+        }
+        return demuxer->ReadLoop(trackId);
+    });
 
     // To wake up DEMUXER TRACK WORKING TASK immediately on input buffer available.
     std::unique_ptr<Task> notifyTask =
@@ -924,20 +941,10 @@ Status MediaDemuxer::AddDemuxerCopyTask(int32_t trackId, TaskType type)
 
 void MediaDemuxer::UpdateThreadPriority(int32_t trackId)
 {
-#ifdef SUPPORT_START_STOP_ON_DEMAND
-    taskMap_[trackId]->UpdateThreadPriority(THREAD_PRIORITY_41, "media_service");
+    taskMap_[trackId]->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
     if (GetEnableSampleQueueFlag()) {
-        sampleConsumerTaskMap_[trackId]->UpdateThreadPriority(THREAD_PRIORITY_41, "media_service");
+        sampleConsumerTaskMap_[trackId]->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
     }
-#else
-    if (!HasVideo() && trackId == audioTrackId_) {
-        taskMap_[trackId]->UpdateThreadPriority(THREAD_PRIORITY_41, "media_service");
-        if (GetEnableSampleQueueFlag()) {
-            sampleConsumerTaskMap_[trackId]->UpdateThreadPriority(THREAD_PRIORITY_41, "media_service");
-        }
-        MEDIA_LOG_I("Update thread priority for audio-only source");
-    }
-#endif
 }
 
 Status MediaDemuxer::AddDemuxerCopyTaskByTrack(int32_t trackId, DemuxerTrackType type)
@@ -948,7 +955,13 @@ Status MediaDemuxer::AddDemuxerCopyTaskByTrack(int32_t trackId, DemuxerTrackType
     FALSE_RETURN_V_MSG_W(task != nullptr, Status::ERROR_NULL_POINTER,
         "Create task failed, track:" PUBLIC_LOG_D32 ",DemuxerTrackType:" PUBLIC_LOG_D32, trackId, trackType);
     taskMap_[trackId] = std::move(task);
-    taskMap_[trackId]->RegisterJob([this, trackId] { return ReadLoop(trackId); });
+    taskMap_[trackId]->RegisterJob([demuxerWptr = weak_from_this(), trackId] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return static_cast<int64_t>(0);
+        }
+        return demuxer->ReadLoop(trackId);
+    });
 
     std::string sampleConsumerTaskName = "SampleConsumer" + TRACK_SUFFIX_MAP.at(type);
     auto sampleConsumerTask = std::make_unique<Task>(sampleConsumerTaskName, playerId_, TaskType::DECODER);
@@ -956,23 +969,17 @@ Status MediaDemuxer::AddDemuxerCopyTaskByTrack(int32_t trackId, DemuxerTrackType
         "Create sampleConsumerTask failed, track:" PUBLIC_LOG_D32 ",DemuxerTrackType:" PUBLIC_LOG_D32,
         trackId, trackType);
     sampleConsumerTaskMap_[trackId] = std::move(sampleConsumerTask);
-    sampleConsumerTaskMap_[trackId]->RegisterJob([this, trackId] { return SampleConsumerLoop(trackId); });
+    sampleConsumerTaskMap_[trackId]->RegisterJob([demuxerWptr = weak_from_this(), trackId] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return static_cast<int64_t>(0);
+        }
+        return demuxer->SampleConsumerLoop(trackId);
+    });
     UpdateThreadPriority(trackId);
-    if (notifySampleConsumeTask_ == nullptr) {
-        notifySampleConsumeTask_
-            = std::make_unique<Task>("SAM_CON", playerId_, TaskType::DECODER, TaskPriority::HIGH, false);
-        FALSE_RETURN_V_MSG_W(notifySampleConsumeTask_ != nullptr, Status::ERROR_NULL_POINTER,
-            "Create notifyConsume task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
-            trackId, trackType);
-    }
-
-    if (notifySampleProduceTask_ == nullptr) {
-        notifySampleProduceTask_
-            = std::make_unique<Task>("SAM_PRO", playerId_, TaskType::DEMUXER, TaskPriority::HIGH, false);
-        FALSE_RETURN_V_MSG_W(notifySampleProduceTask_ != nullptr, Status::ERROR_NULL_POINTER,
-            "Create notifyProduce task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
-            trackId, trackType);
-    }
+    Status initRet = InitNotifySampleTasks(trackId, trackType);
+    FALSE_RETURN_V_MSG_W(initRet == Status::OK, initRet,
+        "Init notify sample tasks failed, track:" PUBLIC_LOG_D32, trackId);
 
     // To wake up DEMUXER TRACK WORKING TASK immediately on input buffer available.
     std::unique_ptr<Task> notifyTask =
@@ -1010,8 +1017,29 @@ void MediaDemuxer::AddHandleFlvSelectBitrateTask()
         "Create handleFlvSelectBitrateTask_ failed, type:" PUBLIC_LOG_D32, type);
 }
 
+Status MediaDemuxer::InitNotifySampleTasks(int32_t trackId, int32_t trackType)
+{
+    if (notifySampleConsumeTask_ == nullptr) {
+        notifySampleConsumeTask_
+            = std::make_unique<Task>("SAM_CON", playerId_, TaskType::DECODER, TaskPriority::HIGH, false);
+        FALSE_RETURN_V_MSG_W(notifySampleConsumeTask_ != nullptr, Status::ERROR_NULL_POINTER,
+            "Create notifyConsume task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
+            trackId, trackType);
+    }
+    if (notifySampleProduceTask_ == nullptr) {
+        notifySampleProduceTask_
+            = std::make_unique<Task>("SAM_PRO", playerId_, TaskType::DEMUXER, TaskPriority::HIGH, false);
+        FALSE_RETURN_V_MSG_W(notifySampleProduceTask_ != nullptr, Status::ERROR_NULL_POINTER,
+            "Create notifyProduce task failed, track:" PUBLIC_LOG_D32 ", TrackType:" PUBLIC_LOG_D32,
+            trackId, trackType);
+    }
+    return Status::OK;
+}
+
 Status MediaDemuxer::InnerPrepare()
 {
+    startupFirstFramePending_ = isPlayerMode_ || isTranscoderMode_;
+    MEDIA_LOG_I("Startup begin, prepare demuxer");
     Plugins::MediaInfo mediaInfo;
     demuxerPluginManager_->SetPlayerMode(isPlayerMode_);
     if (isPlayerMode_ || isTranscoderMode_ || isMetadataMode_) {
@@ -1147,37 +1175,8 @@ bool MediaDemuxer::IsWatchDevice()
 
 bool MediaDemuxer::BoostThreadPriorityIfNeeded()
 {
-    if (bundleName_ == "bootanimation") {
-        MEDIA_LOG_I("boosting read thread priority for animation");
-        return BoostReadThreadPriority() == Status::OK;
-    }
-
-#ifdef SUPPORT_START_STOP_ON_DEMAND
-        MEDIA_LOG_I("Watch device, boosting read thread priority");
-        Status boostWatchRet = BoostReadThreadPriority();
-        if (boostWatchRet != Status::OK) {
-            MEDIA_LOG_W("Failed to boost read thread priority, ret: %{public}d",
-                static_cast<int32_t>(boostWatchRet));
-            return false;
-        } else {
-            MEDIA_LOG_I("Successfully boosted read thread priority for watch");
-            return true;
-        }
-#endif
-
-        if (!HasVideo() && HasAudio()) {
-        MEDIA_LOG_I("Audio only, boosting read thread priority");
-        Status boostAudioRet = BoostReadThreadPriority();
-        if (boostAudioRet != Status::OK) {
-            MEDIA_LOG_W("Failed to boost read thread priority for audio, ret: %{public}d",
-                static_cast<int32_t>(boostAudioRet));
-            return false;
-        } else {
-            MEDIA_LOG_I("Successfully boosted read thread priority for audio");
-            return true;
-        }
-    }
-    return false;
+    MEDIA_LOG_I("boosting read thread priority");
+    return BoostReadThreadPriority() == Status::OK;
 }
 
 Status MediaDemuxer::SetDataSource(const std::shared_ptr<MediaSource> &source)
@@ -1375,10 +1374,19 @@ Status MediaDemuxer::SetOutputBufferQueue(int32_t trackId, const sptr<AVBufferQu
         static_cast<size_t>(trackId) < mediaMetaData_.trackMetas.size(),
         Status::ERROR_INVALID_PARAMETER, "Invalid track");
     MEDIA_LOG_I("Set bufferQueue for track " PUBLIC_LOG_D32, trackId);
-    FALSE_RETURN_V_MSG_E(isThreadExit_, Status::ERROR_WRONG_STATE, "Process is running");
     FALSE_RETURN_V_MSG_E(producer != nullptr, Status::ERROR_INVALID_PARAMETER, "BufferQueue is nullptr");
-    if (bufferQueueMap_.find(trackId) != bufferQueueMap_.end()) {
-        MEDIA_LOG_W("Has been set already");
+    bool isReplace = bufferQueueMap_.find(trackId) != bufferQueueMap_.end();
+    if (isReplace) {
+        // Audio pipeline rebuild case: the old audio task has already been stopped by DoSelectTrack,
+        // so it is safe to replace the stale bufferQueue with the new one even if isThreadExit_ is false.
+        MEDIA_LOG_I("Replace existing bufferQueue for track " PUBLIC_LOG_D32, trackId);
+        bufferQueueMap_.erase(trackId);
+        bufferMap_.erase(trackId);
+        if (GetEnableSampleQueueFlag() && sampleQueueMap_.find(trackId) != sampleQueueMap_.end()) {
+            sampleQueueMap_.erase(trackId);
+        }
+    } else {
+        FALSE_RETURN_V_MSG_E(isThreadExit_, Status::ERROR_WRONG_STATE, "Process is running");
     }
     if (IsSubtitleTrackId(trackId)) {
         subtitleTrackId_ = trackId;
@@ -1508,6 +1516,7 @@ Status MediaDemuxer::StartTaskWithSampleQueue(int32_t trackId)
     auto iterTrack = TRACK_MAP.find(trackType);
     FALSE_RETURN_V_MSG_E(iterTrack != TRACK_MAP.end(), Status::ERROR_INVALID_PARAMETER,
         "invalid trackId: " PUBLIC_LOG_D32, trackId);
+    AutoLock lock(mapMutex_);
     if (taskMap_.find(trackId) == taskMap_.end() ||
         sampleConsumerTaskMap_.find(trackId) == sampleConsumerTaskMap_.end()) {
         ret = AddDemuxerCopyTaskByTrack(trackId, iterTrack->second);
@@ -1993,6 +2002,8 @@ Status MediaDemuxer::HandleRebootPlugin(int32_t trackId, bool& isRebooted)
         Plugins::MediaInfo mediaInfo = demuxerPluginManager_->GetMediaInfo();
         InitMediaMetaData(mediaInfo); // update mediaMetaData_
         ret = InnerSelectTrack(trackId);
+        MEDIA_LOG_I("Hls RebootPlugin finished, trackId: " PUBLIC_LOG_D32 ", streamId: " PUBLIC_LOG_D32,
+            trackId, streamID);
     }
     return ret;
 }
@@ -2070,9 +2081,10 @@ void MediaDemuxer::HandleSeekToTime(int64_t seekTime)
     FALSE_RETURN_NOLOG(demuxerPluginManager_ != nullptr && demuxerPluginManager_->IsDash());
     PushCodecCheckBuffer(audioTrackId_);
     FALSE_RETURN(hiplayerCallback_ != nullptr);
-    FALSE_RETURN_NOLOG(IsValidTrackId(videoTrackId_) &&
-        static_cast<size_t>(videoTrackId_) < mediaMetaData_.trackMetas.size());
-    auto meta = mediaMetaData_.trackMetas[videoTrackId_];
+
+    int32_t videoTrackId = demuxerPluginManager_->GetTmpTrackIdByTrackId(videoTrackId_);
+    FALSE_RETURN(IsValidTrackId(videoTrackId) && static_cast<size_t>(videoTrackId) < mediaMetaData_.trackMetas.size());
+    auto meta = mediaMetaData_.trackMetas[videoTrackId];
     FALSE_RETURN(meta != nullptr);
     bool isCodecChanged = false;
     hiplayerCallback_->HandleVideoCodecChange(std::make_shared<Meta>(*meta), isCodecChanged, false);
@@ -2104,6 +2116,7 @@ Status MediaDemuxer::SeekTo(int64_t seekTime, Plugins::SeekMode mode, int64_t& r
     FALSE_RETURN_V_MSG_E(seekTime <= (INT64_MAX / US_TO_MS),
                          Status::ERROR_INVALID_DATA, "Millisecond is too large");
     MediaAVCodec::AVCODEC_SYNC_TRACE;
+    MarkSeekBegin(seekTime, mode);
     ProcessHistoryOnSeek();
     Status ret;
     isSeekError_.store(false);
@@ -2167,6 +2180,7 @@ void MediaDemuxer::ResetAfterSeek(Status ret)
 Status MediaDemuxer::SeekToStart(int64_t seekTime, Plugins::SeekMode mode, int64_t& realSeekTime)
 {
     MediaAVCodec::AVCODEC_SYNC_TRACE;
+    MarkSeekBegin(seekTime, mode);
     Status ret;
     isSeekError_.store(false);
     lastAudioPts_ = seekTime * US_TO_MS;
@@ -2220,6 +2234,7 @@ Status MediaDemuxer::SeekToKeyFrame(int64_t seekTime, Plugins::SeekMode mode,
     int64_t& realSeekTime, DemuxerCallerType callerType)
 {
     MediaAVCodec::AVCODEC_SYNC_TRACE;
+    MarkSeekBegin(seekTime, mode);
     Status ret;
     isSeekError_.store(false);
     lastAudioPts_ = seekTime * US_TO_MS;
@@ -3125,6 +3140,12 @@ Status MediaDemuxer::Stop()
     MediaAVCodec::AVCodecTrace trace("MediaDemuxer::Stop");
     ClearMediaChangeHistory();
     FALSE_RETURN_V_MSG_E(!isThreadExit_, Status::OK, "Thread exit");
+    isInClosestSeekWindow_.store(false);
+    closestSeekTargetPts_.store(Plugins::HST_TIME_NONE);
+    closestSeekStartTimeMs_.store(0);
+    if (sampleQueueController_ != nullptr) {
+        sampleQueueController_->SetFastConsumeMode(false);
+    }
     if (useBufferQueue_) {
         FALSE_RETURN_V_MSG_E(!isStopped_, Status::OK, "Process has been stopped already, ignore");
         {
@@ -3453,7 +3474,7 @@ bool MediaDemuxer::SelectTrackChangeStream(int32_t trackId)
             static_cast<int32_t>(type), trackId, newTrackId);
         if (type == TrackType::TRACK_AUDIO) {
             audioTrackId_ = newTrackId;
-            eventReceiver_->OnEvent({"media_demuxer", EventType::EVENT_AUDIO_TRACK_CHANGE, newTrackId});
+            eventReceiver_->OnEvent({"media_demuxer", EventType::EVENT_AUDIO_TRACK_CHANGE_REPORT, newTrackId});
             shouldCheckAudioFramePts_ = true;
         } else if (type == TrackType::TRACK_VIDEO) {
             videoTrackId_ = newTrackId;
@@ -3463,6 +3484,7 @@ bool MediaDemuxer::SelectTrackChangeStream(int32_t trackId)
             eventReceiver_->OnEvent({"media_demuxer", EventType::EVENT_SUBTITLE_TRACK_CHANGE, newTrackId});
             shouldCheckSubtitleFramePts_ = true;
         }
+        PushCodecCheckBuffer(newTrackId, true);
 
         {
             std::lock_guard<std::mutex> lock(isSelectTrackMutex_);
@@ -3518,7 +3540,7 @@ bool MediaDemuxer::SelectBitRateChangeStream(int32_t trackId)
         PushCodecCheckBuffer(videoTrackId_);
         InnerSelectTrack(videoTrackId_);
         if (IsValidTrackId(audioTrackId_)) {
-            PushCodecCheckBuffer(audioTrackId_);
+            PushCodecCheckBuffer(audioTrackId_, true);
             InnerSelectTrack(audioTrackId_);
         }
         MEDIA_LOG_I("Out");
@@ -3530,6 +3552,11 @@ bool MediaDemuxer::SelectBitRateChangeStream(int32_t trackId)
 void MediaDemuxer::SetCodecList(const std::shared_ptr<MediaAVCodec::AVCodecList> &codecList)
 {
     codecList_ = codecList;
+}
+
+void MediaDemuxer::SetCodecListCreator(CodecListCreator creator)
+{
+    codecListCreator_ = creator;
 }
 
 bool CheckStreamCodec(const std::string &codecs, StreamType type, std::shared_ptr<MediaAVCodec::AVCodecList> codecList)
@@ -4226,6 +4253,7 @@ Status MediaDemuxer::InnerReadSample(int32_t trackId, std::shared_ptr<AVBuffer> 
 
     int64_t threshold = trackId == audioTrackId_ ? READSAMPLE_AUIDO_WARNING_MS : READSAMPLE_WARNING_MS;
     Status ret = Status::OK;
+    CacheAndInvalidateVideoSample(trackId, sample);
     {
         ScopedTimer timer("ReadSample", threshold);
         ret = ReadSampleWithPerfRecord(pluginTemp, innerTrackID, sample, isAVDemuxer);
@@ -4236,7 +4264,11 @@ Status MediaDemuxer::InnerReadSample(int32_t trackId, std::shared_ptr<AVBuffer> 
     } else if (ret != Status::OK) {
         MEDIA_LOG_I("Read error for track " PUBLIC_LOG_D32 ", ret: " PUBLIC_LOG_D32,
             trackId, (int32_t)(ret));
+    } else {
+        CorrectVideoPtsIfMissing(trackId, sample);
+        ReportFirstVideoFrameIfPending(trackId, sample != nullptr ? sample->pts_ : HST_TIME_NONE);
     }
+    RestoreSamplePtsDtsIfInvalid(trackId, sample);
     MEDIA_LOG_D("InnerReadSample Out, track " PUBLIC_LOG_D32, trackId);
 
     if (sample != nullptr && sample->meta_ != nullptr && mediaChangeSeqNum_.load() > 0) {
@@ -5197,6 +5229,18 @@ int32_t MediaDemuxer::GetCurrentAudioTrackId()
     return audioTrackId_;
 }
 
+void MediaDemuxer::UpdateAudioTrack(int32_t trackId)
+{
+    FALSE_RETURN_NOLOG(trackId != audioTrackId_);
+    MEDIA_LOG_I("UpdateAudioTrackId from " PUBLIC_LOG_D32 " to " PUBLIC_LOG_D32, audioTrackId_, trackId);
+    taskMap_.erase(audioTrackId_);
+    sampleConsumerTaskMap_.erase(audioTrackId_);
+    audioTrackId_ = trackId;
+
+    FALSE_RETURN_NOLOG(trackId != TRACK_ID_INVALID);
+    InitAudioTrack();
+}
+
 void MediaDemuxer::SetIsEnableReselectVideoTrack(bool isEnable)
 {
     isEnableReselectVideoTrack_  = isEnable;
@@ -5308,7 +5352,9 @@ int64_t MediaDemuxer::SampleConsumerLoop(int32_t trackId)
         RETRY_DELAY_TIME_US, "SampleQueueMap " PUBLIC_LOG_D32 " is nullptr", trackId);
 
     auto& sampleQueue = sampleQueueMap_[trackId];
+    FALSE_RETURN_V_MSG_E(sampleQueue != nullptr, RETRY_DELAY_TIME_US, "sampleQueue is nullptr");
     auto& bufferQueue = bufferQueueMap_[trackId];
+    FALSE_RETURN_V_MSG_E(bufferQueue != nullptr, RETRY_DELAY_TIME_US, "bufferQueue is nullptr");
     Status status = Status::OK;
 
     do {
@@ -5598,9 +5644,13 @@ Status MediaDemuxer::SelectBitrateForNonSQ(int64_t startPts, uint32_t bitRate)
         "isFlvLiveSelectingBitRate, ignore this request");
     isFlvLiveSelectingBitRate_.store(true);
     PauseAllTask();
-    handleFlvSelectBitrateTask_->SubmitJobOnce([this, startPts, bitRate] {
-        HandleSelectBitrateForFlvLive(startPts, bitRate);
-        isFlvLiveSelectingBitRate_.store(false);
+    handleFlvSelectBitrateTask_->SubmitJobOnce([demuxerWptr = weak_from_this(), startPts, bitRate] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return;
+        }
+        demuxer->HandleSelectBitrateForFlvLive(startPts, bitRate);
+        demuxer->isFlvLiveSelectingBitRate_.store(false);
     });
     ResumeAllTask();
     return Status::OK;
@@ -5612,8 +5662,12 @@ Status MediaDemuxer::OnSelectBitrateOk(int64_t startPts, uint32_t bitRate)
     MEDIA_LOG_I("OnSelectBitrateOk startPts=" PUBLIC_LOG_D64 " bitRate=" PUBLIC_LOG_U32, startPts, bitRate);
     FALSE_RETURN_V_MSG_E(handleFlvSelectBitrateTask_ != nullptr, Status::ERROR_NULL_POINTER,
         "handleFlvSelectBitrateTask_ is nullptr");
-    handleFlvSelectBitrateTask_->SubmitJobOnce([this, startPts, bitRate] {
-        HandleSelectBitrateForFlvLive(startPts, bitRate);
+    handleFlvSelectBitrateTask_->SubmitJobOnce([demuxerWptr = weak_from_this(), startPts, bitRate] {
+        auto demuxer = demuxerWptr.lock();
+        if (demuxer == nullptr) {
+            return;
+        }
+        demuxer->HandleSelectBitrateForFlvLive(startPts, bitRate);
     });
     return Status::OK;
 }
@@ -6110,174 +6164,6 @@ Status MediaDemuxer::SetPlayStrategy(const std::shared_ptr<PlayStrategy> playStr
     return Status::OK;
 }
 
-static bool MatchPreferredMimeTypes(const std::vector<std::string> &preferredMimeTypes,
-    const StreamInfo &streamInfo)
-{
-    // Match by explicit mimeType first; if empty, fall back to comparing codec prefix
-    // (e.g. "avc1.64001f" should match preferred "avc1" or "avc1.64001f").
-    if (!streamInfo.mimeType.empty() &&
-        std::find(preferredMimeTypes.begin(), preferredMimeTypes.end(), streamInfo.mimeType) !=
-        preferredMimeTypes.end()) {
-        return true;
-    }
-    if (streamInfo.originCodecs.empty()) {
-        return false;
-    }
-
-    const auto &codecs = streamInfo.originCodecs;
-    for (const auto &mimeType : preferredMimeTypes) {
-        if (mimeType.empty() || codecs.size() < mimeType.size()) {
-            continue;
-        }
-
-        const size_t mimeTypeDotPos = mimeType.find('.');
-        if (mimeTypeDotPos == std::string::npos) {
-            if (codecs.compare(0, mimeType.size(), mimeType, 0, mimeType.size()) == 0 &&
-                (codecs.size() == mimeType.size() || codecs[mimeType.size()] == '.')) {
-                return true;
-            }
-            continue;
-        }
-
-        size_t codecsDotPos = codecs.find('.');
-        if (codecsDotPos == std::string::npos) {
-            codecsDotPos = codecs.size();
-        }
-        if (codecsDotPos != mimeTypeDotPos) {
-            continue;
-        }
-
-        if (codecs.compare(0, mimeType.size(), mimeType, 0, mimeType.size()) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void GetVideoFilterPredicatesExt(const TrackSelectionFilter &filter, std::vector<StreamFilterPredicate> &predicates)
-{
-    if (filter.minVideoFrameRate > 0) {
-        predicates.emplace_back(
-            [minFrameRate = filter.minVideoFrameRate](StreamInfo streamInfo) {
-                return streamInfo.frameRate != 0 && streamInfo.frameRate >= static_cast<uint32_t>(minFrameRate);
-            }
-        );
-    }
-    if (filter.maxVideoResolution.first > 0 && filter.maxVideoResolution.second > 0) {
-        predicates.emplace_back(
-            [filter = filter](StreamInfo streamInfo) {
-                return streamInfo.GetResolution() != 0 && filter.GetMaxVideoResolution() >= streamInfo.GetResolution();
-            }
-        );
-    }
-    if (filter.minVideoResolution.first > 0 && filter.minVideoResolution.second > 0) {
-        predicates.emplace_back(
-            [filter = filter](StreamInfo streamInfo) {
-                return streamInfo.GetResolution() != 0 && filter.GetMinVideoResolution() <= streamInfo.GetResolution();
-            }
-        );
-    }
-    if (!filter.preferredVideoMimeTypes.empty()) {
-        predicates.emplace_back(
-            [preferredMimeTypes = filter.preferredVideoMimeTypes](StreamInfo streamInfo) {
-                return MatchPreferredMimeTypes(preferredMimeTypes, streamInfo);
-            }
-        );
-    }
-}
-
-std::vector<StreamFilterPredicate> GetVideoFilterPredicates(const TrackSelectionFilter &filter)
-{
-    std::vector<StreamFilterPredicate> predicates;
-    if (filter.maxVideoBitrate > 0) {
-        predicates.emplace_back(
-            [maxBitrate = filter.maxVideoBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate <= static_cast<uint32_t>(maxBitrate);
-            }
-        );
-    }
-    if (filter.minVideoBitrate > 0) {
-        predicates.emplace_back(
-            [minBitrate = filter.minVideoBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate >= static_cast<uint32_t>(minBitrate);
-            }
-        );
-    }
-    if (filter.maxVideoFrameRate > 0) {
-        predicates.emplace_back(
-            [maxFrameRate = filter.maxVideoFrameRate](const StreamInfo &streamInfo) {
-                return streamInfo.frameRate != 0 && streamInfo.frameRate <= static_cast<uint32_t>(maxFrameRate);
-            }
-        );
-    }
-    GetVideoFilterPredicatesExt(filter, predicates);
-    MEDIA_LOG_I("GetVideoFilterPredicates predicates size: " PUBLIC_LOG_ZU, predicates.size());
-    return predicates;
-}
-
-void GetAudioFilterPredicatesExt(const TrackSelectionFilter &filter, std::vector<StreamFilterPredicate> &predicates)
-{
-    if (!filter.preferredAudioMimeTypes.empty()) {
-        predicates.emplace_back(
-            [preferredMimeTypes = filter.preferredAudioMimeTypes](const StreamInfo &streamInfo) {
-                return MatchPreferredMimeTypes(preferredMimeTypes, streamInfo);
-            }
-        );
-    }
-    if (!filter.preferredAudioLanguages.empty()) {
-        predicates.emplace_back(
-            [preferredLanguages = filter.preferredAudioLanguages](const StreamInfo &streamInfo) {
-                return !streamInfo.lang.empty() && std::find(preferredLanguages.begin(), preferredLanguages.end(),
-                    streamInfo.lang) != preferredLanguages.end();
-            }
-        );
-    }
-}
-
-std::vector<StreamFilterPredicate> GetAudioFilterPredicates(const TrackSelectionFilter &filter)
-{
-    std::vector<StreamFilterPredicate> predicates;
-    if (filter.maxAudioBitrate > 0) {
-        predicates.emplace_back(
-            [maxBitrate = filter.maxAudioBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate <= static_cast<uint32_t>(maxBitrate);
-            }
-        );
-    }
-    if (filter.minAudioBitrate > 0) {
-        predicates.emplace_back(
-            [minBitrate = filter.minAudioBitrate](const StreamInfo &streamInfo) {
-                return streamInfo.bitRate != 0 && streamInfo.bitRate >= static_cast<uint32_t>(minBitrate);
-            }
-        );
-    }
-    if (filter.maxAudioChannels > 0) {
-        predicates.emplace_back(
-            [maxChannels = filter.maxAudioChannels](const StreamInfo &streamInfo) {
-                return streamInfo.channels != 0 && streamInfo.channels <= static_cast<uint32_t>(maxChannels);
-            }
-        );
-    }
-    GetAudioFilterPredicatesExt(filter, predicates);
-    MEDIA_LOG_I("GetAudioFilterPredicates predicates size: " PUBLIC_LOG_ZU, predicates.size());
-    return predicates;
-}
-
-std::vector<StreamFilterPredicate> GetSubtitleFilterPredicates(const TrackSelectionFilter &filter)
-{
-    std::vector<StreamFilterPredicate> predicates;
-    if (!filter.preferredSubtitleLanguages.empty()) {
-        predicates.emplace_back(
-            [preferredLanguages = filter.preferredSubtitleLanguages](const StreamInfo &streamInfo) {
-                return !streamInfo.lang.empty() && std::find(preferredLanguages.begin(), preferredLanguages.end(),
-                    streamInfo.lang) != preferredLanguages.end();
-            }
-        );
-    }
-    MEDIA_LOG_I("GetSubtitleFilterPredicates predicates size: " PUBLIC_LOG_ZU, predicates.size());
-    return predicates;
-}
-
 StreamInfo *FindStreamForFiledStream(std::vector<StreamInfo> &streams, int32_t lastStreamId,
     int32_t defaultStreamId, bool &needChange)
 {
@@ -6373,24 +6259,6 @@ bool IsVideoStreamSelectable(const StreamInfo &stream, const std::string &curren
     }
     if (currentPlayType == "hls" && stream.bitRate > BAND_WIDTH_LIMIT) {
         return false;
-    }
-    return true;
-}
-
-bool IsStreamMatched(const StreamInfo &stream,
-    std::map<StreamType, std::vector<StreamFilterPredicate>> &filteredStreamPredicates)
-{
-    auto type = stream.type;
-    if (type == MIXED) {
-        type = VIDEO;
-    }
-    if (filteredStreamPredicates[type].empty()) {
-        return false;
-    }
-    for (const auto &predicate : filteredStreamPredicates[type]) {
-        if (!predicate(stream)) {
-            return false;
-        }
     }
     return true;
 }
@@ -6630,6 +6498,9 @@ void MediaDemuxer::ChooseDefaultStreams()
 
     std::vector<StreamInfo> streams;
     source_->GetStreamInfo(streams, true);
+    if (codecList_ == nullptr && codecListCreator_) {
+        codecList_ = codecListCreator_();
+    }
     streams = CollectValidStreams(streams, currentPlayType_, trackSelectionFilter_, codecList_);
 
     std::map<StreamType, std::vector<StreamInfo>> filteredStreamMap;
@@ -6713,26 +6584,110 @@ void MediaDemuxer::SetTrackSeekNeedDrop(int32_t trackId, bool needDrop)
     afterSeekNeedDrop_[trackId] = needDrop;
 }
 
+void MediaDemuxer::UpdateDisableVideoTrackMap()
+{
+    // Audio is disabled, only  fix video track mapping
+    // Find the first video track in trackInfoMap_ and map videoTrackId_ to it
+    Plugins::MediaInfo mediaInfo = demuxerPluginManager_->GetMediaInfo();
+    int32_t trackCount = static_cast<int32_t>(mediaInfo.tracks.size());
+    for (int32_t index = 0; index < trackCount; index++) {
+        std::string mimeType;
+        if (mediaInfo.tracks[index].Get<Tag::MIME_TYPE>(mimeType) &&
+            mimeType.find("video") == 0) {
+            MEDIA_LOG_I("UpdateTrackMap find first video track, trackId: " PUBLIC_LOG_D32, index);
+            int32_t innerTrackId = demuxerPluginManager_->GetInnerTrackIDByTrackID(index);
+            demuxerPluginManager_->UpdateTempTrackMapInfo(videoTrackId_, index, innerTrackId);
+            InnerSelectTrack(videoTrackId_);
+            break;
+        }
+    }
+}
+
+void MediaDemuxer::UpdateDisableAudioTrackMap()
+{
+    // Video is disabled, only  fix audio track mapping
+    // Find the first audio track in trackInfoMap_ and map audioTrackId_ to it
+    Plugins::MediaInfo mediaInfo = demuxerPluginManager_->GetMediaInfo();
+    int32_t trackCount = static_cast<int32_t>(mediaInfo.tracks.size());
+    for (int32_t index = 0; index < trackCount; index++) {
+        std::string mimeType;
+        if (mediaInfo.tracks[index].Get<Tag::MIME_TYPE>(mimeType) &&
+            mimeType.find("audio") == 0) {
+            MEDIA_LOG_I("UpdateTrackMap find first audio track, trackId: " PUBLIC_LOG_D32, index);
+            int32_t innerTrackId = demuxerPluginManager_->GetInnerTrackIDByTrackID(index);
+            demuxerPluginManager_->UpdateTempTrackMapInfo(audioTrackId_, index, innerTrackId);
+            InnerSelectTrack(audioTrackId_);
+            break;
+        }
+    }
+}
+
 void MediaDemuxer::UpdateTrackMap()
 {
     FALSE_RETURN_NOLOG(demuxerPluginManager_ != nullptr);
-    FALSE_RETURN_NOLOG(IsValidTrackId(videoTrackId_) && IsValidTrackId(audioTrackId_));
 
     // Update track map in track type change case
     int32_t streamId = demuxerPluginManager_->GetTmpStreamIDByTrackID(videoTrackId_);
-    if (demuxerPluginManager_->GetTmpTrackTypeByTrackID(videoTrackId_) != TRACK_VIDEO) {
-        demuxerPluginManager_->UpdateTempTrackMapByStreamId(videoTrackId_, streamId, TRACK_VIDEO);
-        InnerSelectTrack(videoTrackId_);
+    if (IsValidTrackId(videoTrackId_) &&
+        demuxerPluginManager_->GetTmpTrackTypeByTrackID(videoTrackId_) != TRACK_VIDEO) {
+        if (disableMedia_ == OHOS::Media::MediaType::MEDIA_TYPE_AUD) {
+            UpdateDisableVideoTrackMap();
+        } else {
+            demuxerPluginManager_->UpdateTempTrackMapByStreamId(videoTrackId_, streamId, TRACK_VIDEO);
+            InnerSelectTrack(videoTrackId_);
+        }
     }
-    if (demuxerPluginManager_->GetTmpTrackTypeByTrackID(audioTrackId_) != TRACK_AUDIO) {
-        demuxerPluginManager_->UpdateTempTrackMapByStreamId(audioTrackId_, streamId, TRACK_AUDIO);
-        InnerSelectTrack(audioTrackId_);
+    if (IsValidTrackId(audioTrackId_) &&
+        demuxerPluginManager_->GetTmpTrackTypeByTrackID(audioTrackId_) != TRACK_AUDIO) {
+        if (disableMedia_ == OHOS::Media::MediaType::MEDIA_TYPE_VID) {
+            UpdateDisableAudioTrackMap();
+        } else {
+            demuxerPluginManager_->UpdateTempTrackMapByStreamId(audioTrackId_, streamId, TRACK_AUDIO);
+            InnerSelectTrack(audioTrackId_);
+        }
     }
 }
 
 void MediaDemuxer::SetHiplayerCallback(const std::shared_ptr<Pipeline::FilterCallback> &callback)
 {
     hiplayerCallback_ = callback;
+}
+
+bool MediaDemuxer::IsMimeInDolbyList(const std::string& mime)
+{
+    FALSE_RETURN_V_MSG(hiplayerCallback_ != nullptr, false, "hiplayerCallback_ is nullptr");
+    if (dolbyList_.empty()) {
+        auto rawList = hiplayerCallback_->GetDolbyListCallback();
+        dolbyList_.assign(rawList.begin(), rawList.end());
+    }
+    return std::find(dolbyList_.begin(), dolbyList_.end(), mime) != dolbyList_.end();
+}
+
+bool MediaDemuxer::IsAudioSupport(const std::string& mime)
+{
+    if (IsMimeInDolbyList(mime) && hiplayerCallback_ != nullptr &&
+        hiplayerCallback_->IsAudioPassthroughCallback(mime.c_str())) {
+        MEDIA_LOG_I("dolby is supported");
+        return true;
+    }
+    if (mime == "audio/raw") {
+        MEDIA_LOG_I("raw is supported");
+        return true;
+    }
+    if (codecList_ == nullptr && codecListCreator_) {
+        codecList_ = codecListCreator_();
+    }
+    if (codecList_ != nullptr) {
+        MediaAVCodec::CapabilityData *capabilityData =
+            codecList_->GetCapability(mime, false, MediaAVCodec::AVCodecCategory::AVCODEC_NONE);
+        if (capabilityData == nullptr) {
+            MEDIA_LOG_W("not supported. mimeType: " PUBLIC_LOG_S, mime.c_str());
+            return false;
+        }
+        return true;
+    }
+    MEDIA_LOG_W("codecList_ is nullptr, assume supported. mimeType: " PUBLIC_LOG_S, mime.c_str());
+    return true;
 }
 
 bool MediaDemuxer::IsCloudFd()
@@ -7325,7 +7280,7 @@ void MediaDemuxer::OnNewTrackRender(uint64_t renderSeqNum)
     }
 }
 
-void MediaDemuxer::PushCodecCheckBuffer(int32_t trackId)
+void MediaDemuxer::PushCodecCheckBuffer(int32_t trackId, bool isStreamSwitch)
 {
     FALSE_RETURN_NOLOG(demuxerPluginManager_ != nullptr && demuxerPluginManager_->IsDash());
     FALSE_RETURN_NOLOG(IsValidTrackId(trackId) && (trackId == videoTrackId_ || trackId == audioTrackId_));
@@ -7347,6 +7302,7 @@ void MediaDemuxer::PushCodecCheckBuffer(int32_t trackId)
     FALSE_RETURN(meta != nullptr);
     buffer->meta_ = std::make_shared<Meta>(*meta);
     buffer->meta_->SetData(Tag::CHECK_CODEC_CHANGE, true);
+    buffer->meta_->SetData(Tag::IS_STREAM_SWITCH, isStreamSwitch);
     if (buffer->memory_ == nullptr) {
         auto tmpBuffer = AVBuffer::CreateAVBuffer(buffer->GetConfig());
         buffer->memory_ = tmpBuffer->memory_;
@@ -7541,6 +7497,56 @@ bool MediaDemuxer::IsSubtitleQueueStale(int32_t queueIndex)
         return false;
     }
     return true;
+}
+
+void MediaDemuxer::CorrectVideoPtsIfMissing(int32_t trackId, const std::shared_ptr<AVBuffer> &sample)
+{
+    // DTS missing - maintain DTS using framerate
+    // PTS missing - PTS = DTS
+    FALSE_RETURN_NOLOG(isPlayerMode_ &&  trackId == videoTrackId_ && sample != nullptr);
+    if (sample->dts_ != PTS_MISSING_MARKER) {
+        lastVideoDts_.store(sample->dts_);
+        sample->pts_ = (sample->pts_ == PTS_MISSING_MARKER) ? sample->dts_ : sample->pts_;
+        return;
+    }
+    double framerate = framerate_.load();
+    FALSE_RETURN_NOLOG(framerate >= 1.0);
+    int64_t frameIntervalUs = static_cast<int64_t>(US_TO_S / framerate);
+    int64_t lastVideoDts = lastVideoDts_.load();
+    FALSE_RETURN_NOLOG(lastVideoDts < INT64_MAX - frameIntervalUs);
+    sample->dts_ = (lastVideoDts == HST_TIME_NONE) ? seekTime_.load() : lastVideoDts + frameIntervalUs;
+    lastVideoDts_.store(sample->dts_);
+    sample->pts_ = (sample->pts_ == PTS_MISSING_MARKER) ? sample->dts_ : sample->pts_;
+    MEDIA_LOG_D("CorrectVideoPtsIfMissing: corrected pts=" PUBLIC_LOG_D64 " dts=" PUBLIC_LOG_D64,
+        sample->pts_, sample->dts_);
+}
+
+void MediaDemuxer::RestoreSamplePtsDtsIfInvalid(int32_t trackId, const std::shared_ptr<AVBuffer> &sample)
+{
+    // cannot maintain DTS/PTS - restore to previous values
+    FALSE_RETURN_NOLOG(isPlayerMode_ && trackId == videoTrackId_ && sample != nullptr);
+    if (sample->dts_ == PTS_MISSING_MARKER) {
+        sample->dts_ = currentVideoDts_.load();
+    }
+    if (sample->pts_ == PTS_MISSING_MARKER) {
+        sample->pts_ = currentVideoPts_.load();
+    }
+}
+
+void MediaDemuxer::CacheAndInvalidateVideoSample(int32_t trackId, const std::shared_ptr<AVBuffer> &sample)
+{
+    FALSE_RETURN_NOLOG(isPlayerMode_ && trackId == videoTrackId_ && sample != nullptr);
+    currentVideoDts_.store(sample->dts_);
+    currentVideoPts_.store(sample->pts_);
+    sample->dts_ = PTS_MISSING_MARKER;
+    sample->pts_ = PTS_MISSING_MARKER;
+}
+
+void MediaDemuxer::ResetForSeek(int64_t seekTime)
+{
+    FALSE_RETURN(seekTime < (INT64_MAX / US_TO_MS));
+    seekTime_.store(seekTime * US_TO_MS);
+    lastVideoDts_.store(HST_TIME_NONE);
 }
 } // namespace Media
 } // namespace OHOS

@@ -14,18 +14,27 @@
  */
 
 #include "avcodec_server_manager.h"
+#include <algorithm>
 #include <codecvt>
 #include <dlfcn.h>
 #include <locale>
+#include <map>
+#include <set>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #include "avcodec_dump_utils.h"
 #include "avcodec_errors.h"
 #include "avcodec_log.h"
 #include "avcodec_trace.h"
 #include "event_manager.h"
 #include "system_ability_definition.h"
+#ifdef SUPPORT_PRIORITY
+#include "mem_mgr_client.h"
+#endif
 #ifdef SUPPORT_CODEC
 #include "codec_service_stub.h"
 #endif
@@ -73,23 +82,31 @@ void AVCodecServerManager::Init()
 
 int32_t AVCodecServerManager::CreateStubObject(StubType type, sptr<IRemoteObject> &object)
 {
-    std::lock_guard<std::shared_mutex> lock(mutex_);
+    int32_t ret = AVCS_ERR_UNSUPPORT;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     switch (type) {
 #ifdef SUPPORT_CODECLIST
         case CODECLIST: {
-            return CreateCodecListStubObject(object);
+            ret = CreateCodecListStubObject(object);
+            break;
         }
 #endif
 #ifdef SUPPORT_CODEC
         case CODEC: {
-            return CreateCodecStubObject(object);
+            ret = CreateCodecStubObject(object);
+            break;
         }
 #endif
         default: {
             AVCODEC_LOGE("default case, av_codec server manager failed");
-            return AVCS_ERR_UNSUPPORT;
+            break;
         }
     }
+    lock.unlock();
+    if (type == CODEC && ret == AVCS_ERR_OK) {
+        SetCritical(true);
+    }
+    return ret;
 }
 
 #ifdef SUPPORT_CODECLIST
@@ -131,7 +148,6 @@ int32_t AVCodecServerManager::CreateCodecStubObject(sptr<IRemoteObject> &object)
     }
     codecStubMap_.emplace(pid, std::make_pair(object, instanceInfo));
 
-    SetCriticalInner(true);
     AVCODEC_LOGD("The number of codec services(%{public}zu)", codecStubMap_.size());
     return AVCS_ERR_OK;
 }
@@ -139,33 +155,39 @@ int32_t AVCodecServerManager::CreateCodecStubObject(sptr<IRemoteObject> &object)
 
 void AVCodecServerManager::DestroyStubObject(StubType type, sptr<IRemoteObject> object)
 {
-    std::lock_guard<std::shared_mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     pid_t pid = IPCSkeleton::GetCallingPid();
+    bool needReportHDecRelease = false;
     switch (type) {
         case CODEC: {
             auto it = find_if(codecStubMap_.begin(), codecStubMap_.end(),
-                [object] (std::pair<pid_t, std::pair<sptr<IRemoteObject>, InstanceInfo>> objectPair) ->
-                    bool { return objectPair.second.first == object; });
-            CHECK_AND_BREAK_LOG(it != codecStubMap_.end(), "find codec object failed, pid(%{public}d)", pid);
+                [object](std::pair<pid_t, std::pair<sptr<IRemoteObject>, InstanceInfo>> objectPair) -> bool {
+                    return objectPair.second.first == object;
+                });
+            CHECK_AND_BREAK_LOG(
+                it != codecStubMap_.end(), "find codec object failed, pid(%{public}d)", pid);
 
             if (it->second.second.videoCodecType == VideoCodecType::DECODER_HARDWARE) {
-                EventManager::GetInstance().OnInstanceEvent(StatisticsEventType::APP_BEHAVIORS_RELEASE_HDEC_INFO);
+                needReportHDecRelease = true;
             }
 
             auto preSize = codecStubMap_.size();
-            AVCODEC_LOGI("Erase from pid:%{public}d, left:%{public}zu", pid, preSize - 1);
+            AVCODEC_LOGI("Erase from pid:%{public}d, left:%{public}zu",
+                         it->second.second.caller.pid, preSize - 1);
             codecStubMap_.erase(it);
             break;
         }
         case CODECLIST: {
             auto it = find_if(codecListStubMap_.begin(), codecListStubMap_.end(),
-                [object] (std::pair<sptr<IRemoteObject>, pid_t> objectPair) ->
-                    bool { return objectPair.first == object; });
-            CHECK_AND_BREAK_LOG(it != codecListStubMap_.end(), "find codeclist object failed, pid(%{public}d)", pid);
+                [object](std::pair<sptr<IRemoteObject>, pid_t> objectPair) -> bool {
+                    return objectPair.first == object;
+                });
+            CHECK_AND_BREAK_LOG(
+                it != codecListStubMap_.end(), "find codeclist object failed, pid(%{public}d)", pid);
 
             auto preSize = codecListStubMap_.size();
-            AVCODEC_LOGI("codeclist stub services(%{public}zu->%{public}zu) pid(%{public}d)", preSize, preSize - 1,
-                         pid);
+            AVCODEC_LOGI("codeclist stub services(%{public}zu->%{public}zu) pid(%{public}d)", preSize,
+                         preSize - 1, pid);
             codecListStubMap_.erase(it);
             break;
         }
@@ -174,12 +196,18 @@ void AVCodecServerManager::DestroyStubObject(StubType type, sptr<IRemoteObject> 
             break;
         }
     }
-    if (codecStubMap_.size() == 0) {
-        SetCriticalInner(false);
+    bool needSetCritical = codecStubMap_.size() == 0;
+    lock.unlock();
+    if (needSetCritical) {
+        SetCritical(false);
+    }
+    if (needReportHDecRelease) {
+        EventManager::GetInstance().OnInstanceEvent(
+            StatisticsEventType::APP_BEHAVIORS_RELEASE_HDEC_INFO);
     }
 }
 
-void AVCodecServerManager::EraseObject(std::map<sptr<IRemoteObject>, pid_t>& stubMap, pid_t pid)
+void AVCodecServerManager::EraseObject(std::map<sptr<IRemoteObject>, pid_t> &stubMap, pid_t pid)
 {
     for (auto it = stubMap.begin(); it != stubMap.end();) {
         if (it->second == pid) {
@@ -189,15 +217,15 @@ void AVCodecServerManager::EraseObject(std::map<sptr<IRemoteObject>, pid_t>& stu
             it++;
         }
     }
-    return;
 }
 
-void AVCodecServerManager::EraseCodecObjectByPid(pid_t pid)
+bool AVCodecServerManager::EraseCodecObjectByPid(pid_t pid)
 {
+    bool needReportHDecRelease = false;
     for (auto it = codecStubMap_.begin(); it != codecStubMap_.end();) {
         if (it->first == pid) {
             if (it->second.second.videoCodecType == VideoCodecType::DECODER_HARDWARE) {
-                EventManager::GetInstance().OnInstanceEvent(StatisticsEventType::APP_BEHAVIORS_RELEASE_HDEC_INFO);
+                needReportHDecRelease = true;
             }
             executor_.Commit(it->second.first);
             it = codecStubMap_.erase(it);
@@ -205,25 +233,332 @@ void AVCodecServerManager::EraseCodecObjectByPid(pid_t pid)
             it++;
         }
     }
-    return;
+    return needReportHDecRelease;
 }
 
 void AVCodecServerManager::DestroyStubObjectForPid(pid_t pid)
 {
-    std::lock_guard<std::shared_mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     auto preSize = codecStubMap_.size();
-    EraseCodecObjectByPid(pid);
-    AVCODEC_LOGI("codec stub services(%{public}zu->%{public}zu),pid(%{public}d)", preSize, codecStubMap_.size(), pid);
+    bool needReportHDecRelease = EraseCodecObjectByPid(pid);
+    AVCODEC_LOGI("codec stub services(%{public}zu->%{public}zu),pid(%{public}d)", preSize,
+                 codecStubMap_.size(), pid);
 
     preSize = codecListStubMap_.size();
     EraseObject(codecListStubMap_, pid);
-    AVCODEC_LOGI("codeclist stub services(%{public}zu->%{public}zu),pid(%{public}d)", preSize, codecListStubMap_.size(),
-                 pid);
+    AVCODEC_LOGI("codeclist stub services(%{public}zu->%{public}zu),pid(%{public}d)", preSize,
+                 codecListStubMap_.size(), pid);
     executor_.Clear();
+    bool needSetCritical = false;
     if (codecStubMap_.size() == 0) {
-        SetCriticalInner(false);
+        needSetCritical = true;
     } else {
         PrintCodecCallersInfo();
+    }
+    lock.unlock();
+    if (needSetCritical) {
+        SetCritical(false);
+    }
+    if (needReportHDecRelease) {
+        EventManager::GetInstance().OnInstanceEvent(
+            StatisticsEventType::APP_BEHAVIORS_RELEASE_HDEC_INFO);
+    }
+}
+
+int32_t AVCodecServerManager::SetReclaimSubscribed(int32_t instanceId, bool isSubscribed)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    for (auto &item : codecStubMap_) {
+        if (item.second.second.instanceId != instanceId) {
+            continue;
+        }
+        item.second.second.isReclaimSubscribed = isSubscribed;
+        AVCODEC_LOGI("Reclaim subscribed:%{public}d, instance %{public}d, caller pid %{public}d",
+                     static_cast<int32_t>(isSubscribed), instanceId, item.second.second.caller.pid);
+        return AVCS_ERR_OK;
+    }
+    AVCODEC_LOGW("Reclaim subscribe instance not found, id %{public}d", instanceId);
+    return AVCS_ERR_INVALID_OPERATION;
+}
+
+void AVCodecServerManager::UpdateInstanceDmaUsage(int32_t instanceId, uint32_t dmaUsage)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    for (auto &item : codecStubMap_) {
+        if (item.second.second.instanceId != instanceId) {
+            continue;
+        }
+        if (item.second.second.dmaUsage == dmaUsage) {
+            return;
+        }
+        item.second.second.dmaUsage = dmaUsage;
+        AVCODEC_LOGD("Dma usage of instance %{public}d updated to %{public}u", instanceId, dmaUsage);
+        return;
+    }
+}
+
+uint32_t AVCodecServerManager::CountTotalHwDec()
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    uint32_t cnt = 0;
+    for (auto &item : codecStubMap_) {
+        if (item.second.second.videoCodecType == VideoCodecType::DECODER_HARDWARE) {
+            ++cnt;
+        }
+    }
+    for (auto &item : externalHwDecoderInstances_) {
+        cnt += item.second.count;
+    }
+    return cnt;
+}
+
+void AVCodecServerManager::UpdateExternalHwDecoderInstances(const ExternalHDecInstances &instances)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    externalHwDecoderInstances_.clear();
+    for (size_t i = 0; i < instances.pids.size(); ++i) {
+        externalHwDecoderInstances_[instances.pids[i]] = {
+            instances.bundleNames[i], instances.appIndexes[i], instances.instanceCounts[i] };
+    }
+    AVCODEC_LOGI("External hw decoder instances updated, pidCount:%{public}zu, bundleNames:%{public}zu",
+        instances.pids.size(), instances.bundleNames.size());
+}
+
+void AVCodecServerManager::RemoveExternalHwDecoderInstances(const std::string &bundleName, int32_t appIndex)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    for (auto iter = externalHwDecoderInstances_.begin(); iter != externalHwDecoderInstances_.end();) {
+        if (iter->second.bundleName == bundleName && iter->second.appIndex == appIndex) {
+            iter = externalHwDecoderInstances_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
+bool AVCodecServerManager::GetProcessPriorities(const std::vector<pid_t> &pids,
+    std::unordered_map<pid_t, int32_t> &pidToPrioMap)
+{
+#ifdef SUPPORT_PRIORITY
+    Memory::ProcessPriorityList result;
+    int32_t ret = Memory::MemMgrClient::GetInstance().GetProcessPriority(pids, result);
+    if (ret == 0) {
+        const auto &list = result.GetList();
+        for (const auto& item : list) {
+            pidToPrioMap[item.pid] = item.prio;
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+
+std::vector<ReclaimCandidate> AVCodecServerManager::CollectReclaimCandidates(pid_t triggerPid,
+                                                                             bool requireNonZeroDma)
+{
+    std::vector<ReclaimCandidate> cand;
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (auto &item : codecStubMap_) {
+        auto &info = item.second.second;
+        if (!info.isReclaimSubscribed) {
+            continue;
+        }
+        if (info.caller.pid == triggerPid) {
+            continue;
+        }
+        if (info.videoCodecType != VideoCodecType::DECODER_HARDWARE) {
+            continue;
+        }
+        if (requireNonZeroDma && info.dmaUsage == 0) {
+            continue;
+        }
+        cand.push_back({item.second.first, info.instanceId, info.dmaUsage, info.caller.pid});
+    }
+    return cand;
+}
+
+std::vector<ReclaimCandidate> AVCodecServerManager::SortReclaimCandidates(pid_t triggerPid,
+                                                                          bool requireNonZeroDma)
+{
+    auto cand = CollectReclaimCandidates(triggerPid, requireNonZeroDma);
+    if (cand.empty()) {
+        return {};
+    }
+    std::vector<pid_t> pids;
+    std::unordered_set<pid_t> seenPids;
+    pids.push_back(triggerPid);
+    seenPids.insert(triggerPid);
+    for (const auto &c : cand) {
+        if (seenPids.insert(c.pid).second) {
+            pids.push_back(c.pid);
+        }
+    }
+    std::unordered_map<pid_t, int32_t> prioMap;
+    if (!GetProcessPriorities(pids, prioMap)) {
+        AVCODEC_LOGW("Get process priority failed, reclaim suspended, candSize:%{public}zu", cand.size());
+        return {};
+    }
+    auto triggerIter = prioMap.find(triggerPid);
+    if (triggerIter == prioMap.end()) {
+        return {};
+    }
+    int32_t triggerPrio = triggerIter->second;
+    cand.erase(std::remove_if(cand.begin(), cand.end(),
+        [&prioMap, triggerPrio](const ReclaimCandidate &c) {
+            auto iter = prioMap.find(c.pid);
+            return iter == prioMap.end() || iter->second <= triggerPrio;
+        }),
+        cand.end());
+    for (auto &c : cand) {
+        c.priority = prioMap.at(c.pid);
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](const ReclaimCandidate &a, const ReclaimCandidate &b) {
+        if (a.priority != b.priority) {
+            return a.priority > b.priority;
+        }
+        return a.dmaUsage > b.dmaUsage;
+    });
+    AVCODEC_LOGI("Reclaim candidates sorted, triggerPid:%{public}d, triggerPrio:%{public}d, candSize:%{public}zu",
+        triggerPid, triggerPrio, cand.size());
+    return cand;
+}
+
+std::vector<KillCandidate> AVCodecServerManager::CollectKillOwners()
+{
+    std::map<pid_t, KillCandidate> owners; // pid--> dmaUsage为pid下所有实例累积
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (auto &item : codecStubMap_) {
+        auto &info = item.second.second;
+        if (info.videoCodecType != VideoCodecType::DECODER_HARDWARE) {
+            continue;
+        }
+        pid_t pid = info.caller.pid;
+        auto iter = owners.find(pid);
+        if (iter == owners.end()) {
+            owners[pid] = KillCandidate{ pid, info.dmaUsage, 0, false, {} };
+        } else {
+            iter->second.dmaUsage += info.dmaUsage;
+        }
+    }
+    for (auto &item : externalHwDecoderInstances_) { // dmaUsage为0
+        pid_t pid = item.first;
+        if (owners.find(pid) != owners.end()) {
+            continue;
+        }
+        owners[pid] = KillCandidate{ pid, 0, 0, true, item.second.bundleName, item.second.appIndex };
+    }
+    std::vector<KillCandidate> result;
+    result.reserve(owners.size());
+    for (auto &item : owners) {
+        result.push_back(item.second);
+    }
+    return result;
+}
+
+std::vector<KillCandidate> AVCodecServerManager::SortKillCandidates(pid_t triggerPid, bool requireNonZeroDma)
+{
+    auto owners = CollectKillOwners();
+    if (owners.empty()) {
+        return {};
+    }
+    std::vector<pid_t> pids;
+    pids.reserve(owners.size() + 1);
+    for (const auto &owner : owners) {
+        pids.push_back(owner.pid);
+    }
+    if (std::find(pids.begin(), pids.end(), triggerPid) == pids.end()) {
+        pids.push_back(triggerPid);
+    }
+    std::unordered_map<pid_t, int32_t> prioMap;
+    if (!GetProcessPriorities(pids, prioMap)) {
+        AVCODEC_LOGW("Get process priority failed, kill suspended (below-threshold unknown), candSize:%{public}zu",
+                     owners.size());
+        return {};
+    }
+    auto triggerIter = prioMap.find(triggerPid);
+    if (triggerIter == prioMap.end()) {
+        return {};
+    }
+    int32_t triggerPrio = triggerIter->second;
+    std::vector<KillCandidate> cands;
+    cands.reserve(owners.size());
+    AppendLocalKillCandidates(owners, prioMap, triggerPrio, requireNonZeroDma, cands);
+    AppendExternalKillCandidates(triggerPid, triggerPrio, owners, prioMap, requireNonZeroDma, cands);
+    std::stable_sort(cands.begin(), cands.end(), [](const KillCandidate &a, const KillCandidate &b) {
+        if (a.priority != b.priority) {
+            return a.priority > b.priority;
+        }
+        return a.dmaUsage > b.dmaUsage;
+    });
+    AVCODEC_LOGI("Kill candidates sorted, triggerPid:%{public}d, triggerPrio:%{public}d, candSize:%{public}zu",
+        triggerPid, triggerPrio, cands.size());
+    return cands;
+}
+
+void AVCodecServerManager::AppendLocalKillCandidates(const std::vector<KillCandidate> &owners,
+                                                     const std::unordered_map<pid_t, int32_t> &prioMap,
+                                                     int32_t triggerPrio, bool requireNonZeroDma,
+                                                     std::vector<KillCandidate> &cands)
+{
+    for (const auto &owner : owners) {
+        if (owner.isExternal) {
+            continue;
+        }
+        auto iter = prioMap.find(owner.pid);
+        if (iter == prioMap.end() || iter->second <= triggerPrio || iter->second < KILL_PRIORITY_THRESHOLD) {
+            continue;
+        }
+        if (requireNonZeroDma && owner.dmaUsage == 0) {
+            continue;
+        }
+        KillCandidate cand = owner;
+        cand.priority = iter->second;
+        cands.push_back(std::move(cand));
+    }
+}
+
+void AVCodecServerManager::AppendExternalKillCandidates(pid_t triggerPid, int32_t triggerPrio,
+                                                        const std::vector<KillCandidate> &owners,
+                                                        const std::unordered_map<pid_t, int32_t> &prioMap,
+                                                        bool requireNonZeroDma,
+                                                        std::vector<KillCandidate> &cands)
+{
+    using CloneKey = std::pair<std::string, int32_t>;
+    std::map<CloneKey, KillCandidate> byClone; // clone --> of highest-adj pid
+    std::set<CloneKey> triggerClones;
+    for (const auto &owner : owners) {
+        if (!owner.isExternal) {
+            continue;
+        }
+        CloneKey key(owner.bundleName, owner.appIndex);
+        if (owner.pid == triggerPid) {
+            triggerClones.insert(key);
+            continue;
+        }
+        auto prioIter = prioMap.find(owner.pid);
+        if (prioIter == prioMap.end()) {
+            continue;
+        }
+        auto iter = byClone.find(key);
+        if (iter == byClone.end()) {
+            byClone.emplace(key, KillCandidate{ owner.pid, 0, prioIter->second, true, owner.bundleName,
+                                                owner.appIndex });
+        } else if (prioIter->second < iter->second.priority) {
+            iter->second.pid = owner.pid;
+            iter->second.priority = prioIter->second;
+        }
+    }
+    for (const auto &item : byClone) {
+        if (triggerClones.count(item.first) > 0) {
+            continue;
+        }
+        if (item.second.priority <= triggerPrio || item.second.priority < KILL_PRIORITY_THRESHOLD) {
+            continue;
+        }
+        if (requireNonZeroDma) {
+            continue;
+        }
+        cands.push_back(item.second);
     }
 }
 
@@ -271,46 +606,78 @@ void AVCodecServerManager::PrintCodecCallersInfo()
 
 void AVCodecServerManager::NotifyProcessStatus(const int32_t status)
 {
-    std::lock_guard<std::shared_mutex> lock(mutex_);
-    CHECK_AND_RETURN_LOG(notifyProcessStatusFunc_ != nullptr, "notify memory manager is nullptr, %{public}d", status);
-    int32_t ret = notifyProcessStatusFunc_(pid_, 1, status, AV_CODEC_SERVICE_ID);
-    if (ret == 0) {
+    NotifyProcessStatusFunc notifyFunc = notifyProcessStatusFunc_;
+    CHECK_AND_RETURN_LOG(notifyFunc != nullptr, "notify memory manager is nullptr, %{public}d", status);
+    int32_t ret = notifyFunc(pid_, 1, status, AV_CODEC_SERVICE_ID);
+    bool notifySuccess = ret == 0;
+    if (notifySuccess) {
         AVCODEC_LOGI("notify memory manager to %{public}d success", status);
-        memMgrStarted_ = status == 1;
     } else {
         AVCODEC_LOGW("notify memory manager to %{public}d fail", status);
     }
-    if ((status == 1) && (lastSetCriticalValue_ == true) && setCriticalFailed_) {
+    bool retrySetCritical = false;
+    if (notifySuccess) {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        memMgrStarted_ = status == 1;
+        retrySetCritical = (status == 1) && (lastSetCriticalValue_ == true) && setCriticalFailed_;
+    }
+    if (retrySetCritical) {
         AVCODEC_LOGI("retry set critical to 1 after notify status 1");
-        SetCriticalInner(true);
+        SetCritical(true);
     }
 }
 
 void AVCodecServerManager::SetCritical(const bool isKeyService)
 {
-    std::lock_guard<std::shared_mutex> lock(mutex_);
-    SetCriticalInner(isKeyService);
+    std::lock_guard<std::mutex> criticalLock(criticalMutex_);
+    {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        if (!isKeyService && !codecStubMap_.empty()) {
+            return;
+        }
+        if (!setCriticalFailed_ && lastSetCriticalValue_ == isKeyService) {
+            return;
+        }
+    }
+    bool setSuccess = false;
+    if (!memMgrStarted_.load()) {
+        AVCODEC_LOGW("Memory manager service is not started, %{public}d", isKeyService);
+    } else if (setCriticalFunc_ == nullptr) {
+        AVCODEC_LOGW("set critical is nullptr, %{public}d", isKeyService);
+    } else {
+        int32_t ret = setCriticalFunc_(pid_, isKeyService, AV_CODEC_SERVICE_ID);
+        if (ret == 0) {
+            setSuccess = true;
+            AVCODEC_LOGD("set to %{public}d", isKeyService);
+        } else {
+            AVCODEC_LOGW("set to %{public}d fail", isKeyService);
+        }
+    }
+    UpdateSetCriticalState(isKeyService, setSuccess);
 }
 
-void AVCodecServerManager::SetCriticalInner(const bool isKeyService)
+void AVCodecServerManager::UpdateSetCriticalState(const bool isKeyService, const bool setSuccess)
 {
-    if (!setCriticalFailed_ && lastSetCriticalValue_ == isKeyService) {
-        return;
-    }
-    setCriticalFailed_ = true;
+    std::lock_guard<std::shared_mutex> lock(mutex_);
     lastSetCriticalValue_ = isKeyService;
-    CHECK_AND_RETURN_LOG(memMgrStarted_, "Memory manager service is not started, %{public}d", isKeyService);
-    CHECK_AND_RETURN_LOG(setCriticalFunc_ != nullptr, "set critical is nullptr, %{public}d", isKeyService);
-    int32_t ret = setCriticalFunc_(pid_, isKeyService, AV_CODEC_SERVICE_ID);
-    CHECK_AND_RETURN_LOG(ret == 0, "set to %{public}d fail", isKeyService);
-    setCriticalFailed_ = false;
-    AVCODEC_LOGD("set to %{public}d", isKeyService);
+    setCriticalFailed_ = !setSuccess;
 }
 
 uint32_t AVCodecServerManager::GetInstanceCount()
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     return codecStubMap_.size() + codecListStubMap_.size();
+}
+
+std::vector<CodecInstance> AVCodecServerManager::GetAllInstanceInfo()
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    std::vector<CodecInstance> instanceInfoList;
+    instanceInfoList.reserve(codecStubMap_.size());
+    for (const auto &instance : codecStubMap_) {
+        instanceInfoList.emplace_back(instance.second);
+    }
+    return instanceInfoList;
 }
 
 std::vector<CodecInstance> AVCodecServerManager::GetInstanceInfoListByPid(pid_t pid)
@@ -390,13 +757,40 @@ std::unordered_map<std::string, uint32_t> AVCodecServerManager::GetHDecUsageStat
     return usageStatistics;
 }
 
-void AVCodecServerManager::SetInstanceInfoByInstanceId(int32_t instanceId, const InstanceInfo &info)
+std::optional<InstanceInfo> AVCodecServerManager::UpdateInstanceMemoryUsage(int32_t instanceId,
+                                                                            uint32_t memoryUsage)
 {
     std::lock_guard<std::shared_mutex> lock(mutex_);
-    for (auto iter = codecStubMap_.begin(); iter != codecStubMap_.end(); iter++) {
-        if (iter->second.second.instanceId == instanceId) {
-            iter->second.second = info;
+    for (auto &item : codecStubMap_) {
+        if (item.second.second.instanceId != instanceId) {
+            continue;
         }
+        if (item.second.second.memoryUsage == memoryUsage) {
+            return std::nullopt;
+        }
+        item.second.second.memoryUsage = memoryUsage;
+        AVCODEC_LOGD("The memory usage of instance[%{public}d] has been updated to %{public}u",
+                     instanceId, memoryUsage);
+        return item.second.second;
+    }
+    return std::nullopt;
+}
+
+void AVCodecServerManager::UpdateInstanceInitInfo(int32_t instanceId, const CallerInfo &caller,
+                                                  const CallerInfo &forwardCaller, AVCodecType codecType,
+                                                  const std::string &codecName, VideoCodecType videoCodecType)
+{
+    std::lock_guard<std::shared_mutex> lock(mutex_);
+    for (auto &item : codecStubMap_) {
+        if (item.second.second.instanceId != instanceId) {
+            continue;
+        }
+        item.second.second.caller = caller;
+        item.second.second.forwardCaller = forwardCaller;
+        item.second.second.codecType = codecType;
+        item.second.second.codecName = codecName;
+        item.second.second.videoCodecType = videoCodecType;
+        return;
     }
 }
 

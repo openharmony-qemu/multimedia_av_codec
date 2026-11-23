@@ -251,6 +251,15 @@ static std::shared_ptr<SampleQueue> PrepareConsumeWaterLoopControl(const std::sh
     int32_t trackId)
 {
     auto sampleQueue = std::make_shared<SampleQueue>();
+    // DoStopConsume inlines GetFilledBufferSize which dereferences sampleBufferQueueConsumer_.
+    // Mock Init() is a no-op MOCK_METHOD, so populate a real consumer to keep the dereference safe.
+    SampleQueue::Config config{};
+    config.queueId_ = trackId;
+    sampleQueue->sampleBufferQueue_ = AVBufferQueue::Create(config.queueSize_, MemoryType::VIRTUAL_MEMORY,
+        "ExtTestSampleQueue_" + std::to_string(trackId));
+    if (sampleQueue->sampleBufferQueue_ != nullptr) {
+        sampleQueue->sampleBufferQueueConsumer_ = sampleQueue->sampleBufferQueue_->GetConsumer();
+    }
     mediaDemuxer->sampleQueueController_ = std::make_shared<SampleQueueController>();
     mediaDemuxer->subtitleTrackId_ = trackId + NUM_1;
     mediaDemuxer->videoTrackId_ = trackId;
@@ -9250,5 +9259,81 @@ HWTEST_F(MediaDemuxerExtUnitTest, CheckCodecChangeWithBuffer_008, TestSize.Level
     bool needRelease = false;
     mediaDemuxer_->CheckCodecChange(buffer, trackId, needRelease);
     EXPECT_EQ(needRelease, true);
+}
+
+/**
+ * @tc.name: MediaDemuxerExt_CorrectVideoPtsIfMissing_001
+ * @tc.number: MediaDemuxerExt_CorrectVideoPtsIfMissing_001
+ * @tc.desc: Test trackId != videoTrackId
+ */
+HWTEST_F(MediaDemuxerExtUnitTest, MediaDemuxerExt_CorrectVideoPtsIfMissing_001, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> sample = std::make_shared<AVBuffer>();
+    sample->dts_ = INT64_MIN;
+    mediaDemuxer_->videoTrackId_ = NUM_0;
+    mediaDemuxer_->CorrectVideoPtsIfMissing(NUM_1, sample);
+    EXPECT_EQ(sample->dts_, INT64_MIN);
+}
+
+/**
+ * @tc.name: MediaDemuxerExt_CorrectVideoPtsIfMissing_002
+ * @tc.number: MediaDemuxerExt_CorrectVideoPtsIfMissing_002
+ * @tc.desc: Test sample->dts_ != INT64_MIN
+ */
+HWTEST_F(MediaDemuxerExtUnitTest, MediaDemuxerExt_CorrectVideoPtsIfMissing_002, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> sample = std::make_shared<AVBuffer>();
+    sample->dts_ = INT64_MAX;
+    mediaDemuxer_->videoTrackId_ = NUM_0;
+    mediaDemuxer_->CorrectVideoPtsIfMissing(NUM_0, sample);
+    EXPECT_EQ(mediaDemuxer_->lastVideoDts_, INT64_MAX);
+}
+
+/**
+ * @tc.name: MediaDemuxerExt_CorrectVideoPtsIfMissing_003
+ * @tc.number: MediaDemuxerExt_CorrectVideoPtsIfMissing_003
+ * @tc.desc: Test sample->dts_ = INT64_MIN
+ */
+HWTEST_F(MediaDemuxerExtUnitTest, MediaDemuxerExt_CorrectVideoPtsIfMissing_003, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> sample = std::make_shared<AVBuffer>();
+    sample->dts_ = INT64_MIN;
+    mediaDemuxer_->videoTrackId_ = NUM_0;
+    mediaDemuxer_->framerate_ = 30;
+    mediaDemuxer_->lastVideoDts_ = 0;
+    mediaDemuxer_->CorrectVideoPtsIfMissing(NUM_0, sample);
+    EXPECT_EQ(sample->dts_, 33333);
+}
+
+/**
+ * @tc.name: MediaDemuxerExt_RestoreSamplePtsDtsIfInvalid_001
+ * @tc.number: MediaDemuxerExt_RestoreSamplePtsDtsIfInvalid_001
+ * @tc.desc: Test sample->dts_ = INT64_MIN pts_ = INT64_MIN
+ */
+HWTEST_F(MediaDemuxerExtUnitTest, MediaDemuxerExt_RestoreSamplePtsDtsIfInvalid_001, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> sample = std::make_shared<AVBuffer>();
+    sample->dts_ = INT64_MIN;
+    sample->pts_ = INT64_MIN;
+    mediaDemuxer_->videoTrackId_ = NUM_0;
+    mediaDemuxer_->RestoreSamplePtsDtsIfInvalid(NUM_0, sample);
+    EXPECT_EQ(sample->dts_, mediaDemuxer_->currentVideoDts_);
+    EXPECT_EQ(sample->pts_, mediaDemuxer_->currentVideoPts_);
+}
+
+/**
+ * @tc.name: MediaDemuxerExt_RestoreSamplePtsDtsIfInvalid_001
+ * @tc.number: MediaDemuxerExt_RestoreSamplePtsDtsIfInvalid_001
+ * @tc.desc: Test sample->dts_ != INT64_MIN pts_ != INT64_MIN
+ */
+HWTEST_F(MediaDemuxerExtUnitTest, MediaDemuxerExt_RestoreSamplePtsDtsIfInvalid_002, TestSize.Level1)
+{
+    std::shared_ptr<AVBuffer> sample = std::make_shared<AVBuffer>();
+    sample->dts_ = INT64_MAX;
+    sample->pts_ = INT64_MAX;
+    mediaDemuxer_->videoTrackId_ = NUM_0;
+    mediaDemuxer_->RestoreSamplePtsDtsIfInvalid(NUM_0, sample);
+    EXPECT_EQ(sample->dts_, INT64_MAX);
+    EXPECT_EQ(sample->pts_, INT64_MAX);
 }
 }  // namespace OHOS::Media

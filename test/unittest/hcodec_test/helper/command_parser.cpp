@@ -67,6 +67,7 @@ enum ShortOption {
     OPT_QP_MAP_VALUE,
     OPT_TARGET_QP,
     OPT_GOP_B_MODE,
+    OPT_OPEN_GOP_EN,
     OPT_CODEC_SCENARIO,
     OPT_ENABLE_ROI_BY_NB,
     OPT_MAX_INPUT_BUFFER_COUNT,
@@ -76,6 +77,9 @@ enum ShortOption {
     OPT_ROTATION,
     OPT_FLUSH_CNT,
     OPT_SCALE_MODE,
+    OPT_DEC_MODE_I,
+    OPT_VRR_ENABLE,
+    OPT_MV_UPLOAD,
 };
 
 static struct option g_longOptions[] = {
@@ -121,6 +125,7 @@ static struct option g_longOptions[] = {
     {"isAbsQpMap",       required_argument,  nullptr, OPT_IS_ABS_QP_MAP},
     {"qpMapValue",      required_argument,  nullptr, OPT_QP_MAP_VALUE},
     {"gopBMode",        required_argument,  nullptr, OPT_GOP_B_MODE},
+    {"openGopEn",       required_argument,  nullptr, OPT_OPEN_GOP_EN},
     {"enableROIByNb",   required_argument,  nullptr, OPT_ENABLE_ROI_BY_NB},
     {"scenario",        required_argument,  nullptr, OPT_CODEC_SCENARIO},
     {"maxInputBufferCount", required_argument, nullptr, OPT_MAX_INPUT_BUFFER_COUNT},
@@ -130,6 +135,9 @@ static struct option g_longOptions[] = {
     {"decThenEnc",      required_argument,  nullptr, OPT_DEC_THEN_ENC},
     {"flushCnt",        required_argument,  nullptr, OPT_FLUSH_CNT},
     {"scaleMode",       required_argument,  nullptr, OPT_SCALE_MODE},
+    {"decModeI",        required_argument,  nullptr, OPT_DEC_MODE_I},
+    {"vrrEnable",       required_argument,  nullptr, OPT_VRR_ENABLE},
+    {"mvUpload",        required_argument,  nullptr, OPT_MV_UPLOAD},
     {nullptr,           no_argument,        nullptr, OPT_UNKONWN},
 };
 
@@ -179,6 +187,7 @@ void ShowUsage()
     std::cout << " --layerCnt           target encode layerCnt, H264:2, H265:2 and 3" << std::endl;
     std::cout << " --waterMark          eg. /data/test/a.rgba,1280,720,2:16,16,1280,720" << std::endl;
     std::cout << " --gopBMode           gop mode for b frame. 1(adaptive-b mode), 2(h3b mode)" << std::endl;
+    std::cout << " --openGopEn          for b frame. 0(close gop), 1(open gop)" << std::endl;
     std::cout << " --maxInputBufferCount max input buffer count for encoder" << std::endl;
     std::cout << " --insertXpsBeforeIdr insert XPS before IDR frame. 0(disable), 1(enable)" << std::endl;
     std::cout << " [decoder only]" << std::endl;
@@ -187,6 +196,9 @@ void ShowUsage()
     std::cout << " --decThenEnc         do surface encode after surface decode" << std::endl;
     std::cout << " --flushCnt           total flush count during decoding" << std::endl;
     std::cout << " --scaleMode          target scale mode after decode, see @OH_ScalingMode" << std::endl;
+    std::cout << " --decModeI           enable decModeI. 1:enable, 0:disable" << std::endl;
+    std::cout << " --vrrEnable          enable VRR. 1:enable, 0:disable" << std::endl;
+    std::cout << " --mvUpload           enable mvUpload. 1:enable, 0:disable" << std::endl;
 }
 
 CommandOpt Parse(int argc, char *argv[])
@@ -318,6 +330,9 @@ CommandOpt Parse(int argc, char *argv[])
             case OPT_GOP_B_MODE:
                 opt.gopBMode = stol(optarg);
                 break;
+            case OPT_OPEN_GOP_EN:
+                opt.openGopEn = stol(optarg);
+                break;
             case OPT_ENABLE_ROI_BY_NB:
                 opt.enableROIByNb = stol(optarg);
                 break;
@@ -342,6 +357,15 @@ CommandOpt Parse(int argc, char *argv[])
                 break;
             case OPT_SCALE_MODE:
                 opt.scaleMode = static_cast<OH_ScalingMode>(stol(optarg));
+                break;
+            case OPT_DEC_MODE_I:
+                opt.decModeI = stol(optarg);
+                break;
+            case OPT_VRR_ENABLE:
+                opt.isVrrEnable = stol(optarg);
+                break;
+            case OPT_MV_UPLOAD:
+                opt.mvUpload = stol(optarg);
                 break;
             default:
                 break;
@@ -529,7 +553,11 @@ void CommandOpt::Print() const
     TLOGI("enableHighPerfMode : %s", isHighPerfMode ? "yes" : "no");
 
     if (gopBMode.has_value()) {
-        TLOGI("gopBMode : %d", gopBMode.value());
+        if (openGopEn.has_value()) {
+            TLOGI("gopBMode %d, %s gop", gopBMode.value(), openGopEn.value() ? "open" : "close");
+        } else {
+            TLOGI("gopBMode %d, use default close gop", gopBMode.value());
+        }
     }
     if (insertXpsBeforeIdr.has_value()) {
         TLOGI("insertXpsBeforeIdr : %d", insertXpsBeforeIdr.value());

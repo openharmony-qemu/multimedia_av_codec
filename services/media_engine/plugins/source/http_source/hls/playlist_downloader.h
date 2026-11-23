@@ -34,10 +34,10 @@ namespace Plugins {
 namespace HttpPlugin {
 struct PlayInfo {
     std::string url_;
-    double duration_;
+    uint64_t duration_ {0};  // nanoseconds
     int64_t startTimePos_ {0};
-    uint32_t offset_ {0};
-    uint32_t length_ {0};
+    int64_t offset_ {0};
+    int64_t length_ {0};
     std::string rangeUrl_;
     uint32_t streamId_ {0};
     uint64_t sumDuration_ {0};
@@ -112,8 +112,16 @@ public:
     virtual void PreParseManifest(const std::string& location) = 0;
     virtual bool IsParseAndNotifyFinished() = 0;
     virtual bool IsParseFinished() = 0;
+    // 等待 IsParseAndNotifyFinished() 成立或超时/中断，替代 PrepareToSeek 的 sleep 轮询。
+    // 默认实现：调用方自行处理回退（保持原 sleep 轮询语义）。
+    // 返回 true 表示条件成立，false 表示超时或被中断。
+    virtual bool WaitForParseAndNotifyFinished(int64_t timeoutMs)
+    {
+        (void)timeoutMs;
+        return IsParseAndNotifyFinished();
+    }
     virtual bool IsFragmentInCurrentPlayList(const std::string& url, const std::string& rangeUrl,
-        uint32_t offset, uint32_t length)
+        int64_t offset, int64_t length)
     {
         return false;
     }
@@ -177,12 +185,13 @@ protected:
     uint32_t SaveData(uint8_t* data, uint32_t len, bool notBlock);
     static void OnDownloadStatus(DownloadStatus status, std::shared_ptr<Downloader>&,
                           std::shared_ptr<DownloadRequest>& request);
+    static StatusCallbackFunc CreateRealStatusCallback(std::weak_ptr<PlayListDownloader> weakDownloader);
+    static DownloadDoneCbFunc CreateDownloadDoneCallback(std::weak_ptr<PlayListDownloader> weakDownloader);
     void DoOpen(const std::string& url);
     void DoOpenNative(const std::string& url);
     void SaveHttpHeader(const std::map<std::string, std::string>& httpHeader);
     bool ParseUriInfo(const std::string& uri);
     bool SeekTo(uint64_t offset);
-    uint64_t GetFileSize(int32_t fd);
 
 protected:
     std::shared_ptr<Downloader> downloader_;
@@ -196,7 +205,6 @@ protected:
     int32_t fd_ {-1};
     int64_t offset_ {0};
     uint64_t size_ {0};
-    uint64_t fileSize_ {0};
     Seekable seekable_ {Seekable::SEEKABLE};
     uint64_t position_ {0};
     int64_t retryStartTime_ {0};

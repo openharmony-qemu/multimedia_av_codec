@@ -22,6 +22,7 @@
 #include <mutex>
 #include <vector>
 #include "common/status.h"
+#include "mpeg4_sample_pool.h"
 
 namespace OHOS {
 namespace Media {
@@ -44,6 +45,23 @@ struct Sample {
     int32_t size;
     std::vector<uint8_t> skipSamplesInfo;
     std::unique_ptr<uint8_t[]> data;
+    // Capacity of the pooled buffer backing 'data' (0 when 'data' is not pool-owned).
+    // When the Sample is destroyed the buffer is returned to the pool for reuse
+    // instead of being freed, eliminating a per-frame heap allocation.
+    size_t dataCapacity = 0;
+    bool dataPooled = false;
+
+    Sample() = default;
+    Sample(const Sample&) = delete;
+    Sample& operator=(const Sample&) = delete;
+    Sample(Sample&&) = default;
+    Sample& operator=(Sample&&) = default;
+    ~Sample()
+    {
+        if (dataPooled && data != nullptr) {
+            Mpeg4SampleBufferPool::Recycle(data.release(), dataCapacity);
+        }
+    }
 };
 
 struct MPEG4Sample {
@@ -52,7 +70,10 @@ struct MPEG4Sample {
     bool isAnnexb = false;
     bool isVttc = false;
     uint32_t trackId = UINT32_MAX;
-    uint32_t sampleIndex = 0;
+    // UINT32_MAX marks an unassigned sample index: every delivery path (GetSeekableSample,
+    // GetUnseekableSample, AddMPEG4SampleToCacheQueue, EOS samples) assigns a real index, so a
+    // default 0 could spuriously match CheckResetXPSSendStatus's sequence-start reset.
+    uint32_t sampleIndex = UINT32_MAX;
 };
 
 struct SampleIndexView {
@@ -115,15 +136,28 @@ public:
     bool Push(std::shared_ptr<MPEG4Sample> block)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (block == nullptr || block->sample == nullptr) {
+        return PushLocked(std::move(block));
+    }
+
+    bool PushEosIfAbsent(std::shared_ptr<MPEG4Sample> block, bool& inserted)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inserted = false;
+        if (block == nullptr || block->sample == nullptr ||
+            (block->sample->flag & Sample::SampleFlag::EOS) == 0) {
             return false;
         }
-        uint64_t blockSize = 0;
-        if (!GetBlockSize(block, blockSize)) {
+        if (!samples_.empty()) {
+            const auto& tail = samples_.back();
+            if (tail != nullptr && tail->sample != nullptr &&
+                (tail->sample->flag & Sample::SampleFlag::EOS) != 0) {
+                return true;
+            }
+        }
+        if (!PushLocked(std::move(block))) {
             return false;
         }
-        samples_.push_back(std::move(block));
-        UpdateStatsOnPush(blockSize);
+        inserted = true;
         return true;
     }
 
@@ -180,6 +214,19 @@ public:
     }
 
 private:
+    bool PushLocked(std::shared_ptr<MPEG4Sample> block)
+    {
+        if (block == nullptr || block->sample == nullptr) {
+            return false;
+        }
+        uint64_t blockSize = 0;
+        if (!GetBlockSize(block, blockSize)) {
+            return false;
+        }
+        samples_.push_back(std::move(block));
+        UpdateStatsOnPush(blockSize);
+        return true;
+    }
     static bool GetBlockSize(const std::shared_ptr<MPEG4Sample>& block, uint64_t& blockSize)
     {
         if (block == nullptr || block->sample == nullptr || block->sample->size < 0) {

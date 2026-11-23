@@ -58,10 +58,12 @@ struct InstanceInfo {
     CallerInfo forwardCaller;
     AVCodecType codecType;
     uint32_t memoryUsage = 0;
+    uint32_t dmaUsage = 0;
     std::string codecName = "";
     std::time_t codecCreateTime = 0;
     VideoCodecType videoCodecType = VideoCodecType::UNKNOWN;
     CodecParamInfo codecParam;
+    bool isReclaimSubscribed = false;
 
     void Print()
     {

@@ -92,7 +92,7 @@ bool AudioBufferInfo::IsAvailable() const noexcept
 
 bool AudioBufferInfo::CheckIsEos() const noexcept
 {
-    return isEos_;
+    return isEos_.load();
 }
 
 bool AudioBufferInfo::SetBufferOwned()
@@ -103,8 +103,9 @@ bool AudioBufferInfo::SetBufferOwned()
 
 void AudioBufferInfo::SetEos(bool eos)
 {
+    std::lock_guard<std::mutex> lock(bufferAttrMutex_);
     isEos_ = eos;
-    if (isEos_) {
+    if (eos) {
         flag_ = AVCodecBufferFlag::AVCODEC_BUFFER_FLAG_EOS;
     } else {
         flag_ = AVCodecBufferFlag::AVCODEC_BUFFER_FLAG_NONE;
@@ -113,22 +114,24 @@ void AudioBufferInfo::SetEos(bool eos)
 
 void AudioBufferInfo::SetBufferAttr(const AVCodecBufferInfo &attr)
 {
+    std::lock_guard<std::mutex> lock(bufferAttrMutex_);
     info_ = attr;
 }
 
 AVCodecBufferInfo AudioBufferInfo::GetBufferAttr() const noexcept
 {
+    std::lock_guard<std::mutex> lock(bufferAttrMutex_);
     return info_;
 }
 
 AVCodecBufferFlag AudioBufferInfo::GetFlag() const noexcept
 {
-    return flag_;
+    return flag_.load();
 }
 
 bool AudioBufferInfo::CheckIsFirstFrame() const noexcept
 {
-    return isFirstFrame_;
+    return isFirstFrame_.load();
 }
 
 void AudioBufferInfo::SetFirstFrame() noexcept
@@ -163,6 +166,7 @@ uint32_t AudioBufferInfo::GetBufferSize() const noexcept
 
 bool AudioBufferInfo::ResetBuffer()
 {
+    std::lock_guard<std::mutex> lock(bufferAttrMutex_);
     isEos_ = false;
     isFirstFrame_ = false;
     isUsing = false;

@@ -828,6 +828,7 @@ HWTEST_F(SaAVCodecUnitTest, AVCodec_Server_OnOutputParamInfo_003, TestSize.Level
     EXPECT_NE(server, nullptr);
     server = nullptr;
 }
+
 // ========== GetAndUpdateCodecParmInfoByProcessName Tests ==========
 
 /**

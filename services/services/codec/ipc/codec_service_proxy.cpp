@@ -153,6 +153,22 @@ int32_t CodecServiceProxy::NotifyMemoryExchange(const bool exchangeFlag)
     return reply.ReadInt32();
 }
 
+int32_t CodecServiceProxy::SetReclaimCallback()
+{
+    MessageParcel data;
+    MessageParcel reply;
+    MessageOption option;
+
+    bool token = data.WriteInterfaceToken(CodecServiceProxy::GetDescriptor());
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(token, AVCS_ERR_INVALID_OPERATION, "Write descriptor failed!");
+
+    int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::SET_RECLAIM),
+                                        data, reply, option);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "Send request failed");
+
+    return reply.ReadInt32();
+}
+
 int32_t CodecServiceProxy::Start()
 {
     MessageParcel data;
@@ -263,6 +279,8 @@ int32_t CodecServiceProxy::GetChannelId(int32_t &channelId)
     int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::GET_CHANNEL_ID),
                                         data, reply, option);
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "LowPowerPlayer Send request failed");
+    int32_t err = reply.ReadInt32();
+    CHECK_AND_RETURN_RET_LOG(err == AVCS_ERR_OK, err, "LowPowerPlayer GetChannelId failed");
     channelId = reply.ReadInt32();
     return AVCS_ERR_OK;
 }
@@ -349,11 +367,10 @@ int32_t CodecServiceProxy::QueueInputBuffer(uint32_t index, AVCodecBufferInfo in
     bool token = data.WriteInterfaceToken(CodecServiceProxy::GetDescriptor());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(token, AVCS_ERR_INVALID_OPERATION, "Write descriptor failed!");
 
-    data.WriteUint32(index);
-
     auto listenerStub = static_cast<CodecListenerStub *>(listener_.GetRefPtr());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listenerStub != nullptr, AVCS_ERR_INVALID_OPERATION, "Listener is nullptr");
-    bool parcelRet = listenerStub->WriteInputBufferToParcel(index, data);
+    bool parcelRet = data.WriteUint32(index);
+    parcelRet = parcelRet && listenerStub->WriteInputBufferToParcel(index, data);
     CHECK_AND_RETURN_RET_LOGD_WITH_TAG(parcelRet, AVCS_ERR_INVALID_STATE, "Write parcel failed");
 
     int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::QUEUE_INPUT_BUFFER), data,
@@ -372,11 +389,10 @@ int32_t CodecServiceProxy::QueueInputBuffer(uint32_t index)
     bool token = data.WriteInterfaceToken(CodecServiceProxy::GetDescriptor());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(token, AVCS_ERR_INVALID_OPERATION, "Write descriptor failed!");
 
-    data.WriteUint32(index);
-
     auto listenerStub = static_cast<CodecListenerStub *>(listener_.GetRefPtr());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listenerStub != nullptr, AVCS_ERR_INVALID_OPERATION, "Listener is nullptr");
-    bool parcelRet = listenerStub->WriteInputBufferToParcel(index, data);
+    bool parcelRet = data.WriteUint32(index);
+    parcelRet = parcelRet && listenerStub->WriteInputBufferToParcel(index, data);
     CHECK_AND_RETURN_RET_LOGD_WITH_TAG(parcelRet, AVCS_ERR_INVALID_STATE, "Write parcel failed");
 
     int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::QUEUE_INPUT_BUFFER), data,
@@ -395,11 +411,10 @@ int32_t CodecServiceProxy::QueueInputParameter(uint32_t index)
     bool token = data.WriteInterfaceToken(CodecServiceProxy::GetDescriptor());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(token, AVCS_ERR_INVALID_OPERATION, "Write descriptor failed!");
 
-    data.WriteUint32(index);
-
     auto listenerStub = static_cast<CodecListenerStub *>(listener_.GetRefPtr());
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(listenerStub != nullptr, AVCS_ERR_INVALID_OPERATION, "Listener is nullptr");
-    bool parcelRet = listenerStub->WriteInputBufferToParcel(index, data);
+    bool parcelRet = data.WriteUint32(index);
+    parcelRet = parcelRet && listenerStub->WriteInputBufferToParcel(index, data);
     CHECK_AND_RETURN_RET_LOGD_WITH_TAG(parcelRet, AVCS_ERR_INVALID_STATE, "Write parcel failed");
 
     int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::QUEUE_INPUT_BUFFER), data,
@@ -422,7 +437,31 @@ int32_t CodecServiceProxy::GetOutputFormat(Format &format)
         Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::GET_OUTPUT_FORMAT), data, reply, option);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "Send request failed");
 
-    (void)AVCodecParcel::Unmarshalling(reply, format);
+    bool parcelRet = AVCodecParcel::Unmarshalling(reply, format);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(parcelRet, AVCS_ERR_INVALID_OPERATION, "Read parcel failed");
+    return AVCS_ERR_OK;
+}
+
+int32_t CodecServiceProxy::GetDecodedBuffer(uint32_t index, std::shared_ptr<AVBuffer> &buffer)
+{
+    buffer.reset();
+    MessageParcel data;
+    MessageParcel reply;
+    MessageOption option;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(data.WriteInterfaceToken(GetDescriptor()) && data.WriteUint32(index),
+        AVCS_ERR_INVALID_OPERATION, "Write request failed");
+    int32_t ret = Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::GET_DECODED_BUFFER),
+        data, reply, option);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "Send request failed");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(reply.ReadInt32(ret), AVCS_ERR_INVALID_OPERATION, "Read result failed");
+    if (ret != AVCS_ERR_OK) {
+        return ret;
+    }
+    auto decoded = AVBuffer::CreateAVBuffer();
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(decoded != nullptr, AVCS_ERR_NO_MEMORY, "Create decoded buffer failed");
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(decoded->ReadFromMessageParcel(reply) && decoded->memory_ != nullptr &&
+        decoded->memory_->GetSurfaceBuffer() != nullptr, AVCS_ERR_INVALID_OPERATION, "Read decoded buffer failed");
+    buffer = std::move(decoded);
     return AVCS_ERR_OK;
 }
 
@@ -504,7 +543,8 @@ int32_t CodecServiceProxy::GetInputFormat(Format &format)
         Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::GET_INPUT_FORMAT), data, reply, option);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "Send request failed");
 
-    (void)AVCodecParcel::Unmarshalling(reply, format);
+    bool parcelRet = AVCodecParcel::Unmarshalling(reply, format);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(parcelRet, AVCS_ERR_INVALID_OPERATION, "Read parcel failed");
     return AVCS_ERR_OK;
 }
 
@@ -521,7 +561,8 @@ int32_t CodecServiceProxy::GetCodecInfo(Format &format)
         Remote()->SendRequest(static_cast<uint32_t>(CodecServiceInterfaceCode::GET_CODEC_INFO), data, reply, option);
     CHECK_AND_RETURN_RET_LOG_WITH_TAG(ret == AVCS_ERR_OK, AVCS_ERR_INVALID_OPERATION, "Send request failed");
 
-    (void)AVCodecParcel::Unmarshalling(reply, format);
+    bool parcelRet = AVCodecParcel::Unmarshalling(reply, format);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(parcelRet, AVCS_ERR_INVALID_OPERATION, "Read parcel failed");
     return AVCS_ERR_OK;
 }
 

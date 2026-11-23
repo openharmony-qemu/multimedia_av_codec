@@ -162,10 +162,7 @@ public:
     static_assert(sizeof(SampleIndexEntry) == 24, "SampleIndexEntry must remain compact");
 
     using SampleIndexView = ::OHOS::Media::Plugins::MPEG4::SampleIndexView;
-    struct CttsEntry {
-        uint32_t count;
-        int32_t delta;
-    };
+    struct CttsEntry { uint32_t count; int32_t delta; };
 
     struct SdtpEntry {
         uint32_t sdtpEntryCount = 0;
@@ -536,7 +533,8 @@ private:
     void SaveSimpleEditSkipSamples(uint32_t skipOutputIndex, uint32_t skipSamples);
     Status ApplySimpleEditProjection(uint32_t rawIndex, SampleIndexView& view) const;
     uint32_t CalculateLogicalSampleCount(uint32_t rawSampleCount) const;
-    bool IsGroupedRawAudio() const;
+    uint32_t EstimateVideoDelayFromRawTimingEntries() const;
+    uint32_t EstimateSparseProjectedVideoDelay() const;
 };
 } // namespace MPEG4
 } // namespace Plugins

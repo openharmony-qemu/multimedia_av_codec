@@ -38,7 +38,7 @@ public:
     virtual int32_t SetCallback(const std::shared_ptr<AVCodecCallback> &callback);
     virtual int32_t SetCallback(const std::shared_ptr<MediaCodecCallback> &callback);
     virtual int32_t Configure(const Format &format) = 0;
-    virtual int32_t Start() = 0;
+    virtual int32_t Start(uint32_t *lackSize = nullptr) = 0;
     virtual int32_t Stop() = 0;
     virtual int32_t Flush() = 0;
     virtual int32_t Reset() = 0;
@@ -180,6 +180,18 @@ public:
         if (statisticsEventReporter_) {
             statisticsEventReporter_(type, meta);
         }
+    }
+
+    virtual int32_t GetInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>> &buffers)
+    {
+        (void)buffers;
+        return AVCODEC_ERROR_EXTEND_START;
+    }
+
+    virtual int32_t SetInputBuffers(const std::map<uint32_t, std::shared_ptr<AVBuffer>> &buffers)
+    {
+        (void)buffers;
+        return AVCODEC_ERROR_EXTEND_START;
     }
 
 private:

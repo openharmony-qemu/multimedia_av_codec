@@ -69,6 +69,8 @@ enum class AVCapabilityFeature : int32_t {
     VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER = 8,
     VIDEO_ENCODER_PREPROC_DOWNSAMPLING = 9,
     VIDEO_ENCODER_PREPROC_CROP = 10,
+    VIDEO_ENCODER_OPEN_GOP = 11,
+    VIDEO_DECODER_ONLY_I_FRAME = 12,
     MAX_VALUE
 };
 
@@ -656,6 +658,7 @@ public:
     static constexpr std::string_view AUDIO_G711A = "audio/g711a";
     static constexpr std::string_view AUDIO_COOK = "audio/cook";
     static constexpr std::string_view AUDIO_AC3 = "audio/ac3";
+    static constexpr std::string_view AUDIO_DSD = "audio/dsd";
     static constexpr std::string_view AUDIO_WMAV1 = "audio/wmav1";
     static constexpr std::string_view AUDIO_WMAV2 = "audio/wmav2";
     static constexpr std::string_view AUDIO_WMAPRO = "audio/wmapro";

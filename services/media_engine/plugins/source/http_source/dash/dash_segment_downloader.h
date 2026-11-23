@@ -52,11 +52,12 @@ struct DashBufferSegment {
         numberSeq_ = 1;
         startRangeValue_ = 0;
         endRangeValue_ = 0;
-        bufferPosHead_ = 0;
-        bufferPosTail_ = 0;
+        bufferPosHead_.store(0);
+        bufferPosTail_.store(0);
         contentLength_ = 0;
-        isEos_ = false;
+        isEos_.store(false);
         isLast_ = false;
+        isDownloading_.store(false);
     }
 
     DashBufferSegment(const DashBufferSegment& srcSegment)
@@ -70,11 +71,12 @@ struct DashBufferSegment {
         endRangeValue_ = srcSegment.endRangeValue_;
         url_ = srcSegment.url_;
         byteRange_ = srcSegment.byteRange_;
-        bufferPosHead_ = srcSegment.bufferPosHead_;
-        bufferPosTail_ = srcSegment.bufferPosTail_;
+        bufferPosHead_.store(srcSegment.bufferPosHead_.load());
+        bufferPosTail_.store(srcSegment.bufferPosTail_.load());
         contentLength_ = srcSegment.contentLength_;
-        isEos_ = srcSegment.isEos_;
+        isEos_.store(srcSegment.isEos_.load());
         isLast_ = srcSegment.isLast_;
+        isDownloading_.store(srcSegment.isDownloading_.load());
     }
 
     DashBufferSegment& operator=(const DashBufferSegment& srcSegment)
@@ -89,11 +91,12 @@ struct DashBufferSegment {
             endRangeValue_ = srcSegment.endRangeValue_;
             url_ = srcSegment.url_;
             byteRange_ = srcSegment.byteRange_;
-            bufferPosHead_ = srcSegment.bufferPosHead_;
-            bufferPosTail_ = srcSegment.bufferPosTail_;
+            bufferPosHead_.store(srcSegment.bufferPosHead_.load());
+            bufferPosTail_.store(srcSegment.bufferPosTail_.load());
             contentLength_ = srcSegment.contentLength_;
-            isEos_ = srcSegment.isEos_;
+            isEos_.store(srcSegment.isEos_.load());
             isLast_ = srcSegment.isLast_;
+            isDownloading_.store(srcSegment.isDownloading_.load());
         }
         return *this;
     }
@@ -109,15 +112,16 @@ struct DashBufferSegment {
         endRangeValue_ = dashSegment->endRangeValue_;
         url_ = dashSegment->url_;
         byteRange_ = dashSegment->byteRange_;
-        bufferPosHead_ = 0;
-        bufferPosTail_ = 0;
+        bufferPosHead_.store(0);
+        bufferPosTail_.store(0);
         contentLength_ = 0;
-        isEos_ = false;
+        isEos_.store(false);
         isLast_ = dashSegment->isLast_;
+        isDownloading_.store(false);
     }
 
     int32_t streamId_;
-    unsigned int duration_;
+    uint64_t duration_;
     unsigned int bandwidth_;
     int64_t startNumberSeq_;
     int64_t numberSeq_;
@@ -125,11 +129,20 @@ struct DashBufferSegment {
     int64_t endRangeValue_;
     std::string url_;
     std::string byteRange_;
-    size_t bufferPosHead_;
-    size_t bufferPosTail_;
+    // Read by the download chain (GetSegmentCacheState) while written by the download/buffer
+    // callbacks, so these state fields must be atomic to avoid a data race.
+    std::atomic<size_t> bufferPosHead_;
+    std::atomic<size_t> bufferPosTail_;
     size_t contentLength_;
-    bool isEos_;
-    bool isLast_;
+    std::atomic<bool> isEos_;
+    bool isLast_;           // written only while building the segment, read-only afterwards
+    std::atomic<bool> isDownloading_; // true while a request for this segment is outstanding
+};
+
+enum DashSegmentCacheState {
+    DASH_SEGMENT_NOT_CACHED = 0,
+    DASH_SEGMENT_DOWNLOADING = 1,
+    DASH_SEGMENT_CACHED = 2,
 };
 
 using SegmentDownloadDoneCbFunc = std::function<void(int streamId)>;
@@ -166,6 +179,7 @@ public:
     uint32_t GetRingBufferCapacity() const;
     void GetIp(std::string& ip);
     bool GetDownloadFinishState();
+    DashSegmentCacheState GetSegmentCacheState(int64_t streamId, int64_t numberSeq);
     std::pair<int64_t, int64_t> GetDownloadRecordData();
     void SetInterruptState(bool isInterruptNeeded);
     void SetAppUid(int32_t appUid);
@@ -177,16 +191,18 @@ public:
     void SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback);
 private:
     uint32_t SaveData(uint8_t* data, uint32_t len, bool notBlock);
-    void PutRequestIntoDownloader(unsigned int duration, int64_t startPos, int64_t endPos, const std::string &url);
+    void PutRequestIntoDownloader(uint64_t duration, int64_t startPos, int64_t endPos, const std::string &url);
+    std::shared_ptr<DownloadRequest> CreateSegmentRequest(uint64_t duration, int64_t startPos, int64_t endPos,
+                                                          const std::string &url);
     void UpdateDownloadFinished(const std::string& url, const std::string& location);
     void CloseInternal(bool isAsync, bool isClean);
     bool UpdateInitSegmentFinish();
-    uint32_t GetSegmentRemainDuration(const std::shared_ptr<DashBufferSegment>& currentSegment);
+    uint64_t GetSegmentRemainDuration(const std::shared_ptr<DashBufferSegment>& currentSegment);
     std::shared_ptr<DashInitSegment> GetDashInitSegment(int32_t streamId);
     bool CleanAllSegmentBuffer(bool isCleanAll, int64_t& remainLastNumberSeq);
     void CleanByTimeInternal(int64_t& remainLastNumberSeq, size_t& clearTail, bool& isEnd);
     void CalcClearPositionInSegment(const std::shared_ptr<DashBufferSegment> &segment,
-        uint32_t segmentKeepDuration, size_t &clearTail, bool &isEnd);
+        uint64_t segmentKeepDuration, size_t &clearTail, bool &isEnd);
     void ClearReadSegmentList();
     void UpdateInitSegmentState(int32_t currentStreamId);
     bool ReadInitSegment(uint8_t *buff, uint32_t wantReadLength, uint32_t &realReadLength,
@@ -200,7 +216,7 @@ private:
     uint32_t GetMaxReadLength(uint32_t wantReadLength, const std::shared_ptr<DashBufferSegment> &currentSegment,
                               int32_t currentStreamId) const;
     void OnWriteRingBuffer(uint32_t len);
-    void CalculateBitRate(size_t fragmentSize, double duration);
+    void CalculateBitRate(size_t fragmentSize, uint64_t duration);
     void UpdateBufferSegment(const std::shared_ptr<DashBufferSegment> &mediaSegment, uint32_t len);
     void UpdateMediaSegments(size_t bufferTail, uint32_t len);
     bool CheckLoopTimeout(int64_t startLoopTime);
@@ -211,7 +227,6 @@ private:
     void SetDownloader(std::shared_ptr<Downloader> downloader);
 
 private:
-    static constexpr uint32_t MIN_RETENTION_DURATION_MS = 5 * 1000;
     std::shared_ptr<RingBuffer> buffer_;
     std::shared_ptr<Downloader> downloader_;
     std::shared_ptr<DownloadRequest> downloadRequest_;

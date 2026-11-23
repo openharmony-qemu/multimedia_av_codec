@@ -234,7 +234,8 @@ int CodecListenerStub::HandleOnOutputFormatChanged(MessageParcel &data, bool nee
         return AVCS_ERR_OK;
     }
     Format format;
-    (void)AVCodecParcel::Unmarshalling(data, format);
+    bool parcelRet = AVCodecParcel::Unmarshalling(data, format);
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(parcelRet, AVCS_ERR_INVALID_OPERATION, "Read parcel failed");
     outputBufferCache_->ClearCaches();
     OnOutputFormatChanged(format);
     return AVCS_ERR_OK;
@@ -304,6 +305,14 @@ int CodecListenerStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Messa
 bool CodecListenerStub::OnRequestExtras(uint32_t code, MessageParcel &data)
 {
     switch (code) {
+        case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_RECLAIM): {
+            SetNeedListen(false);
+            std::shared_ptr<MediaCodecCallback> mediaCb = callback_.lock();
+            if (mediaCb != nullptr) {
+                mediaCb->OnReclaim();
+            }
+            return true;
+        }
         case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_OUTPUT_BUFFER_BINDED): {
             (void)data.ReadUint64();
             OnOutputBufferBinded(data);
