@@ -212,10 +212,17 @@ constexpr size_t DURATION_OFFSET_V1 = 24;
 constexpr size_t DIRECT_META_PATH_SIZE = 2;  // moov/meta 直接结构的路径大小
 constexpr uint8_t AOT_SBR = 5;
 constexpr uint8_t AOT_PS = 29;
+constexpr uint8_t AOT_MP3ON4_L1 = 32;  // MPEG-4 Layer 1 (MP3-on-MP4)
+constexpr uint8_t AOT_MP3ON4_L2 = 33;  // MPEG-4 Layer 2 (MP3-on-MP4)
+constexpr uint8_t AOT_MP3ON4_L3 = 34;  // MPEG-4 Layer 3 (MP3-on-MP4)
+constexpr uint8_t AOT_ALS = 36;        // MPEG-4 ALS (Audio Lossless Streaming)
 // FFmpeg ff_mpeg4audio_get_config_gb (libavcodec/mpeg4audio.c) implicit-PS probe
 // widths for the W6132 draft MP3onMP4 check: !(show_bits(gb,3) & 0x03 && !(show_bits(gb,9) & 0x3F)).
 constexpr uint8_t AAC_PS_IMPLICIT_LEADING_BITS = 3;
 constexpr uint8_t AAC_PS_IMPLICIT_TRAILING_BITS = 9;
+// FFmpeg ff_mpa_freq_tab (libavcodec/mpegaudiodata.h): MPEG-1 layer frequencies used by
+// ff_mp4_read_dec_config_descr for AOT_PS (old MP3-on-MP4 draft) when sampling_index < 3.
+constexpr uint32_t MPEG1_LAYER_FREQUENCIES[] = { 44100, 48000, 32000 };
 constexpr uint8_t AOT_AAC_MAIN = 1;
 constexpr uint8_t AOT_AAC_LC = 2;
 constexpr uint8_t AOT_AAC_SSR = 3;
@@ -3618,6 +3625,26 @@ Status MPEG4AtomParser::ParseDecoderConfigDescriptor(const uint8_t* data, uint64
     return Status::OK;
 }
 
+// Aligned with FFmpeg libavformat/isom.c mp4_audio_types: after an OTI 0x40 track is
+// mapped to AAC, the ASC audioObjectType re-classifies ALS / MP3-on-MP4 to codecs the
+// MPEG4 demuxer reports as invalid instead of exposing them as AAC.
+bool GetUnsupportedAudioObjectTypeName(uint8_t audioObjectType, std::string& codecName)
+{
+    switch (audioObjectType) {
+        case AOT_ALS:
+            codecName = "mp4als";
+            return true;
+        case AOT_PS:
+        case AOT_MP3ON4_L1:
+        case AOT_MP3ON4_L2:
+        case AOT_MP3ON4_L3:
+            codecName = "mp3on4";
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_t& sampleRate, uint32_t& channels,
     AudioChannelLayout &layout)
 {
@@ -3628,6 +3655,9 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
     FALSE_RETURN_V(bitReader.HasBits(baseConfigSize), false);
     AacConfigInfo config;
     FALSE_RETURN_V(ParseAacConfigHeader(bitReader, config), false);
+    const uint8_t headerAudioObjectType = config.audioObjectType;
+    std::string unsupportedCodecName;
+    const bool unsupportedAudio = GetUnsupportedAudioObjectTypeName(headerAudioObjectType, unsupportedCodecName);
     ParseAacConfigExtensions(bitReader, config);
     AacGaConfigInfo gaConfig;
     // A truncated GASpecificConfig must not leak half-parsed fields (e.g. a
@@ -3645,6 +3675,31 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
     sampleRate = config.sampleRate;
     channels = config.channels;
     layout = config.layout;
+    if (unsupportedAudio) {
+        // Aligned with FFmpeg ff_mp4_read_dec_config_descr (libavformat/isom.c): an OTI
+        // 0x40 track resolves to AAC first, then the ASC audioObjectType re-classifies
+        // ALS / MP3-on-MP4 to codecs the MPEG4 demuxer reports as invalid. The parsed
+        // sample_rate / channel_count are still exported (FFmpeg does the same), and
+        // AOT_PS keeps the MPEG-1 layer frequency table for sampling_index < 3.
+        if (headerAudioObjectType == AOT_PS && config.samplingFreqIndex <
+            sizeof(MPEG1_LAYER_FREQUENCIES) / sizeof(MPEG1_LAYER_FREQUENCIES[0])) {
+            sampleRate = MPEG1_LAYER_FREQUENCIES[config.samplingFreqIndex];
+        }
+        // FFmpeg reports ALS/MP3ON4 with an unspecified channel layout, so the
+        // channel count is resolved to the standard default layout (6ch -> CH_5POINT1).
+        // Keeping the AAC channel-config layout here would leak CH_5POINT1_BACK and
+        // mismatch FFmpeg.
+        if (channels > 0) {
+            layout = MPEG4AudioParser().GetDefaultChannelLayout(static_cast<int32_t>(channels));
+        }
+        SetMime(MimeType::INVALID_TYPE);
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::ORIGINAL_CODEC_NAME>(unsupportedCodecName);
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::INVALID_WIDTH);
+        MEDIA_LOG_W("Unsupported MPEG-4 audio object type " PUBLIC_LOG_U8 ", track " PUBLIC_LOG_U32
+            " reported as " PUBLIC_LOG_S, headerAudioObjectType, lastTrack_->trackIndex,
+            unsupportedCodecName.c_str());
+        return true;
+    }
     uint32_t samplePerFrame = GetAacSamplesPerFrame(config, gaConfig);
     mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(samplePerFrame);
     MEDIA_LOG_D("AAC Config: objType=" PUBLIC_LOG_U8 ", samplingIdx=" PUBLIC_LOG_U8 ", channels="

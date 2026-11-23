@@ -143,6 +143,12 @@ constexpr uint32_t AAC_TEST_AUDIO_OBJECT_TYPE_AAC_LC = 2;
 constexpr uint32_t AAC_TEST_AUDIO_OBJECT_TYPE_SBR = 5;
 constexpr uint8_t AAC_TEST_PS_CONFIG[] = {0xEC, 0x8B, 0x08, 0x00, 0x00};
 constexpr uint8_t AAC_TEST_EXPLICIT_STEREO_CONFIG[] = {0x11, 0x90};
+// id5_1.mp4 ASC: AOT=PS(29, old MP3-on-MP4 draft), samplingFreqIndex=0, channelConfiguration=6.
+constexpr uint8_t AAC_TEST_MP3ON4_PS_CONFIG[] = {0xE8, 0x35};
+// Synthetic ALS ASC: AOT=ALS(36 via 0x1F escape + 4), explicit 48 kHz sampling index,
+// channelConfiguration=2 (stereo).
+constexpr uint8_t AAC_TEST_ALS_CONFIG[] = {0xF8, 0x9E, 0x01, 0x77, 0x00, 0x40};
+constexpr int32_t AAC_TEST_MP3ON4_PS_SAMPLE_RATE = 44100;  // ff_mpa_freq_tab[0]
 constexpr uint8_t AAC_TEST_PCE_CONFIG[] = {
     0x11, 0x80, 0x04, 0xC8, 0x44,
     0x00, 0x20, 0x08, 0x84, 0x00,
@@ -7627,6 +7633,78 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPsConfig_001, TestSiz
     EXPECT_EQ(sampleRate, AAC_TEST_CORE_SAMPLE_RATE);
     EXPECT_EQ(channels, static_cast<uint32_t>(AAC_TEST_CHANNEL_COUNT));
     EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacAlsConfig_001
+ * @tc.desc: Verify an ALS ASC (AOT 36) is reported as invalid with original codec mp4als,
+ *           keeps sample rate / channels, and exports no AAC-only keys, matching FFmpeg.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacAlsConfig_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_ALS_CONFIG, sizeof(AAC_TEST_ALS_CONFIG)));
+    std::string mime;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+    std::string codecName;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    EXPECT_EQ(codecName, "mp4als");
+    AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    EXPECT_EQ(sampleFormat, AudioSampleFormat::INVALID_WIDTH);
+    int32_t sampleRate = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, AAC_TEST_PCE_SAMPLE_RATE);
+    int32_t channels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+    int32_t aacIsAdts = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_AAC_IS_ADTS>(aacIsAdts));
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacMp3On4PsConfig_001
+ * @tc.desc: Verify an AOT 29 (old MP3-on-MP4 draft) ASC is reported as invalid mp3on4,
+ *           uses the MPEG-1 layer frequency table, and exports no AAC-only keys.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacMp3On4PsConfig_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_MP3ON4_PS_CONFIG, sizeof(AAC_TEST_MP3ON4_PS_CONFIG)));
+    std::string mime;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+    std::string codecName;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    EXPECT_EQ(codecName, "mp3on4");
+    AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    EXPECT_EQ(sampleFormat, AudioSampleFormat::INVALID_WIDTH);
+    int32_t sampleRate = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, AAC_TEST_MP3ON4_PS_SAMPLE_RATE);
+    int32_t channels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    EXPECT_EQ(channels, AAC_TEST_PCE_CHANNEL_COUNT);
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::CH_5POINT1);
+    int32_t aacIsAdts = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_AAC_IS_ADTS>(aacIsAdts));
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
 }
 
 /**
