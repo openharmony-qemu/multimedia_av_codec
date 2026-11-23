@@ -1256,6 +1256,11 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_StubSurviveAfterErase_028, Test
     ASSERT_TRUE(stub != nullptr);
     sptr<IRemoteObject> object = stub->AsObject();
     ASSERT_TRUE(object != nullptr);
+    stub->codecServer_ = CodecServer::Create(TEST_INSTANCE_ID);
+    ASSERT_NE(nullptr, stub->codecServer_);
+    auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+    server->status_ = CodecServer::CONFIGURED;
+    ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
     {
         InstanceInfo info;
         info.instanceId = TEST_INSTANCE_ID;
@@ -1297,6 +1302,11 @@ HWTEST_F(ReclaimStubSurvivalTest, ReclaimManager_LateDestroyStub_029, TestSize.L
     ASSERT_TRUE(stub != nullptr);
     sptr<IRemoteObject> object = stub->AsObject();
     ASSERT_TRUE(object != nullptr);
+    stub->codecServer_ = CodecServer::Create(TEST_INSTANCE_ID + 1);
+    ASSERT_NE(nullptr, stub->codecServer_);
+    auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+    server->status_ = CodecServer::CONFIGURED;
+    ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
     {
         InstanceInfo info;
         info.instanceId = TEST_INSTANCE_ID + 1;

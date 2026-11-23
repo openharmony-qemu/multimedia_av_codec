@@ -451,5 +451,9 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
     ]
   }
 
+  if (av_codec_support_process_priority) {
+    external_deps += [ "memmgr:memmgrclient" ]
+  }
+
   resource_config_file = resource_configuration_file
 }
