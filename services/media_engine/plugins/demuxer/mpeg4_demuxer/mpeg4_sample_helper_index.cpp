@@ -707,6 +707,9 @@ Status MPEG4SampleHelper::CalculateFlatSampleSizeSummary(uint64_t rawCount)
         sampleTableSummary_.maxSampleSize = static_cast<int32_t>(defaultSize);
         return Status::OK;
     }
+    // The stts sample count must stay within the parsed stsz table.
+    FALSE_RETURN_V_NOLOG(sampleTableSummary_.rawSampleCount <= sampleSizes_.size(),
+        Status::ERROR_INVALID_DATA);
     for (uint32_t i = 0; i < sampleTableSummary_.rawSampleCount; ++i) {
         int64_t totalSize = 0;
         int32_t sampleSize = sampleSizes_[i];
