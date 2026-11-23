@@ -207,12 +207,23 @@ void DemuxerPluginInnerFuncTest::SetUp(void)
 
 void DemuxerPluginInnerFuncTest::TearDown(void)
 {
+    pluginBase_ = nullptr;
+    realSource_ = nullptr;
+    mediaSource_ = nullptr;
+    realStreamDemuxer_ = nullptr;
     dataSourceImpl_ = nullptr;
 }
 
 bool DemuxerPluginInnerFuncTest::CreateDataSource(const std::string& filePath)
 {
     cout << "file: " << filePath << endl;
+    // 先逆序清理旧对象，避免残留的陈旧 shared_ptr（如 fixture 成员未初始化时）被再次释放
+    pluginBase_ = nullptr;
+    realSource_ = nullptr;
+    mediaSource_ = nullptr;
+    realStreamDemuxer_ = nullptr;
+    dataSourceImpl_ = nullptr;
+
     mediaSource_ = std::make_shared<MediaSource>(filePath);
     realSource_ = std::make_shared<Source>();
     realSource_->SetSource(mediaSource_);
