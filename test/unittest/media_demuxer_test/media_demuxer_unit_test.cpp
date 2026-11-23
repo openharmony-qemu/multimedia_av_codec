@@ -2848,4 +2848,3 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SeekWindowFastConsumeChain_0200, Tes
     task->Stop();
 }
 }
-
