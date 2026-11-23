@@ -72,6 +72,7 @@ constexpr int32_t KILL_BY_PID_APP_INDEX = 3;
 constexpr uint32_t KILL_BY_PID_DMA_USAGE = 900;
 constexpr uint32_t KILL_BY_PID_UNTOUCHED_FREED_MEM = 1234;
 constexpr char KILL_BY_PID_BUNDLE_NAME[] = "com.avcodec.reclaim.kill";
+constexpr int32_t KILL_BY_PID_VICTIM_PRIORITY = 500;  // above KILL_PRIORITY_THRESHOLD (250)
 
 // AVCodecServerManager::SetReclaimSubscribed() / UpdateInstanceDmaUsage() / UpdateInstanceInitInfo()
 constexpr pid_t SERVER_MANAGER_TEST_PID = 7990;
@@ -116,7 +117,18 @@ constexpr pid_t SORT_PID_A = 7986;
 constexpr pid_t SORT_PID_B = 7987;
 constexpr pid_t SORT_PID_C = 7988;
 constexpr int32_t SORT_FIRST_INSTANCE_ID = 97900;
+constexpr int32_t SORT_SECOND_INSTANCE_ID = 97901;
+constexpr int32_t SORT_THIRD_INSTANCE_ID = 97902;
 constexpr int32_t SORT_TRIGGER_PRIORITY = 0;
+constexpr int32_t SORT_PRIORITY_LOW = 100;
+constexpr int32_t SORT_PRIORITY_MID = 200;
+constexpr int32_t SORT_PRIORITY_HIGH = 300;
+constexpr int32_t SORT_PRIORITY_OTHER = 500;  // any priority: these pids are not the trigger
+constexpr uint32_t SORT_DMA_LOW = 100;
+constexpr uint32_t SORT_DMA_MID = 200;
+constexpr uint32_t SORT_DMA_HIGH = 300;
+constexpr uint32_t SORT_DMA_EXTRA = 400;
+constexpr uint32_t SORT_CANDIDATE_COUNT = 3;
 constexpr pid_t KILL_SORT_TRIGGER_PID = 7960;
 constexpr pid_t KILL_SORT_PID_A = 7961;
 constexpr pid_t KILL_SORT_PID_B = 7962;
@@ -208,7 +220,7 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_NotHeldBySharedPtr
 
 /**
  * @tc.name: VideoDecReclaimCoverage_NoCallback_002
- * @tc.desc: OnReclaim without any registered callback: the reclaimed flag is set, nothing is 
+ * @tc.desc: OnReclaim without any registered callback: the reclaimed flag is set, nothing is
  *           dispatched and no crash happens
  * @tc.type: FUNC
  */
@@ -678,7 +690,7 @@ protected:
         KillCandidate victim;
         victim.pid = KILL_BY_PID_EXTERNAL_PID;
         victim.dmaUsage = KILL_BY_PID_DMA_USAGE;
-        victim.priority = 500;
+        victim.priority = KILL_BY_PID_VICTIM_PRIORITY;
         victim.isExternal = true;
         victim.bundleName = KILL_BY_PID_BUNDLE_NAME;
         victim.appIndex = KILL_BY_PID_APP_INDEX;
@@ -690,7 +702,7 @@ protected:
         KillCandidate victim;
         victim.pid = KILL_BY_PID_INTERNAL_PID;
         victim.dmaUsage = KILL_BY_PID_DMA_USAGE;
-        victim.priority = 500;
+        victim.priority = KILL_BY_PID_VICTIM_PRIORITY;
         victim.isExternal = false;
         return victim;
     }
@@ -1507,9 +1519,9 @@ protected:
     // one hardware decoder instance per pid, dma usage increasing from A to C
     static void AddCandidateInstances()
     {
-        AddInstance(SORT_PID_A, SORT_FIRST_INSTANCE_ID, 100);
-        AddInstance(SORT_PID_B, SORT_FIRST_INSTANCE_ID + 1, 200);
-        AddInstance(SORT_PID_C, SORT_FIRST_INSTANCE_ID + 2, 300);
+        AddInstance(SORT_PID_A, SORT_FIRST_INSTANCE_ID, SORT_DMA_LOW);
+        AddInstance(SORT_PID_B, SORT_SECOND_INSTANCE_ID, SORT_DMA_MID);
+        AddInstance(SORT_PID_C, SORT_THIRD_INSTANCE_ID, SORT_DMA_HIGH);
     }
 
     static void Cleanup()
@@ -1534,28 +1546,31 @@ HWTEST_F(ServerManagerSortCandidateTest, ReclaimManager_SortCandidates_PriorityQ
     auto &mgr = AVCodecServerManager::GetInstance();
     uint32_t beforeCount = mgr.CountTotalHwDec();
     AddCandidateInstances();
-    ASSERT_EQ(beforeCount + 3, mgr.CountTotalHwDec());
+    ASSERT_EQ(beforeCount + SORT_CANDIDATE_COUNT, mgr.CountTotalHwDec());
 
     // priority query failure: reclaim is suspended, no candidate is returned
     Memory::MemMgrClientTest::SetGetProcessPriorityResult(Memory::MemMgrClientTest::PROCESS_PRIORITY_QUERY_FAILED);
     EXPECT_TRUE(mgr.SortReclaimCandidates(SORT_TRIGGER_PID).empty());
 
     // the trigger process has no priority entry: reclaim is suspended as well
-    Memory::MemMgrClientTest::SetProcessPriorities({{SORT_PID_A, 500}, {SORT_PID_B, 500}, {SORT_PID_C, 500}});
+    Memory::MemMgrClientTest::SetProcessPriorities(
+        {{SORT_PID_A, SORT_PRIORITY_OTHER}, {SORT_PID_B, SORT_PRIORITY_OTHER}, {SORT_PID_C, SORT_PRIORITY_OTHER}});
     EXPECT_TRUE(mgr.SortReclaimCandidates(SORT_TRIGGER_PID).empty());
 
     // query succeeded and the trigger has a priority: candidates are sorted by priority, highest first
-    Memory::MemMgrClientTest::SetProcessPriorities({
-        {SORT_TRIGGER_PID, SORT_TRIGGER_PRIORITY}, {SORT_PID_A, 100}, {SORT_PID_B, 300}, {SORT_PID_C, 200}});
+    Memory::MemMgrClientTest::SetProcessPriorities({{SORT_TRIGGER_PID, SORT_TRIGGER_PRIORITY},
+                                                    {SORT_PID_A, SORT_PRIORITY_LOW},
+                                                    {SORT_PID_B, SORT_PRIORITY_HIGH},
+                                                    {SORT_PID_C, SORT_PRIORITY_MID}});
     auto candidates = mgr.SortReclaimCandidates(SORT_TRIGGER_PID);
-    ASSERT_EQ(3u, candidates.size());
+    ASSERT_EQ(SORT_CANDIDATE_COUNT, candidates.size());
     EXPECT_EQ(SORT_PID_B, candidates[0].pid);
     EXPECT_EQ(SORT_PID_C, candidates[1].pid);
     EXPECT_EQ(SORT_PID_A, candidates[2].pid);
-    EXPECT_EQ(300, candidates[0].priority);
-    EXPECT_EQ(200, candidates[1].priority);
-    EXPECT_EQ(100, candidates[2].priority);
-    EXPECT_EQ(300u, candidates[1].dmaUsage);
+    EXPECT_EQ(SORT_PRIORITY_HIGH, candidates[0].priority);
+    EXPECT_EQ(SORT_PRIORITY_MID, candidates[1].priority);
+    EXPECT_EQ(SORT_PRIORITY_LOW, candidates[2].priority);
+    EXPECT_EQ(SORT_DMA_HIGH, candidates[1].dmaUsage);
 }
 
 /**
@@ -1568,25 +1583,23 @@ HWTEST_F(ServerManagerSortCandidateTest, ReclaimManager_SortCandidates_SamePrior
 {
     auto &mgr = AVCodecServerManager::GetInstance();
     uint32_t beforeCount = mgr.CountTotalHwDec();
-    constexpr uint32_t samePriority = 200;
-    // pid A owns two instances (dma 100 and 400), pid B owns one (dma 200): all of them share one priority
-    AddInstance(SORT_PID_A, SORT_FIRST_INSTANCE_ID, 100);
-    AddInstance(SORT_PID_A, SORT_FIRST_INSTANCE_ID + 1, 400);
-    AddInstance(SORT_PID_B, SORT_FIRST_INSTANCE_ID + 2, samePriority);
-    ASSERT_EQ(beforeCount + 3, mgr.CountTotalHwDec());
+    // pid A owns two instances (dma low and extra), pid B owns one (dma mid): all of them share one priority
+    AddInstance(SORT_PID_A, SORT_FIRST_INSTANCE_ID, SORT_DMA_LOW);
+    AddInstance(SORT_PID_A, SORT_SECOND_INSTANCE_ID, SORT_DMA_EXTRA);
+    AddInstance(SORT_PID_B, SORT_THIRD_INSTANCE_ID, SORT_DMA_MID);
+    ASSERT_EQ(beforeCount + SORT_CANDIDATE_COUNT, mgr.CountTotalHwDec());
 
-    Memory::MemMgrClientTest::SetProcessPriorities({
-        {SORT_TRIGGER_PID, SORT_TRIGGER_PRIORITY},
-        {SORT_PID_A, static_cast<int32_t>(samePriority)},
-        {SORT_PID_B, static_cast<int32_t>(samePriority)}});
+    Memory::MemMgrClientTest::SetProcessPriorities({{SORT_TRIGGER_PID, SORT_TRIGGER_PRIORITY},
+                                                    {SORT_PID_A, SORT_PRIORITY_MID},
+                                                    {SORT_PID_B, SORT_PRIORITY_MID}});
     auto candidates = mgr.SortReclaimCandidates(SORT_TRIGGER_PID);
-    ASSERT_EQ(3u, candidates.size());
+    ASSERT_EQ(SORT_CANDIDATE_COUNT, candidates.size());
     // same priority: the dma usage decides, the largest one comes first
-    EXPECT_EQ(400u, candidates[0].dmaUsage);
+    EXPECT_EQ(SORT_DMA_EXTRA, candidates[0].dmaUsage);
     EXPECT_EQ(SORT_PID_A, candidates[0].pid);
-    EXPECT_EQ(samePriority, candidates[1].dmaUsage);
+    EXPECT_EQ(SORT_DMA_MID, candidates[1].dmaUsage);
     EXPECT_EQ(SORT_PID_B, candidates[1].pid);
-    EXPECT_EQ(100u, candidates[2].dmaUsage);
+    EXPECT_EQ(SORT_DMA_LOW, candidates[2].dmaUsage);
     EXPECT_EQ(SORT_PID_A, candidates[2].pid);
 }
 

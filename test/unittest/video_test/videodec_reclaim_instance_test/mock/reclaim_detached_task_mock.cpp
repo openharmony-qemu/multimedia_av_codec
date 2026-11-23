@@ -24,32 +24,32 @@
 namespace OHOS {
 namespace MediaAVCodec {
 namespace {
-std::atomic<int32_t> gCreateErrCode{0};
-std::atomic<int32_t> gDetachedTaskStartCount{0};
-std::atomic<int32_t> gDetachedTaskDroppedCount{0};
+std::atomic<int32_t> g_createErrCode{0};
+std::atomic<int32_t> g_detachedTaskStartCount{0};
+std::atomic<int32_t> g_detachedTaskDroppedCount{0};
 } // namespace
 
 namespace ReclaimTestMock {
 void SetDetachedTaskCreateErrCode(int32_t errCode)
 {
-    gCreateErrCode.store(errCode);
+    g_createErrCode.store(errCode);
 }
 
 void ResetDetachedTaskMock()
 {
-    gCreateErrCode.store(0);
-    gDetachedTaskStartCount.store(0);
-    gDetachedTaskDroppedCount.store(0);
+    g_createErrCode.store(0);
+    g_detachedTaskStartCount.store(0);
+    g_detachedTaskDroppedCount.store(0);
 }
 
 int32_t GetDetachedTaskStartCount()
 {
-    return gDetachedTaskStartCount.load();
+    return g_detachedTaskStartCount.load();
 }
 
 int32_t GetDetachedTaskDroppedCount()
 {
-    return gDetachedTaskDroppedCount.load();
+    return g_detachedTaskDroppedCount.load();
 }
 } // namespace ReclaimTestMock
 
@@ -57,10 +57,10 @@ namespace ThreadUtils {
 namespace Detail {
 int StartDetachedTaskImpl(void *(*entry)(void *), void (*deleter)(void *), void *task)
 {
-    gDetachedTaskStartCount.fetch_add(1);
-    int32_t errCode = gCreateErrCode.load();
+    g_detachedTaskStartCount.fetch_add(1);
+    int32_t errCode = g_createErrCode.load();
     if (errCode != 0) {
-        gDetachedTaskDroppedCount.fetch_add(1);
+        g_detachedTaskDroppedCount.fetch_add(1);
         deleter(task);
         return errCode;
     }
@@ -68,7 +68,7 @@ int StartDetachedTaskImpl(void *(*entry)(void *), void (*deleter)(void *), void 
     pthread_attr_t attr;
     int ret = pthread_attr_init(&attr);
     if (ret != 0) {
-        gDetachedTaskDroppedCount.fetch_add(1);
+        g_detachedTaskDroppedCount.fetch_add(1);
         deleter(task);
         return ret;
     }
@@ -78,7 +78,7 @@ int StartDetachedTaskImpl(void *(*entry)(void *), void (*deleter)(void *), void 
     ret = pthread_create(&tid, &attr, entry, task);
     (void)pthread_attr_destroy(&attr);
     if (ret != 0) {
-        gDetachedTaskDroppedCount.fetch_add(1);
+        g_detachedTaskDroppedCount.fetch_add(1);
         deleter(task);
         return ret;
     }
