@@ -792,16 +792,6 @@ extern const char *OH_MD_KEY_AUDIO_VIVID_METADATA;
  */
 extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_LTR_FRAME_COUNT;
 /**
- * @brief Key for querying the maximum ROI count supported by the video encoder, value type is int32_t.
- * You should query the count through interface {@link OH_AVCapability_GetFeatureProperties}
- * with enum {@link VIDEO_ENCODER_ROI}. It is only used in query. If the encoder does not support
- * ROI encoding, the returned count is 0.
- *
- * @syscap SystemCapability.Multimedia.Media.CodecBase
- * @since 26.1.0
- */
-extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT;
-/**
  * @brief Key for enable the temporal scalability mode, value type is int32_t (0 or 1): 1 is enabled, 0 otherwise.
  * The default value is 0. To query supported, you should use the interface {@link OH_AVCapability_IsFeatureSupported}
  * with enum {@link VIDEO_ENCODER_TEMPORAL_SCALABILITY}. This is an optional key that applies only to video encoding.
@@ -1615,6 +1605,16 @@ extern const char *OH_MD_KEY_VIDEO_SET_DMABUF_NAME_SUFFIX;
  * @since 26.1.0
  */
 extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
+
+/**
+ * @brief Key for querying the maximum ROI count supported by the video encoder, value type is int32_t.
+ * You should query the count through interface {@link OH_AVCapability_GetFeatureProperties}
+ * with enum {@link VIDEO_ENCODER_ROI}. It is only used in query. If the encoder does not support
+ * ROI encoding, the returned count is 0.
+ *
+ * @since 26.1.0
+ */
+extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT;
 
 /**
  * @brief Media type.
