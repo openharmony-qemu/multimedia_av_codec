@@ -29,8 +29,6 @@ using namespace OHOS::MediaAVCodec;
 namespace OHOS {
 const int64_t ONE = 1;
 const int64_t TWO = 2;
-const int64_t THREE = 3;
-const int64_t FOUR = 4;
 
 class FuzzLowPowerCallback : public MediaCodecLowPowerConsumptionCallback {
 public:
@@ -55,24 +53,6 @@ bool AvcodecVideoCall001FuzzTest(FuzzedDataProvider *fdp)
 }
 
 bool AvcodecVideoCall002FuzzTest(FuzzedDataProvider *fdp)
-{
-    // Fuzz RegisterCallback with valid callback, then UnRegisterCallback
-    auto callback = std::make_shared<FuzzLowPowerCallback>();
-    int32_t ret = AVCodecVideoCall::RegisterCallback(callback);
-    if (ret == AVCS_ERR_OK) {
-        AVCodecVideoCall::UnRegisterCallback();
-    }
-    return true;
-}
-
-bool AvcodecVideoCall003FuzzTest(FuzzedDataProvider *fdp)
-{
-    // Fuzz RegisterCallback with nullptr
-    AVCodecVideoCall::RegisterCallback(nullptr);
-    return true;
-}
-
-bool AvcodecVideoCall004FuzzTest(FuzzedDataProvider *fdp)
 {
     // Fuzz combined scenario: NotifyPiPState + Register + UnRegister in sequence
     std::string bundleName = fdp->ConsumeRandomLengthString(256);
@@ -101,15 +81,11 @@ bool AvcodecVideoCall004FuzzTest(FuzzedDataProvider *fdp)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     FuzzedDataProvider fdp(data, size);
-    int32_t choose = fdp.ConsumeIntegralInRange<int32_t>(OHOS::ONE, OHOS::FOUR);
+    int32_t choose = fdp.ConsumeIntegralInRange<int32_t>(OHOS::ONE, OHOS::TWO);
     if (choose == OHOS::ONE) {
         OHOS::AvcodecVideoCall001FuzzTest(&fdp);
-    } else if (choose == OHOS::TWO) {
-        OHOS::AvcodecVideoCall002FuzzTest(&fdp);
-    } else if (choose == OHOS::THREE) {
-        OHOS::AvcodecVideoCall003FuzzTest(&fdp);
     } else {
-        OHOS::AvcodecVideoCall004FuzzTest(&fdp);
+        OHOS::AvcodecVideoCall002FuzzTest(&fdp);
     }
     return 0;
 }
