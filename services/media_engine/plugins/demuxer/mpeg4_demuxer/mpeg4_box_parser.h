@@ -274,6 +274,11 @@ private:
     Plugins::DemuxerMode demuxerMode_ {Plugins::DemuxerMode::FULL_PARSE};
     int32_t movieTimeScale_ = 1;
     MediaInfo mediaInfo_;
+    // FFmpeg keeps one "location" metadata key: the last udta/loci box wins, and the value is
+    // parsed once after moov parsing. mpeg4 defers parsing the same way so a later location
+    // (including an unparseable one) replaces earlier GPS values instead of merging them.
+    std::string locationString_;
+    bool locationSeen_ = false;
     // Per-track flag: first AAC sample is reached by the FFmpeg probe window.
     std::vector<uint8_t> aacProbeReachedFlags_;
     Seekable seekable_;
@@ -332,6 +337,7 @@ private:
     std::string GetMetadataKey(uint32_t atomType, ParseContext* ctx);
     bool SetMetadataValue(const std::string& key, const std::string& value, bool isTrackMetadata = false);
     void ParseLocationString(const std::string& locationStr);
+    void ApplyParsedLocation();
     // 辅助轨相关辅助函数
     void InferTrackTypeFromMime(const std::string& mimeType);
     Status ProcessAuxiliaryHandler(MPEG4Atom currentAtom, ParseContext* parseCtx);

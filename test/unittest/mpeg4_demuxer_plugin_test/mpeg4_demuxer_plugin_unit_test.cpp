@@ -1907,11 +1907,19 @@ struct AtomParserTestContext {
     }
 };
 
-std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
+std::vector<uint8_t> BuildMinimalMvhdBox()
 {
     // ftyp + moov{mvhd} is enough for MPEG4ParseHeader to mark moovFound_ and then scan to EOF,
     // where fewer than DEFAULT_HEAD_SIZE (8) trailing bytes must be tolerated like FFmpeg.
     auto mvhd = BuildMinimalMvhdAtom();
+    return mvhd;
+}
+
+std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
+{
+    // ftyp + moov{mvhd} is enough for MPEG4ParseHeader to mark moovFound_ and then scan to EOF,
+    // where fewer than DEFAULT_HEAD_SIZE (8) trailing bytes must be tolerated like FFmpeg.
+    auto mvhd = BuildMinimalMvhdBox();
     auto moov = BuildAtomHeader(mvhd.size(), Plugins::MPEG4::FourccType("moov"), false);
     moov.insert(moov.end(), mvhd.begin(), mvhd.end());
     auto ftyp = BuildFtypAtom();
@@ -1919,6 +1927,26 @@ std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
     file.insert(file.end(), ftyp.begin(), ftyp.end());
     file.insert(file.end(), moov.begin(), moov.end());
     file.insert(file.end(), trailingBytes, 0x00);
+    return file;
+}
+
+std::vector<uint8_t> BuildMp4WithMoovChildren(const std::vector<std::vector<uint8_t>>& moovChildren)
+{
+    auto mvhd = BuildMinimalMvhdBox();
+    std::vector<uint8_t> moovPayload = mvhd;
+    for (const auto& child : moovChildren) {
+        moovPayload.insert(moovPayload.end(), child.begin(), child.end());
+    }
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    std::vector<uint8_t> ftypPayload;
+    AppendU32(ftypPayload, 0x69736F6D); // "isom"
+    AppendU32(ftypPayload, 0); // minor version
+    auto ftyp = BuildAtomHeader(ftypPayload.size(), Plugins::MPEG4::FourccType("ftyp"), false);
+    ftyp.insert(ftyp.end(), ftypPayload.begin(), ftypPayload.end());
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
     return file;
 }
 
@@ -13463,6 +13491,95 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetLocationMetaAltitude_
     float altitude = 0.0f;
     ASSERT_TRUE(format.Get<Tag::MEDIA_ALTITUDE>(altitude));
     EXPECT_FLOAT_EQ(altitude, altitudeValue);
+}
+
+std::vector<uint8_t> BuildItunesXyzBox(const std::string& value)
+{
+    std::vector<uint8_t> dataPayload;
+    AppendU32(dataPayload, 1); // dataType: UTF-8
+    AppendU32(dataPayload, 0); // reserved
+    dataPayload.insert(dataPayload.end(), value.begin(), value.end());
+    auto dataBox = BuildAtomHeader(dataPayload.size(), Plugins::MPEG4::FourccType("data"), false);
+    dataBox.insert(dataBox.end(), dataPayload.begin(), dataPayload.end());
+    auto ilstXyz = BuildAtomHeader(dataBox.size(), Plugins::MPEG4::FourccType("\xA9xyz"), false);
+    ilstXyz.insert(ilstXyz.end(), dataBox.begin(), dataBox.end());
+    auto ilst = BuildAtomHeader(ilstXyz.size(), Plugins::MPEG4::FourccType("ilst"), false);
+    ilst.insert(ilst.end(), ilstXyz.begin(), ilstXyz.end());
+    std::vector<uint8_t> metaPayload;
+    AppendU32(metaPayload, 0); // version/flags
+    metaPayload.insert(metaPayload.end(), ilst.begin(), ilst.end());
+    auto meta = BuildAtomHeader(metaPayload.size(), Plugins::MPEG4::FourccType("meta"), false);
+    meta.insert(meta.end(), metaPayload.begin(), metaPayload.end());
+    return meta;
+}
+
+std::vector<uint8_t> BuildRawXyzBox(const std::string& value)
+{
+    std::vector<uint8_t> rawPayload;
+    rawPayload.emplace_back(static_cast<uint8_t>(value.size() >> 8));
+    rawPayload.emplace_back(static_cast<uint8_t>(value.size()));
+    rawPayload.insert(rawPayload.end(), {0x00, 0x00}); // language
+    rawPayload.insert(rawPayload.end(), value.begin(), value.end());
+    auto rawXyz = BuildAtomHeader(rawPayload.size(), Plugins::MPEG4::FourccType("\xA9xyz"), false);
+    rawXyz.insert(rawXyz.end(), rawPayload.begin(), rawPayload.end());
+    return rawXyz;
+}
+
+std::vector<uint8_t> BuildLociBox()
+{
+    // Binary loci: version/flags + language + empty place + role + lon/lat/alt int32.
+    std::vector<uint8_t> lociPayload = {0x00, 0x00, 0x00, 0x00, 0x55, 0xC4, 0x00, 0x00,
+        0x00, 0x30, 0x1A, 0x7E, 0x00, 0x34, 0x7F, 0x60, 0x00, 0x3D, 0x00, 0x00};
+    auto loci = BuildAtomHeader(lociPayload.size(), Plugins::MPEG4::FourccType("loci"), false);
+    loci.insert(loci.end(), lociPayload.begin(), lociPayload.end());
+    return loci;
+}
+
+std::vector<uint8_t> BuildUdtaBox(const std::vector<std::vector<uint8_t>>& children)
+{
+    std::vector<uint8_t> udtaPayload;
+    for (const auto& child : children) {
+        udtaPayload.insert(udtaPayload.end(), child.begin(), child.end());
+    }
+    auto udta = BuildAtomHeader(udtaPayload.size(), Plugins::MPEG4::FourccType("udta"), false);
+    udta.insert(udta.end(), udtaPayload.begin(), udtaPayload.end());
+    return udta;
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_LocationLastBoxWins_001
+ * @tc.desc: Verify the last udta location box replaces earlier GPS values like FFmpeg's single
+ *           "location" metadata key: a later two-token ©xyz clears altitude, and a later
+ *           unparseable comma-format ©xyz clears all GPS keys (loci + ©xyz file).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LocationLastBoxWins_001, TestSize.Level1)
+{
+    auto meta = BuildItunesXyzBox("+40.6892-074.0445+10.000/");
+    auto rawXyz = BuildRawXyzBox("+40.680-074.500/");
+    auto file = BuildMp4WithMoovChildren({BuildUdtaBox({meta, rawXyz})});
+    AtomParserTestContext context(file);
+    EXPECT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+
+    float latitude = 0.0f;
+    float longitude = 0.0f;
+    float altitude = 0.0f;
+    ASSERT_TRUE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(latitude));
+    ASSERT_TRUE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(longitude));
+    EXPECT_FLOAT_EQ(latitude, 40.68f);
+    EXPECT_FLOAT_EQ(longitude, -74.5f);
+    EXPECT_FALSE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_ALTITUDE>(altitude));
+
+    auto loci = BuildLociBox();
+    auto commaXyz = BuildRawXyzBox("+52,4976+48,1035/");
+    auto lociFile = BuildMp4WithMoovChildren({BuildUdtaBox({loci, commaXyz})});
+    AtomParserTestContext lociContext(lociFile);
+    EXPECT_EQ(lociContext.parser.MPEG4ParseHeader(lociContext.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(latitude));
+    EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(longitude));
+    EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_ALTITUDE>(altitude));
 }
 
 } // namespace Media

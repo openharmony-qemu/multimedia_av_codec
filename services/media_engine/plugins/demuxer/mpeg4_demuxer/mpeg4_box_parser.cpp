@@ -5104,7 +5104,8 @@ bool MPEG4AtomParser::SetMetadataValue(const std::string& key, const std::string
         }
         return true;
     } else if (key == "location") {
-        ParseLocationString(trimmedValue);
+        locationString_ = trimmedValue;
+        locationSeen_ = true;
         return true;
     }
     return false;
@@ -5378,8 +5379,16 @@ Status MPEG4AtomParser::ParseLoci(MPEG4Atom currentAtom, int32_t depth, ParseCon
         locationStream << std::setprecision(ALTITUDE_PRECISION) << altitude;
     }
     std::string locationStr = locationStream.str();
-    ParseLocationString(locationStr);
+    locationString_ = locationStr;
+    locationSeen_ = true;
     return ret;
+}
+
+void MPEG4AtomParser::ApplyParsedLocation()
+{
+    if (locationSeen_) {
+        ParseLocationString(locationString_);
+    }
 }
 
 static const char* GetID3v1GenreString(uint8_t genreNumber)
@@ -6178,6 +6187,7 @@ Status MPEG4AtomParser::MPEG4ParseHeader(const std::shared_ptr<DataSource>& sour
     FALSE_RETURN_V_MSG_E(pendingSampleTableStatus_ == Status::OK, pendingSampleTableStatus_,
         "MPEG4 parse failed due to invalid sample tables");
     CalculateMPEG4Attributes();
+    ApplyParsedLocation();
     return ret;
 }
 
