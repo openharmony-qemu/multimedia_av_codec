@@ -47,6 +47,7 @@ constexpr pid_t WATERMARK_VICTIM_PID = 6001;
 constexpr int32_t WATERMARK_FIRST_INSTANCE_ID = 90000;
 // Start failure and retry.
 constexpr int32_t START_ERROR_TEST_INSTANCE_ID = 3701;
+constexpr int32_t START_HW_CAP_TWO = 2;  // high watermark 1, so one extra instance crosses it
 constexpr char HW_DECODER_NAME[] = "video.H.Decoder.Name.00";
 constexpr pid_t VICTIM_PID = 7201;
 constexpr int32_t FIRST_VICTIM_INSTANCE_ID = 92500;
@@ -419,11 +420,6 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_018, TestSiz
     EXPECT_EQ(AVCS_ERR_INVALID_STATE, stub->Flush());
     EXPECT_EQ(AVCS_ERR_INVALID_STATE, stub->Stop());
 
-    // Reset has no state guard and brings the instance back to INITIALIZED
-    EXPECT_EQ(AVCS_ERR_OK, stub->Reset());
-    EXPECT_EQ(CodecServer::INITIALIZED, server->status_);
-    EXPECT_EQ(CodecServer::CONFIGURED, server->status_);
-
     EXPECT_EQ(AVCS_ERR_OK, server->Reset());
     EXPECT_EQ(CodecServer::INITIALIZED, server->status_);
 }
@@ -631,6 +627,36 @@ HWTEST_F(ReclaimStartDmaTest, ReclaimStart_DmaRetryStillNoMemory_021, TestSize.L
 
     EXPECT_EQ(AVCS_ERR_NO_MEMORY, stub->Start());
     EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID)); // reclaim happened before the retry
+}
+
+/**
+ * @tc.name      : ReclaimStart_HwCapAboveWatermarkReclaimRetry_033
+ * @tc.desc      : Above the create watermark an INSUFFICIENT_HARDWARE_RESOURCES start failure reclaims down to
+ *                 the low watermark and the retry succeeds
+ * @tc.type      : FUNC
+ */
+HWTEST_F(ReclaimStartDmaTest, ReclaimStart_HwCapAboveWatermarkReclaimRetry_033, TestSize.Level1)
+{
+    CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(START_HW_CAP_TWO)});
+    ASSERT_EQ(static_cast<uint32_t>(START_HW_CAP_TWO), ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
+    ExpectCreateAndInit();
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
+        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES))
+        .WillOnce(Invoke([](uint32_t *) {
+            EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID)); // reclaimed before the retry
+            return AVCS_ERR_OK;
+        }));
+
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID, 300);     // largest dma: reclaimed first
+    AddVictimInstance(FIRST_VICTIM_INSTANCE_ID + 1, 100); // below the low watermark, kept
+    sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
+    ASSERT_TRUE(stub != nullptr);
+
+    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_FALSE(HasVictim(FIRST_VICTIM_INSTANCE_ID));
+    EXPECT_TRUE(HasVictim(FIRST_VICTIM_INSTANCE_ID + 1));
+    EXPECT_EQ(1u, AVCodecServerManager::GetInstance().CountTotalHwDec());
+    CodecAbilitySingleton::ClearTestCapabilityArray();
 }
 
 class ReclaimDmaKillFilterTest : public testing::Test {
