@@ -370,8 +370,7 @@ void M3U8::PrepareDecrptionKeys(std::shared_ptr<Tag>& tag)
     NZERO_LOG(memcpy_s(oldIv, sizeof(oldIv), iv_, sizeof(iv_)));
     bool oldHasExplicitIv = hasExplicitIv_.load();
     ParseKey(std::static_pointer_cast<AttributesTag>(tag));
-    auto keyTag = std::static_pointer_cast<AttributesTag>(tag);
-    auto keyUri = keyTag ? keyTag->GetAttributeByName("URI") : nullptr;
+    auto keyUri = std::static_pointer_cast<AttributesTag>(tag)->GetAttributeByName("URI");
     FALSE_RETURN(keyUri != nullptr);
     if (oldKeyUri != nullptr && keyUri_ != nullptr && *oldKeyUri == *keyUri_ &&
         oldMethod != nullptr && method_ != nullptr && *oldMethod == *method_ &&
@@ -903,16 +902,7 @@ void M3U8::DownloadKey(bool isKey)
         return;
     }
 
-    if (sourceLoader_ != nullptr) {
-        downloader_ = std::make_shared<Downloader>("hlsSourceKey", sourceLoader_);
-    } else {
-        downloader_ = std::make_shared<Downloader>("hlsSourceKey");
-    }
-
-    if (downloader_ != nullptr && downloadCallback_ != nullptr) {
-        downloader_->SetDownloadCallback(downloadCallback_);
-    }
-    downloader_->Init();
+    InitKeyDownloader();
     auto weakDownloader = weak_from_this();
     keyDataSave_ = [weakDownloader](uint8_t *&&data, uint32_t &&len, bool &&notBlock, uint64_t &&keyIndex) -> uint32_t {
         auto shareDownloader = weakDownloader.lock();
@@ -947,6 +937,20 @@ void M3U8::DownloadKey(bool isKey)
     downloadRequest_->SetRequestType(RequestType::HLS_KEY);
     downloader_->Download(downloadRequest_, -1);
     downloader_->Start();
+}
+
+void M3U8::InitKeyDownloader()
+{
+    if (sourceLoader_ != nullptr) {
+        downloader_ = std::make_shared<Downloader>("hlsSourceKey", sourceLoader_);
+    } else {
+        downloader_ = std::make_shared<Downloader>("hlsSourceKey");
+    }
+
+    if (downloader_ != nullptr && downloadCallback_ != nullptr) {
+        downloader_->SetDownloadCallback(downloadCallback_);
+    }
+    downloader_->Init();
 }
 
 uint32_t M3U8::SaveData(uint8_t *data, uint32_t len, bool notBlock, uint64_t keyIndex)
@@ -1272,7 +1276,7 @@ void M3U8MasterPlaylist::CreateVariantStream(const std::shared_ptr<Tag>& tag)
         if (codecs && IsVideoStream(codecs->QuotedString())) {
             stream->isVideo_ = true;
             if (firstVideoStream_ == nullptr) {
-                firstVideoStream_= stream;
+                firstVideoStream_ = stream;
             }
             if (stream->bandWidth_ <= BAND_WIDTH_LIMIT) {
                 defaultVariant_ = stream; // play last stream
@@ -1317,52 +1321,71 @@ void M3U8MasterPlaylist::ParseMediaStreamInfo(std::shared_ptr<Tag> &tag)
     FALSE_RETURN(IsAttributesSection(tag->GetType()));
     auto item = std::static_pointer_cast<AttributesTag>(tag);
     auto uriAttribute = item->GetAttributeByName("URI");
-    if (uriAttribute) {
-        auto curUriValue = uriAttribute->QuotedString();
-        auto uri = UriJoin(uri_, curUriValue);
-        auto m3u8 = std::make_shared<M3U8>(uri, curUriValue, tagMasterMap_, monitorStatusCallback_, sourceLoader_);
-        if (m3u8 != nullptr && downloadCallback_ != nullptr) {
-            m3u8->SetDownloadCallback(downloadCallback_);
-        }
-        auto media = std::make_shared<M3U8Media>(curUriValue, uri, m3u8);
-        FALSE_RETURN_MSG(media != nullptr, "UpdateMasterPlaylist memory not enough");
-        media->sessionKeyIndex_ = sessionKeyIndex_;
-        media->streamId_ = ++defaultStreamId_;
-        auto typeAttr = item->GetAttributeByName("TYPE");
-        if (typeAttr) {
-            std::string type = typeAttr->QuotedString();
-            auto it = kTypeMap.find(type);
-            media->type_ = (it != kTypeMap.end()) ? it->second : M3U8MediaType::M3U8_N_MEDIA_TYPES;
-        }
-        auto setStringAttr = [&item](const std::string& name, std::string& target) {
-            if (auto attr = item->GetAttributeByName(name.c_str())) {
-                target = attr->QuotedString();
-            }
-        };
+    FALSE_RETURN(uriAttribute != nullptr);
+    auto media = BuildMediaFromUriAttribute(item, uriAttribute);
+    FALSE_RETURN_MSG(media != nullptr, "UpdateMasterPlaylist memory not enough");
+    ParseMediaStreamAttributes(item, media);
+    AppendMediaByType(media);
+}
 
-        auto setBoolAttr = [&item](const std::string& name, bool& target) {
-            if (auto attr = item->GetAttributeByName(name.c_str())) {
-                target = (attr->QuotedString() == "YES");
-            }
-        };
+std::shared_ptr<M3U8Media> M3U8MasterPlaylist::BuildMediaFromUriAttribute(
+    const std::shared_ptr<AttributesTag>& item, const std::shared_ptr<Attribute>& uriAttribute)
+{
+    auto curUriValue = uriAttribute->QuotedString();
+    auto uri = UriJoin(uri_, curUriValue);
+    auto m3u8 = std::make_shared<M3U8>(uri, curUriValue, tagMasterMap_, monitorStatusCallback_, sourceLoader_);
+    if (m3u8 != nullptr && downloadCallback_ != nullptr) {
+        m3u8->SetDownloadCallback(downloadCallback_);
+    }
+    auto media = std::make_shared<M3U8Media>(curUriValue, uri, m3u8);
+    if (media == nullptr) {
+        return nullptr;
+    }
+    media->sessionKeyIndex_ = sessionKeyIndex_;
+    media->streamId_ = ++defaultStreamId_;
+    auto typeAttr = item->GetAttributeByName("TYPE");
+    if (typeAttr) {
+        std::string type = typeAttr->QuotedString();
+        auto it = kTypeMap.find(type);
+        media->type_ = (it != kTypeMap.end()) ? it->second : M3U8MediaType::M3U8_N_MEDIA_TYPES;
+    }
+    return media;
+}
 
-        setStringAttr("GROUP-ID", media->groupID_);
-        setStringAttr("NAME", media->name_);
-        setStringAttr("CHANNELS", media->channels_);
-        setStringAttr("LANGUAGE", media->lang_);
-        setStringAttr("INSTREAM-ID", media->instreamId_);
-        setStringAttr("CHARACTERISTICS", media->characteristics_);
-
-        setBoolAttr("DEFAULT", media->isDefault_);
-        setBoolAttr("AUTOSELECT", media->autoSelect_);
-        setBoolAttr("FORCED", media->forced_);
-
-        if (media->type_ == M3U8MediaType::M3U8_MEDIA_TYPE_AUDIO) {
-            audioList_.emplace_back(media);
+void M3U8MasterPlaylist::ParseMediaStreamAttributes(const std::shared_ptr<AttributesTag>& item,
+    const std::shared_ptr<M3U8Media>& media)
+{
+    auto setStringAttr = [&item](const std::string& name, std::string& target) {
+        if (auto attr = item->GetAttributeByName(name.c_str())) {
+            target = attr->QuotedString();
         }
-        if (media->type_ == M3U8MediaType::M3U8_MEDIA_TYPE_SUBTITLES) {
-            subtitlesList_.emplace_back(media);
+    };
+
+    auto setBoolAttr = [&item](const std::string& name, bool& target) {
+        if (auto attr = item->GetAttributeByName(name.c_str())) {
+            target = (attr->QuotedString() == "YES");
         }
+    };
+
+    setStringAttr("GROUP-ID", media->groupID_);
+    setStringAttr("NAME", media->name_);
+    setStringAttr("CHANNELS", media->channels_);
+    setStringAttr("LANGUAGE", media->lang_);
+    setStringAttr("INSTREAM-ID", media->instreamId_);
+    setStringAttr("CHARACTERISTICS", media->characteristics_);
+
+    setBoolAttr("DEFAULT", media->isDefault_);
+    setBoolAttr("AUTOSELECT", media->autoSelect_);
+    setBoolAttr("FORCED", media->forced_);
+}
+
+void M3U8MasterPlaylist::AppendMediaByType(const std::shared_ptr<M3U8Media>& media)
+{
+    if (media->type_ == M3U8MediaType::M3U8_MEDIA_TYPE_AUDIO) {
+        audioList_.emplace_back(media);
+    }
+    if (media->type_ == M3U8MediaType::M3U8_MEDIA_TYPE_SUBTITLES) {
+        subtitlesList_.emplace_back(media);
     }
 }
 

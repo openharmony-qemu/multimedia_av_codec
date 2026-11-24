@@ -18,6 +18,7 @@
 
 #include <vector>
 #include <map>
+#include <mutex>
 #include <utility>
 #include "avcodec_common.h"
 #include "avcodec_sysevent.h"
@@ -153,7 +154,8 @@ public:
     void UpdateDownloadFinished(const std::string& url, const std::string& location);
     std::map<std::string, std::string> GetHttpHeader();
     void SetCallback(const std::shared_ptr<Callback>& cb);
-    void SetAppUid(int32_t appUid);
+    // 经基类指针（HlsSegmentManager::playlistDownloader_）多态调用，须为 virtual
+    virtual void SetAppUid(int32_t appUid);
     virtual size_t GetSegmentOffset(uint32_t tsIndex)
     {
         return 0;
@@ -174,6 +176,9 @@ public:
     virtual void UpdateStreamInfo() = 0;
     virtual HlsSegmentType GetSegType(uint32_t streamId) = 0;
     void SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback);
+    // Inject the sniffer's Downloader (live RCP session) so the playlist request reuses the
+    // probe connection. Passing nullptr falls back to the self-built downloader saved at inject.
+    void SetDownloader(std::shared_ptr<Downloader> downloader);
     std::shared_ptr<MediaSourceLoaderCombinations> GetSourceLoader();
     void SetSourceLoader(std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader);
     virtual void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) {}
@@ -195,11 +200,13 @@ protected:
 
 protected:
     std::shared_ptr<Downloader> downloader_;
+    std::shared_ptr<Downloader> selfDownloader_; // saved during SetDownloader for fallback
     std::shared_ptr<DownloadRequest> downloadRequest_;
     std::shared_ptr<Task> updateTask_;
     DataSaveFunc dataSave_;
     StatusCallbackFunc statusCallback_;
     std::string playList_;
+    std::mutex playListMutex_;   // 保护 playList_ 读写（下载回调线程 / 用户控制线程）
     bool startedDownloadStatus_ {false};
     std::map<std::string, std::string> httpHeader_ {};
     int32_t fd_ {-1};

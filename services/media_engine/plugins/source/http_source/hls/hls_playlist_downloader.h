@@ -118,6 +118,7 @@ private:
     void NotifyDateRanges(const std::list<std::shared_ptr<DateRange>>& dateRanges,
         const std::shared_ptr<PlayListChangeCallback>& callback);
     void StartLiveUpdateIfNeeded(const std::shared_ptr<M3U8MasterPlaylist>& master);
+    bool TruncatePlayListToFirstTsTags(std::string& backUpPlayList);
 
     // master_变量保护
     void SetThreadSafeMaster(std::shared_ptr<M3U8MasterPlaylist> master);

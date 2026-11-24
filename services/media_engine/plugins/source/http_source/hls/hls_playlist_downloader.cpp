@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2026 Huawei Device Co., Ltd.
+ * Copyright (c) 2024-2025 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -212,12 +212,23 @@ void HlsPlayListDownloader::Clone(std::shared_ptr<PlayListDownloader> ptr)
     isParseFinished_.store(other->isParseFinished_.load());
     initResolution_ = other->initResolution_;
     SetThreadSafeCurrentVariant(other->currentVariant_);
-    playList_ = other->playList_;
+    std::string otherPlayList;
+    {
+        std::lock_guard<std::mutex> lock(other->playListMutex_);
+        otherPlayList = other->playList_;
+    }
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_ = std::move(otherPlayList);
+    }
     audioStreamId_.store(other->audioStreamId_.load());
     subtitleStreamId_.store(other->subtitleStreamId_.load());
     isClone_.store(true);
     ParseManifest("", false);
-    playList_.clear();
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_.clear();
+    }
 }
 
 void HlsPlayListDownloader::OnMasterReady(bool needAudioManager, bool needSubtitlesManager)
@@ -502,8 +513,7 @@ void HlsPlayListDownloader::UpdateLiveBaseOffset(const std::vector<M3U8Segment>&
                 liveBaseOffset_ = normalizedSeq * avgDuration;
             }
         } else if (firstSeq < lastFirstSeq_) {
-            MEDIA_LOG_W("Sequence number decreased. from: %{public}" PRId64
-                        " to: %{public}" PRId64, lastFirstSeq_, firstSeq);
+            MEDIA_LOG_W("Sequence number decreased. from: %{public}ld to: %{public}ld", lastFirstSeq_, firstSeq);
         } else if (lastFirstSeq_ >= 0 && firstSeq > lastFirstSeq_) {
             int64_t removedCount = firstSeq - lastFirstSeq_;
             int64_t avgDuration = GetAverageDuration(lastSegDurations_, files);
@@ -720,7 +730,12 @@ void HlsPlayListDownloader::ParseManifest(const std::string& location, bool isPr
     auto beforeMaster = GetThreadSafeMaster();
     if (!beforeMaster) {
         std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader = GetSourceLoader();
-        SetThreadSafeMaster(std::make_shared<M3U8MasterPlaylist>(playList_, url_, initResolution_, httpHeader_,
+        std::string playListContent;
+        {
+            std::lock_guard<std::mutex> lock(playListMutex_);
+            playListContent = playList_;
+        }
+        SetThreadSafeMaster(std::make_shared<M3U8MasterPlaylist>(playListContent, url_, initResolution_, httpHeader_,
             statusCallback_));
         auto master = GetThreadSafeMaster();
         FALSE_RETURN_NOLOG(master != nullptr);
@@ -839,41 +854,47 @@ void HlsPlayListDownloader::UpdateMasterAndNotifyList(bool isPreParse)
 
 bool HlsPlayListDownloader::UpdatePlaylists(bool isSimple)
 {
+    // 短临界区仅快照 playList_，避免持 playListMutex_ 执行全量重解析
+    std::string playListCopy;
+    {
+        std::lock_guard<std::mutex> listLock(playListMutex_);
+        playListCopy = playList_;
+    }
     std::lock_guard<std::mutex> lock(mediaMutex_);
     bool ret = false;
     auto master = GetThreadSafeMaster();
     auto currentVariant = GetThreadSafeCurrentVariant();
     if (isSimple) {
-        bool isNeedClean = isParseFinished_ || playList_.find(M3U8_END_TAG) != std::string::npos;
+        bool isNeedClean = isParseFinished_ || playListCopy.find(M3U8_END_TAG) != std::string::npos;
         if (currentAudio_ && currentAudio_->m3u8_) {
-            ret = currentAudio_->m3u8_->Update(playList_, isNeedClean, master->totalKeyIndex_);
+            ret = currentAudio_->m3u8_->Update(playListCopy, isNeedClean, master->totalKeyIndex_);
             master->isParseSuccess_ = ret;
             master->totalKeyIndex_ += currentAudio_->m3u8_->keyIndex_;
             currentAudio_->m3u8_->keyIndex_ = 0;
         } else if (currentSubtitles_ && currentSubtitles_->m3u8_) {
-            ret = currentSubtitles_->m3u8_->Update(playList_, isNeedClean, master->totalKeyIndex_);
+            ret = currentSubtitles_->m3u8_->Update(playListCopy, isNeedClean, master->totalKeyIndex_);
             master->isParseSuccess_ = ret;
             master->totalKeyIndex_ += currentSubtitles_->m3u8_->keyIndex_;
             currentSubtitles_->m3u8_->keyIndex_ = 0;
         } else if (currentVariant && currentVariant->m3u8_) {
-            ret = currentVariant->m3u8_->Update(playList_, isNeedClean, master->totalKeyIndex_);
+            ret = currentVariant->m3u8_->Update(playListCopy, isNeedClean, master->totalKeyIndex_);
             master->isParseSuccess_ = ret;
             master->totalKeyIndex_ += currentVariant->m3u8_->keyIndex_;
             currentVariant->m3u8_->keyIndex_ = 0;
         } else {}
     } else {
         if (currentAudio_ && currentAudio_->m3u8_) {
-            ret = currentAudio_->m3u8_->Update(playList_, true, master->totalKeyIndex_);
+            ret = currentAudio_->m3u8_->Update(playListCopy, true, master->totalKeyIndex_);
             master->totalKeyIndex_ += currentAudio_->m3u8_->keyIndex_;
             currentAudio_->m3u8_->keyIndex_ = 0;
         } else if (currentSubtitles_ && currentSubtitles_->m3u8_) {
-            ret = currentSubtitles_->m3u8_->Update(playList_, true, master->totalKeyIndex_);
+            ret = currentSubtitles_->m3u8_->Update(playListCopy, true, master->totalKeyIndex_);
             master->totalKeyIndex_ += currentSubtitles_->m3u8_->keyIndex_;
             currentSubtitles_->m3u8_->keyIndex_ = 0;
         } else {
             currentVariant = master->defaultVariant_;
             if (currentVariant && currentVariant->m3u8_) {
-                ret = currentVariant->m3u8_->Update(playList_, true, master->totalKeyIndex_);
+                ret = currentVariant->m3u8_->Update(playListCopy, true, master->totalKeyIndex_);
                 master->totalKeyIndex_ += currentVariant->m3u8_->keyIndex_;
                 currentVariant->m3u8_->keyIndex_ = 0;
             }
@@ -933,10 +954,30 @@ void HlsPlayListDownloader::PreParseManifest(const std::string& location)
     if (master && master->isSimple_) {
         return;
     }
+    std::string backUpPlayList;
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        if (!TruncatePlayListToFirstTsTags(backUpPlayList)) {
+            return;
+        }
+    }
+    isParseFinished_ = false;
+    ParseManifest(location, true);
+    // Restore full m3u8 for the final ParseManifest in UpdateDownloadFinished.
+    // The pre-parsed fragments will be cleared by M3U8::Update(isNeedCleanFiles=true)
+    // before re-parsing, so no duplication occurs.
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_ = backUpPlayList;
+    }
+}
+
+bool HlsPlayListDownloader::TruncatePlayListToFirstTsTags(std::string& backUpPlayList)
+{
     if (playList_.find(M3U8_START_TAG) == std::string::npos ||
         playList_.find(M3U8_END_TAG) != std::string::npos ||
         playList_.find(M3U8_X_MAP_TAG) != std::string::npos) {
-        return;
+        return false;
     }
     int tsNum = 0;
     std::string::size_type tsIndex = 0;
@@ -960,13 +1001,11 @@ void HlsPlayListDownloader::PreParseManifest(const std::string& location)
         tsIndex += tsTagSize;
     }
     if (tsNum < MIN_PRE_PARSE_NUM) {
-        return;
+        return false;
     }
-    std::string backUpPlayList = playList_;
+    backUpPlayList = playList_;
     playList_ = playList_.substr(0, lastTsTagIndex).append(tsTag);
-    isParseFinished_ = false;
-    ParseManifest(location, true);
-    playList_ = backUpPlayList;
+    return true;
 }
 
 void HlsPlayListDownloader::SelectBitRate(uint32_t bitRate)

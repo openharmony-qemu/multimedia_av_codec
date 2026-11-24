@@ -43,15 +43,18 @@ constexpr int MIN_WIDTH = 480;
 constexpr int SECOND_WIDTH = 720;
 constexpr int THIRD_WIDTH = 1080;
 constexpr uint32_t SAMPLE_INTERVAL = 1000; // Sampling time interval: ms
-constexpr int START_PLAY_DELAY_THRESHOLD = 128 * 1024;
+constexpr int START_PLAY_WATER_LINE = 128 * 1024;
 constexpr int DATA_USAGE_INTERVAL = 300 * 1000;
 constexpr double ZERO_THRESHOLD = 1e-9;
+constexpr size_t PLAY_WATER_LINE = 5 * 1024;
 constexpr int IS_DOWNLOAD_MIN_BIT = 100; // Determine whether it is downloading
 constexpr uint32_t DURATION_CHANGE_AMOUT_MILLISECONDS = 500;
 constexpr int SEEK_STATUS_RETRY_TIMES = 100;
 constexpr int SEEK_STATUS_SLEEP_TIME = 50;
 constexpr uint64_t CURRENT_BIT_RATE = 200 * 1024; // bps
 constexpr int32_t ONE_SECONDS = static_cast<int32_t>(S_2_MS);
+constexpr float CACHE_LEVEL_1 = 0.5;
+constexpr float DEFAULT_CACHE_TIME = 1;
 constexpr int TRANSFER_SIZE_RATE_2 = 2;
 constexpr int TRANSFER_SIZE_RATE_3 = 3;
 constexpr int TRANSFER_SIZE_RATE_4 = 4;
@@ -112,6 +115,7 @@ HlsSegmentManager::HlsSegmentManager(int expectBufferDuration, bool userDefinedD
     } else {
         cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
         cacheMediaBuffer_->Init(maxCacheBufferSize_, CHUNK_SIZE);
+        bufferingTime_.store(static_cast<size_t>(steadyClock_.ElapsedMilliseconds()));
         totalBufferSize_ = maxCacheBufferSize_;
         memorySize_ = maxCacheBufferSize_;
     }
@@ -151,12 +155,14 @@ HlsSegmentManager::HlsSegmentManager(const std::shared_ptr<HlsSegmentManager> &o
     } else {
         cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
         cacheMediaBuffer_->Init(maxCacheBufferSize_, CHUNK_SIZE);
+        bufferingTime_.store(static_cast<size_t>(steadyClock_.ElapsedMilliseconds()));
         totalBufferSize_ = maxCacheBufferSize_;
         memorySize_ = maxCacheBufferSize_;
     }
     sourceLoader_ = other->sourceLoader_;
     mimeType_ = other->mimeType_;
-    httpHeader_ = other->httpHeader_;
+    // Bug32: other 为可能存活的共享对象，经锁内快照读其 httpHeader_，避免读撕裂
+    httpHeader_ = other->GetHttpHeaderSnapshot();
     timeoutInterval_ = MAX_BUFFERING_TIME_OUT;
     MEDIA_LOG_I("HLS copy constructor size: " PUBLIC_LOG_ZU ", type: %{public}d", totalBufferSize_, type_);
 }
@@ -204,10 +210,12 @@ void HlsSegmentManager::Init()
         return shareDownloader->SaveData(std::forward<decltype(data)>(data), std::forward<decltype(len)>(len),
             std::forward<decltype(notBlock)>(notBlock));
     };
+    // Bug32: Init 可能与 SaveHttpHeader 并发，锁内快照 httpHeader_ 后使用
+    auto httpHeaderSnapshot = GetHttpHeaderSnapshot();
     if (sourceLoader_ != nullptr) {
-        playlistDownloader_ = std::make_shared<HlsPlayListDownloader>(httpHeader_, sourceLoader_);
+        playlistDownloader_ = std::make_shared<HlsPlayListDownloader>(httpHeaderSnapshot, sourceLoader_);
     } else {
-        playlistDownloader_ = std::make_shared<HlsPlayListDownloader>(httpHeader_, nullptr);
+        playlistDownloader_ = std::make_shared<HlsPlayListDownloader>(httpHeaderSnapshot, nullptr);
     }
     if (playlistDownloader_ != nullptr && downloadCallback_ != nullptr) {
         playlistDownloader_->SetDownloadCallback(downloadCallback_);
@@ -216,6 +224,7 @@ void HlsSegmentManager::Init()
     playlistDownloader_->Init();
     playlistDownloader_->SetSourceStatisticsDfx(reportInfo_, IsHlsFmp4());
     writeBitrateCaculator_ = std::make_shared<WriteBitrateCaculator>();
+    waterLineAbove_ = PLAY_WATER_LINE;
     steadyClock_.Reset();
     loopInterruptClock_.Reset();
 }
@@ -223,6 +232,16 @@ void HlsSegmentManager::Init()
 void HlsSegmentManager::SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback)
 {
     downloadCallback_ = callback;
+}
+
+void HlsSegmentManager::InjectDownloader(std::shared_ptr<Downloader> downloader)
+{
+    // Forward to the playlist downloader: the m3u8 request is what benefits from reusing the
+    // sniffer's session. The media-segment downloader_ ("hlsMedia") stays self-built since
+    // segments are independent requests.
+    if (playlistDownloader_ != nullptr) {
+        playlistDownloader_->SetDownloader(downloader);
+    }
 }
 
 void HlsSegmentManager::SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId)
@@ -238,14 +257,20 @@ HlsSegmentManager::~HlsSegmentManager()
     if (downloader_ != nullptr) {
         downloader_->Stop(false);
     }
-    cacheMediaBuffer_ = nullptr;
+    // Bug12(#176): dataSave_ 回调经 weak_from_this 持有本对象 shared_ptr，Stop(false) 后仍可能有
+    // 在飞的 SaveData 正在访问 cacheMediaBuffer_；此处置空须持 cacheBufferMutex_，
+    // 与写路径快照（GetCacheMediaBufferSnapshot）互斥，消除判空与使用之间的 TOCTOU 窗口
+    {
+        AutoLock lock(cacheBufferMutex_);
+        cacheMediaBuffer_ = nullptr;
+    }
     if (playlistDownloader_ != nullptr) {
         playlistDownloader_ = nullptr;
     }
     SetAesDecryptor(nullptr);
     MEDIA_LOG_I("%{public}" PRIu64 " ~HlsSegmentManager dtor out, type: %{public}d, "
         "writeTsIndex: " PUBLIC_LOG_U32 " writeOffset: " PUBLIC_LOG_U64, avcodecUniqueId_, type_,
-        writeTsIndex_, writeOffset_);
+        writeTsIndex_.load(), writeOffset_.load());
     FALSE_RETURN_MSG(reportInfo_ != nullptr, "reportInfo_ is nullptr");
     FALSE_RETURN_MSG(downloader_ != nullptr, "downloader_ is nullptr");
     reportInfo_->ca_ = downloader_->GetCertIssuerNames();
@@ -287,42 +312,66 @@ void HlsSegmentManager::EvictFragmentMapIfNeeded(std::map<std::string, bool>& fr
 
 void HlsSegmentManager::PutRequestIntoDownloader(const PlayInfo& playInfo)
 {
-    {
-        std::lock_guard<std::mutex> lock(fragmentMapMutex_);
-        auto it = fragmentDownloadStart.find(playInfo.url_);
-        if (it != fragmentDownloadStart.end() && it->second) {
-            MEDIA_LOG_I("PutRequestIntoDownloader playinfo is repeat");
-            writeTsIndex_ > 0 ? writeTsIndex_-- : 0;
-            return;
-        }
+    if (IsFragmentRepeatRequest(playInfo.url_)) {
+        return;
     }
     StatusCallbackFunc realStatusCallback = nullptr;
     DownloadDoneCbFunc downloadDoneCallback = nullptr;
     SetDownloaderRequestCb(realStatusCallback, downloadDoneCallback);
     RequestInfo requestInfo;
     requestInfo.url = playInfo.rangeUrl_.empty() ? playInfo.url_ : playInfo.rangeUrl_;
-    requestInfo.httpHeader = httpHeader_;
+    // Bug32: 锁内快照 httpHeader_，与 SaveHttpHeader 写入互斥，避免 map 读撕裂
+    requestInfo.httpHeader = GetHttpHeaderSnapshot();
     bool isRequestWholeFile = playInfo.rangeUrl_.empty() ? true : playInfo.length_ <= 0;
     currentSequence_ = playInfo.sequence_;
     SetDownloadRequest(std::make_shared<DownloadRequest>(playInfo.duration_, dataSave_,
                                                          realStatusCallback, requestInfo, isRequestWholeFile));
-    {
-        std::lock_guard<std::mutex> lock(fragmentMapMutex_);
-        EvictFragmentMapIfNeeded(fragmentDownloadStart, "fragmentDownloadStart");
-        fragmentDownloadStart[playInfo.url_] = true;
-    }
+    MarkFragmentDownloadStart(playInfo.url_);
     int64_t startTimePos = playInfo.startTimePos_;
     curUrl_ = playInfo.rangeUrl_.empty() ? playInfo.url_ : playInfo.rangeUrl_;
-    if (writeTsIndex_ == 0) {
-        readOffset_ = SpliceOffset(writeTsIndex_, 0);
-        MEDIA_LOG_I("HLS PutRequest init readOffset." PUBLIC_LOG_U64 ", type: %{public}d", readOffset_, type_);
-        readTsIndex_.store(writeTsIndex_);
-        MEDIA_LOG_I("readTsIndex_, PutRequestIntoDownloader init readTsIndex_." PUBLIC_LOG_U32 ", type: %{public}d",
-            readTsIndex_.load(), type_);
-    }
+    InitReadIndexOnFirstRequest();
     writeOffset_ = SpliceOffset(writeTsIndex_, 0);
     MEDIA_LOG_I("HLS PutRequestIntoDownloader update writeOffset_: " PUBLIC_LOG_U64 " writeTsIndex_: " PUBLIC_LOG_U32
-        ", streamId: " PUBLIC_LOG_U32 ", type: %{public}d", writeOffset_, writeTsIndex_, playInfo.streamId_, type_);
+        ", streamId: " PUBLIC_LOG_U32 ", type: %{public}d", writeOffset_.load(), writeTsIndex_.load(),
+        playInfo.streamId_, type_);
+    UpdateTsStorageAndIndexMap(playInfo.url_);
+    UpdateAesDecryptor(playInfo);
+    ConfigureAndDownload(playInfo, isRequestWholeFile, startTimePos, downloadDoneCallback);
+}
+
+bool HlsSegmentManager::IsFragmentRepeatRequest(const std::string& url)
+{
+    std::lock_guard<std::mutex> lock(fragmentMapMutex_);
+    auto it = fragmentDownloadStart.find(url);
+    if (it != fragmentDownloadStart.end() && it->second) {
+        MEDIA_LOG_I("PutRequestIntoDownloader playinfo is repeat");
+        writeTsIndex_ > 0 ? writeTsIndex_-- : 0;
+        return true;
+    }
+    return false;
+}
+
+void HlsSegmentManager::MarkFragmentDownloadStart(const std::string& url)
+{
+    std::lock_guard<std::mutex> lock(fragmentMapMutex_);
+    EvictFragmentMapIfNeeded(fragmentDownloadStart, "fragmentDownloadStart");
+    fragmentDownloadStart[url] = true;
+}
+
+void HlsSegmentManager::InitReadIndexOnFirstRequest()
+{
+    if (writeTsIndex_ != 0) {
+        return;
+    }
+    readOffset_ = SpliceOffset(writeTsIndex_, 0);
+    MEDIA_LOG_I("HLS PutRequest init readOffset." PUBLIC_LOG_U64 ", type: %{public}d", readOffset_.load(), type_);
+    readTsIndex_.store(writeTsIndex_.load());
+    MEDIA_LOG_I("readTsIndex_, PutRequestIntoDownloader init readTsIndex_." PUBLIC_LOG_U32 ", type: %{public}d",
+        readTsIndex_.load(), type_);
+}
+
+void HlsSegmentManager::UpdateTsStorageAndIndexMap(const std::string& url)
+{
     {
         AutoLock lock(tsInfoMutex_);
         if (tsStorageInfo_.find(writeTsIndex_) == tsStorageInfo_.end()) {
@@ -331,14 +380,12 @@ void HlsSegmentManager::PutRequestIntoDownloader(const PlayInfo& playInfo)
     }
     {
         std::lock_guard<std::mutex> lock(infoIndexMapMutex_);
-        InfoIndexMap_.writeMap[writeTsIndex_] = playInfo.url_;
+        InfoIndexMap_.writeMap[writeTsIndex_] = url;
     }
-    UpdateAesDecryptor(playInfo);
-    ConfigureAndDownload(playInfo, isRequestWholeFile, startTimePos, downloadDoneCallback);
 }
 
-void HlsSegmentManager::ConfigureAndDownload(const PlayInfo& playInfo, bool isRequestWholeFile, int64_t startTimePos,
-    DownloadDoneCbFunc downloadDoneCallback)
+void HlsSegmentManager::ConfigureAndDownload(const PlayInfo& playInfo, bool isRequestWholeFile,
+    int64_t startTimePos, DownloadDoneCbFunc downloadDoneCallback)
 {
     auto downloadRequest = GetDownloadRequest();
     {
@@ -402,6 +449,8 @@ std::shared_ptr<AesDecryptor> HlsSegmentManager::GetAesDecryptor()
 
 void HlsSegmentManager::SaveHttpHeader(const std::map<std::string, std::string>& httpHeader)
 {
+    // Bug32: 与 PutRequestIntoDownloader/Init 等读点互斥，保护 std::map 赋值不撕裂
+    std::lock_guard<std::mutex> lock(httpHeaderMutex_);
     httpHeader_ = httpHeader;
 }
 
@@ -429,8 +478,12 @@ void HlsSegmentManager::InitCacheWithDuration()
         totalBufferSize_, minBufferSize_, maxCacheBufferSize_, type_);
     auto expectBufferSize = static_cast<size_t>(expectDuration_ * CURRENT_BIT_RATE);
     totalBufferSize_ = std::max(std::min(expectBufferSize, maxCacheBufferSize_), minBufferSize_);
-    cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
-    cacheMediaBuffer_->Init(totalBufferSize_, CHUNK_SIZE);
+    // 持 cacheBufferMutex_ 置换，与 SaveData 写路径快照互斥，避免置换期间的撕裂读/UAF (#176)
+    {
+        AutoLock lock(cacheBufferMutex_);
+        cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
+        cacheMediaBuffer_->Init(totalBufferSize_, CHUNK_SIZE);
+    }
     memorySize_ = totalBufferSize_;
 }
 
@@ -532,19 +585,19 @@ void HlsSegmentManager::HandleFfmpegReadback(uint64_t ffmpegOffset)
     AutoLock lock(tsInfoMutex_);
     if (curTsHaveRead >= readBack) {
         readOffset_ -= readBack;
-        MEDIA_LOG_D("HLS Read back, current ts, update readOffset: " PUBLIC_LOG_U64 ", type: %{public}d", readOffset_,
-            type_);
+        MEDIA_LOG_D("HLS Read back, current ts, update readOffset: " PUBLIC_LOG_U64 ", type: %{public}d",
+            readOffset_.load(), type_);
     } else {
         if (readTsIndex_.load() == 0) {
             readOffset_ = 0; // Cross ts readback, but this is the first ts, so reset readOffset.
-            MEDIA_LOG_W("HLS Read back, this is the first ts: " PUBLIC_LOG_U64 ", type: %{public}d", readOffset_,
+            MEDIA_LOG_W("HLS Read back, this is the first ts: " PUBLIC_LOG_U64 ", type: %{public}d", readOffset_.load(),
                 type_);
             return;
         }
         if (tsStorageInfo_.find(readTsIndex_.load() - 1) == tsStorageInfo_.end()) {
             readOffset_ = readOffset_ > curTsHaveRead ? readOffset_ - curTsHaveRead : 0;
             MEDIA_LOG_W("HLS Read back, last ts is not ready, update readOffset to readTsIndex head: "
-                PUBLIC_LOG_U64 ", type: %{public}d", readOffset_, type_);
+                PUBLIC_LOG_U64 ", type: %{public}d", readOffset_.load(), type_);
             return;
         }
         readTsIndex_.fetch_sub(1);
@@ -556,7 +609,8 @@ void HlsSegmentManager::HandleFfmpegReadback(uint64_t ffmpegOffset)
                 tsStorageInfo_[readTsIndex_.load()].first - lastTsReadBack : 0;
             readOffset_ = SpliceOffset(readTsIndex_.load(), offset32);
             MEDIA_LOG_I("HLS Read back, last ts, update readTsIndex: " PUBLIC_LOG_U32
-                " update readOffset: " PUBLIC_LOG_U64 ", type: %{public}d", readTsIndexTempValue, readOffset_, type_);
+                " update readOffset: " PUBLIC_LOG_U64 ", type: %{public}d",
+                readTsIndexTempValue, readOffset_.load(), type_);
         }
     }
 }
@@ -610,7 +664,8 @@ Status HlsSegmentManager::CheckPlaylist(unsigned char* buff, ReadDataInfo& readD
     if (downloadRequest != nullptr) {
         readDataInfo.isEos_ = downloadRequest->IsEos();
     }
-    if (isFinishedPlay && readTsIndex_.load() + 1 < backPlayList_.size()) {
+    // Bug14: 锁内读 size，与 push_back/clear 互斥
+    if (isFinishedPlay && readTsIndex_.load() + 1 < GetBackPlayListSize()) {
         return Status::ERROR_UNKNOWN;
     }
     if (isFinishedPlay && GetBufferSize() > 0) {
@@ -618,7 +673,9 @@ Status HlsSegmentManager::CheckPlaylist(unsigned char* buff, ReadDataInfo& readD
             return Status::OK;
         }
         size_t readLen = std::min(GetBufferSize(), static_cast<uint64_t>(readDataInfo.wantReadLength_));
-        readDataInfo.realReadLength_ = cacheMediaBuffer_->Read(buff, readOffset_, readLen);
+        // Bug12(#176): 锁内快照后读取，与控制线程置换点互斥，避免撕裂读/TOCTOU
+        auto cacheBuffer = GetCacheMediaBufferSnapshot();
+        readDataInfo.realReadLength_ = cacheBuffer != nullptr ? cacheBuffer->Read(buff, readOffset_, readLen) : 0;
         readOffset_ += readDataInfo.realReadLength_;
         ffmpegOffset_ = readDataInfo.ffmpegOffset + readDataInfo.realReadLength_;
         canWrite_ = true;
@@ -627,7 +684,7 @@ Status HlsSegmentManager::CheckPlaylist(unsigned char* buff, ReadDataInfo& readD
         timeoutInterval_ = MAX_BUFFERING_TIME_OUT;
         MEDIA_LOG_D("HLS Read Success: wantReadLength " PUBLIC_LOG_D32 ", realReadLength " PUBLIC_LOG_D32 ", isEos "
             PUBLIC_LOG_D32 " readOffset_ " PUBLIC_LOG_U64 " readTsIndex_ " PUBLIC_LOG_U32 ", type: %{public}d",
-            readDataInfo.wantReadLength_, readDataInfo.realReadLength_, readDataInfo.isEos_, readOffset_,
+            readDataInfo.wantReadLength_, readDataInfo.realReadLength_, readDataInfo.isEos_, readOffset_.load(),
             readTsIndexTempValue, type_);
         return Status::OK;
     }
@@ -647,13 +704,15 @@ bool IsChangeStream(const ReadDataInfo& readDataInfo)
 
 Status HlsSegmentManager::ReadDelegate(unsigned char* buff, ReadDataInfo& readDataInfo)
 {
-    FALSE_RETURN_V_MSG(cacheMediaBuffer_ != nullptr, Status::END_OF_STREAM, "eos, cacheMediaBuffer_ is nullptr");
+    // Bug12(#176): 锁内快照判空，避免判空后控制线程置换 buffer 导致后续读路径撕裂读
+    FALSE_RETURN_V_MSG(GetCacheMediaBufferSnapshot() != nullptr, Status::END_OF_STREAM,
+        "eos, cacheMediaBuffer_ is nullptr");
     FALSE_RETURN_V_MSG(!isInterruptNeeded_.load(), Status::END_OF_STREAM, "eos, isInterruptNeeded");
     MediaAVCodec::AVCodecTrace trace("HLS ReadDelegate, expectedLen: " +
         std::to_string(readDataInfo.wantReadLength_) + ", bufferSize: " + std::to_string(GetBufferSize()));
     MEDIA_LOG_D("HLS Read in: wantReadLength " PUBLIC_LOG_D32 ", readOffset: " PUBLIC_LOG_U64 " readTsIndex: "
-        PUBLIC_LOG_U32 " bufferSize: " PUBLIC_LOG_U64 ", type: %{public}d", readDataInfo.wantReadLength_, readOffset_,
-        readTsIndex_.load(), GetCrossTsBuffersize(), type_);
+        PUBLIC_LOG_U32 " bufferSize: " PUBLIC_LOG_U64 ", type: %{public}d", readDataInfo.wantReadLength_,
+        readOffset_.load(), readTsIndex_.load(), GetCrossTsBuffersize(), type_);
     if (CheckTsEndOrEos(readDataInfo)) {
         MEDIA_LOG_D("HLS CheckTsEndOrEos return END_OF_STREAM, type: %{public}d", type_);
         return Status::END_OF_STREAM;
@@ -676,12 +735,14 @@ Status HlsSegmentManager::ReadDelegate(unsigned char* buff, ReadDataInfo& readDa
     }
     FALSE_RETURN_V_MSG(readDataInfo.wantReadLength_ > 0, Status::END_OF_STREAM, "eos, wantReadLength_ <= 0");
     ReadCacheBuffer(buff, readDataInfo);
+    // Bug12(#176): 日志处 GetFreeSize 经锁内快照读取，与置换点互斥
+    auto logBuffer = GetCacheMediaBufferSnapshot();
     MEDIA_LOG_D("HLS Read success: wantReadLength " PUBLIC_LOG_U32 " realReadLen: " PUBLIC_LOG_U32 " readOffset: "
         PUBLIC_LOG_U64 " readTsIndex: " PUBLIC_LOG_U32 " bufferSize: " PUBLIC_LOG_U64 ", free size: " PUBLIC_LOG_U64
         ", streamId: " PUBLIC_LOG_D32 ", next id: " PUBLIC_LOG_D32 ", type: %{public}d",
-        readDataInfo.wantReadLength_, readDataInfo.realReadLength_, readOffset_, readTsIndex_.load(),
-        GetCrossTsBuffersize(), cacheMediaBuffer_->GetFreeSize(), readDataInfo.streamId_, readDataInfo.nextStreamId_,
-        type_);
+        readDataInfo.wantReadLength_, readDataInfo.realReadLength_, readOffset_.load(), readTsIndex_.load(),
+        GetCrossTsBuffersize(), logBuffer != nullptr ? logBuffer->GetFreeSize() : 0,
+        readDataInfo.streamId_, readDataInfo.nextStreamId_, type_);
     if (readDataInfo.realReadLength_ == 0 && playlistDownloader_ != nullptr &&
         playlistDownloader_->IsLive() && !IsChangeStream(readDataInfo)) {
         return Status::ERROR_AGAIN;
@@ -716,7 +777,8 @@ bool HlsSegmentManager::CheckTsEndOrEos(ReadDataInfo& readDataInfo)
         curTsFinished = tsStorageInfo_.find(readTsIndex_.load()) != tsStorageInfo_.end() &&
             tsStorageInfo_[readTsIndex_.load()].second;
     }
-    if (readDataInfo.isEos_ && GetBufferSize() == 0 && readTsIndex_.load() + 1 >= backPlayList_.size() &&
+    // Bug14: 锁内读 size，与 push_back/clear 互斥
+    if (readDataInfo.isEos_ && GetBufferSize() == 0 && readTsIndex_.load() + 1 >= GetBackPlayListSize() &&
         curTsFinished) {
         readDataInfo.realReadLength_ = 0;
         MEDIA_LOG_I("HLS buffer is empty, eos, type: %{public}d", type_);
@@ -799,11 +861,16 @@ void HlsSegmentManager::HandleSpliceEnd(unsigned char* buff, ReadDataInfo& readD
     }
     RemoveFmp4PaddingData(buff, readDataInfo);
     readTsIndex_.fetch_add(1);
-    cacheMediaBuffer_->ClearFragmentBeforeOffset(SpliceOffset(readTsIndex_.load(), 0));
+    // Bug12(#176): 锁内快照后清理，与控制线程置换点互斥
+    auto clearBuffer = GetCacheMediaBufferSnapshot();
+    if (clearBuffer != nullptr) {
+        clearBuffer->ClearFragmentBeforeOffset(SpliceOffset(readTsIndex_.load(), 0));
+    }
     readOffset_ = SpliceOffset(readTsIndex_.load(), 0);
     {
         AutoLock lock(tsInfoMutex_);
-        if (tsStreamIdInfo_.find(readTsIndex_.load()) != tsStreamIdInfo_.end() && readDataInfo.streamId_ > 0 &&
+        if (tsStreamIdInfo_.find(readTsIndex_.load()) != tsStreamIdInfo_.end() &&
+            readDataInfo.streamId_ > 0 &&
             readDataInfo.streamId_ != static_cast<int32_t>(tsStreamIdInfo_[readTsIndex_.load()])) {
             curStreamId_ = tsStreamIdInfo_[readTsIndex_.load()];
             isNeedResetOffset_.store(playlistDownloader_->IsHlsFmp4() ? true : isNeedResetOffset_.load());
@@ -819,19 +886,22 @@ void HlsSegmentManager::ReadCacheBuffer(unsigned char* buff, ReadDataInfo& readD
     if (ReadHeaderData(buff, readDataInfo)) {
         return;
     }
-    readDataInfo.realReadLength_ = cacheMediaBuffer_->Read(buff, readOffset_, readDataInfo.wantReadLength_);
+    // Bug12(#176): 锁内快照后读取，防止控制线程置换 buffer 导致撕裂读/TOCTOU
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_MSG(cacheBuffer != nullptr, "ReadCacheBuffer cacheBuffer is nullptr");
+    readDataInfo.realReadLength_ = cacheBuffer->Read(buff, readOffset_, readDataInfo.wantReadLength_);
     readOffset_ += readDataInfo.realReadLength_;
     ffmpegOffset_ = readDataInfo.ffmpegOffset + readDataInfo.realReadLength_;
     if ((IsHlsFmp4() && readDataInfo.streamId_ > 0) || IsPureByteRange()) {
-        uint64_t remain = cacheMediaBuffer_->GetBufferSize(readOffset_);
+        uint64_t remain = cacheBuffer->GetBufferSize(readOffset_);
         if (remain > 0 && remain < AES_BLOCK_LEN && GetAesDecryptor() != nullptr) {
-            size_t readRemain = cacheMediaBuffer_->Read(buff + readDataInfo.realReadLength_, readOffset_,
+            size_t readRemain = cacheBuffer->Read(buff + readDataInfo.realReadLength_, readOffset_,
                 readDataInfo.wantReadLength_ - std::min(readDataInfo.wantReadLength_, readDataInfo.realReadLength_));
             readOffset_ += readRemain;
             ffmpegOffset_ += readRemain;
             readDataInfo.realReadLength_ += readRemain;
             MEDIA_LOG_I("HLS read remain, readOffset: " PUBLIC_LOG_U64 " read remain: " PUBLIC_LOG_ZU
-                ", type: %{public}d", readOffset_, readRemain, type_);
+                ", type: %{public}d", readOffset_.load(), readRemain, type_);
         }
     }
     HandleSpliceEnd(buff, readDataInfo);
@@ -874,7 +944,7 @@ void HlsSegmentManager::RemoveFmp4PaddingData(unsigned char* buff, ReadDataInfo&
 bool HlsSegmentManager::IsCurrentTsFinished()
 {
     auto index = (!isFirstFrameArrived_ && type_ == HlsSegmentType::SEG_SUBTITLE) ?
-        readTsIndex_.load() : writeTsIndex_;
+        readTsIndex_.load() : writeTsIndex_.load();
     AutoLock tsLock(tsInfoMutex_);
     return tsStorageInfo_.find(index) != tsStorageInfo_.end() && tsStorageInfo_[index].second;
 }
@@ -911,7 +981,8 @@ bool HlsSegmentManager::IsAllDownloadFinish()
 
 Status HlsSegmentManager::Read(unsigned char* buff, ReadDataInfo& readDataInfo)
 {
-    FALSE_RETURN_V(cacheMediaBuffer_ != nullptr, Status::ERROR_AGAIN);
+    // Bug12(#176): 锁内快照判空，防止控制线程置换 buffer 导致撕裂读/TOCTOU
+    FALSE_RETURN_V(GetCacheMediaBufferSnapshot() != nullptr, Status::ERROR_AGAIN);
     uint64_t now = static_cast<uint64_t>(steadyClock_.ElapsedMilliseconds());
     readTime_.store(now);
     bool isLive = playlistDownloader_ != nullptr ? playlistDownloader_->IsLive() : false;
@@ -924,7 +995,10 @@ Status HlsSegmentManager::Read(unsigned char* buff, ReadDataInfo& readDataInfo)
     HandleFfmpegReadback(readDataInfo.ffmpegOffset);
     auto ret = ReadDelegate(buff, readDataInfo);
 
-    uint64_t freeSize = cacheMediaBuffer_->GetFreeSize();
+    // Bug12(#176): GetFreeSize 经锁内快照读取，与置换点互斥
+    auto freeBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_V_MSG(freeBuffer != nullptr, Status::ERROR_AGAIN, "Read freeBuffer is nullptr");
+    uint64_t freeSize = freeBuffer->GetFreeSize();
     if (isNeedResume_.load()) {
         ClearChunksInLargeSegment();
         if (freeSize > GetDownloadResumeThreshold()) {
@@ -966,12 +1040,17 @@ void HlsSegmentManager::PrepareToSeek()
     playList_->Clear();
     downloader_->Cancel();
 
-    if (cacheMediaBuffer_ == nullptr) {
-        cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
-    } else {
-        cacheMediaBuffer_->Reset();
+    // 持 cacheBufferMutex_ 置换/重置，与 SaveData 写路径快照互斥，避免置换期间撕裂读/UAF (#176)
+    int32_t initRet;
+    {
+        AutoLock lock(cacheBufferMutex_);
+        if (cacheMediaBuffer_ == nullptr) {
+            cacheMediaBuffer_ = std::make_shared<CacheMediaChunkBufferHlsImpl>();
+        } else {
+            cacheMediaBuffer_->Reset();
+        }
+        initRet = cacheMediaBuffer_->Init(totalBufferSize_, CHUNK_SIZE);
     }
-    auto initRet = cacheMediaBuffer_->Init(totalBufferSize_, CHUNK_SIZE);
     memorySize_ = totalBufferSize_;
     MEDIA_LOG_I("HLS Seek, reset cache media buffer, ret: %{public}d, size: %{public}zu, type: %{public}d",
         initRet, totalBufferSize_, type_);
@@ -1001,13 +1080,14 @@ bool HlsSegmentManager::SeekToTime(int64_t seekTime, SeekMode mode)
         int64_t now = loopInterruptClock_.ElapsedSeconds();
         int64_t duration = now - std::min(start, now);
         if (duration > SEEK_WAIT_TIME) {
-            MEDIA_LOG_I("SeekToTime select timeout");
+            MEDIA_LOG_E("SeekToTime select timeout");
             return false;
         }
     }
     AutoLock lock(switchMutex_);
     FALSE_RETURN_V(playlistDownloader_ != nullptr, false);
-    FALSE_RETURN_V(cacheMediaBuffer_ != nullptr, false);
+    // Bug12(#176): 锁内快照判空，防止 PrepareToSeek 前后置换 buffer 的撕裂读窗口
+    FALSE_RETURN_V(GetCacheMediaBufferSnapshot() != nullptr, false);
     if (GetBufferSize() == 0 && seekTime == 0) {
         NotifyInitSuccess();
     }
@@ -1027,7 +1107,9 @@ bool HlsSegmentManager::SeekToTime(int64_t seekTime, SeekMode mode)
         isSourceLoaderSeeking_.store(sourceLoader_ != nullptr);
         SeekToTs(seekTime, mode);
     } else {
-        readTsIndex_.store(!backPlayList_.empty() ? backPlayList_.size() - 1 : 0); // 0
+        // Bug14: 锁内读 size/empty，与 PlaylistBackup 写入互斥
+        size_t backPlayListSize = GetBackPlayListSize();
+        readTsIndex_.store(backPlayListSize > 0 ? backPlayListSize - 1 : 0); // 0
         {
             AutoLock tsLock(tsInfoMutex_);
             tsStorageInfo_[readTsIndex_.load()].second = true;
@@ -1104,12 +1186,16 @@ void HlsSegmentManager::PlaylistBackup(const PlayInfo& fragment)
         seekCandidates_.push_back(fragment);
     }
     if (playlistDownloader_->IsParseFinished() && (playlistDownloader_->IsLive())) {
-        if (backPlayList_.size() > 0) {
+        {
+            // Bug14: clear 与读线程（CheckPlaylist/SeekToTsForRead 等）互斥
+            std::lock_guard<std::mutex> backPlayListLock(backPlayListMutex_);
             backPlayList_.clear();
         }
         return;
     }
     if (playlistDownloader_->IsParseFinished()) {
+        // Bug14: push_back 可能触发 deque 扩容，与读线程迭代互斥
+        std::lock_guard<std::mutex> backPlayListLock(backPlayListMutex_);
         backPlayList_.push_back(fragment);
     }
 }
@@ -1119,7 +1205,7 @@ void HlsSegmentManager::OnPlayListChanged(const std::vector<PlayInfo>& playList)
     MEDIA_LOG_I("HLS OnPlayListChanged in: %{public}zu, type: %{public}d", playList.size(), type_);
     AutoLock lock(switchMutex_);
     if (!isStreamInfoReported_ && type_ == HlsSegmentType::SEG_VIDEO && streamInfoReadyCallback_ &&
-        playlistDownloader_ != nullptr && playlistDownloader_->IsParseFinished()) {
+        playlistDownloader_ && playlistDownloader_->IsParseFinished()) {
         isStreamInfoReported_ = true;
         streamInfoReadyCallback_();
     }
@@ -1143,7 +1229,7 @@ void HlsSegmentManager::OnPlayListChanged(const std::vector<PlayInfo>& playList)
         lastPlaychanged_.store(true);
     }
     MEDIA_LOG_I("HLS OnPlayListChanged out playlist: %{public}zu, back: %{public}zu, writeTsIndex_: %{public}u,"
-        "type: %{public}d", playList_->Size(), backPlayList_.size(), writeTsIndex_, type_);
+        "type: %{public}d", playList_->Size(), GetBackPlayListSize(), writeTsIndex_.load(), type_);
 }
 
 bool HlsSegmentManager::HandleBitrateSelectFragment(const PlayInfo& fragment)
@@ -1213,6 +1299,12 @@ void HlsSegmentManager::HandlePlayListChanged(const std::vector<PlayInfo>& playL
     }
 }
 
+bool HlsSegmentManager::GetStartedStatus()
+{
+    FALSE_RETURN_V(playlistDownloader_ != nullptr, false);
+    return playlistDownloader_->GetPlayListDownloadStatus() && startedPlayStatus_;
+}
+
 bool HlsSegmentManager::CacheBufferFullLoop()
 {
     MEDIA_LOGI_LIMIT(SAVE_DATA_LOG_FREQUENCY, "HLS CacheMediaBuffer full, waiting seek or read");
@@ -1224,9 +1316,43 @@ bool HlsSegmentManager::CacheBufferFullLoop()
     return false;
 }
 
+std::shared_ptr<CacheMediaChunkBufferImpl> HlsSegmentManager::GetCacheMediaBufferSnapshot() const
+{
+    // Bug12(#176): 与置换点（PrepareToSeek/InitCacheWithDuration/析构）持同一把锁取快照，
+    // 保证返回的 shared_ptr 指向的对象在调用方使用期间存活
+    AutoLock lock(cacheBufferMutex_);
+    return cacheMediaBuffer_;
+}
+
+std::deque<PlayInfo> HlsSegmentManager::GetBackPlayListSnapshot() const
+{
+    // Bug14: 与写点（PlaylistBackup push_back/clear、SelectBitRate/SelectMedia clear）持同锁快照，
+    // 避免调用方迭代期间 deque 扩容/clear 导致迭代器失效
+    std::lock_guard<std::mutex> lock(backPlayListMutex_);
+    return backPlayList_;
+}
+
+size_t HlsSegmentManager::GetBackPlayListSize() const
+{
+    // Bug14: 锁内读 size，避免 size() 读写撕裂与循环边界漂移
+    std::lock_guard<std::mutex> lock(backPlayListMutex_);
+    return backPlayList_.size();
+}
+
+std::map<std::string, std::string> HlsSegmentManager::GetHttpHeaderSnapshot() const
+{
+    // Bug32: 与 SaveHttpHeader 写入持同锁拷贝，调用方使用副本，消除读撕裂
+    std::lock_guard<std::mutex> lock(httpHeaderMutex_);
+    return httpHeader_;
+}
+
 uint32_t HlsSegmentManager::SaveCacheBufferDataNotblock(uint8_t* data, uint32_t len)
 {
-    uint64_t freeSize = cacheMediaBuffer_->GetFreeSize();
+    // Bug12(#176): 锁内快照 cacheMediaBuffer_ 后使用，防止置换点在判空与使用之间将其
+    // 替换/析构导致 UAF；快照 shared_ptr 保证本函数内对象存活
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_V_MSG(cacheBuffer != nullptr, 0, "SaveCacheBufferDataNotblock cacheBuffer is nullptr");
+    uint64_t freeSize = cacheBuffer->GetFreeSize();
     uint64_t throttleThreshold = GetDownloadThrottleThreshold();
     uint64_t totalSize = GetMemorySize();
     if (len + throttleThreshold >= freeSize && len + throttleThreshold <= totalSize - CHUNK_SIZE) {
@@ -1238,10 +1364,10 @@ uint32_t HlsSegmentManager::SaveCacheBufferDataNotblock(uint8_t* data, uint32_t 
         return 0;
     }
 
-    size_t res = cacheMediaBuffer_->Write(data, writeOffset_, len);
+    size_t res = cacheBuffer->Write(data, writeOffset_, len);
     writeOffset_ += res;
     MEDIA_LOGI_LIMIT(SAVE_DATA_LOG_FREQUENCY, "SaveCacheBufferDataNotblock writeOffset " PUBLIC_LOG_U64 " res "
-        PUBLIC_LOG_ZU " len: " PUBLIC_LOG_U32 ", type: %{public}d", writeOffset_, res, len, type_);
+        PUBLIC_LOG_ZU " len: " PUBLIC_LOG_U32 ", type: %{public}d", writeOffset_.load(), res, len, type_);
     {
         AutoLock lock(tsInfoMutex_);
         if (tsStorageInfo_.find(writeTsIndex_) != tsStorageInfo_.end()) {
@@ -1277,12 +1403,16 @@ void HlsSegmentManager::HandleSaveDataLoopContinue()
 
 uint32_t HlsSegmentManager::SaveCacheBufferData(uint8_t* data, uint32_t len, bool notBlock)
 {
+    // Bug12(#176): 锁内快照 cacheMediaBuffer_ 后使用，防止置换点在判空与使用之间将其
+    // 替换/析构导致 UAF；长阻塞写循环期间置换 buffer 也可安全继续写旧 buffer
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_V_MSG(cacheBuffer != nullptr, 0, "SaveCacheBufferData cacheBuffer is nullptr");
     if (notBlock) {
         return SaveCacheBufferDataNotblock(data, len);
     }
     size_t hasWriteSize = 0;
     while (hasWriteSize < len && !isInterruptNeeded_.load() && !isInterrupt_.load()) {
-        size_t res = cacheMediaBuffer_->Write(data + hasWriteSize, writeOffset_, len - hasWriteSize);
+        size_t res = cacheBuffer->Write(data + hasWriteSize, writeOffset_, len - hasWriteSize);
         writeOffset_ += res;
         hasWriteSize += res;
         {
@@ -1293,7 +1423,7 @@ uint32_t HlsSegmentManager::SaveCacheBufferData(uint8_t* data, uint32_t len, boo
         }
         writeBitrateCaculator_->UpdateWriteBytes(res);
         MEDIA_LOGI_LIMIT(SAVE_DATA_LOG_FREQUENCY, "SaveCache writeOffset " PUBLIC_LOG_U64 " res " PUBLIC_LOG_ZU
-            ", type: %{public}d", writeOffset_, res, type_);
+            ", type: %{public}d", writeOffset_.load(), res, type_);
         ClearChunksOfFragment();
         if (res > 0 || hasWriteSize == len) {
             HandleSaveDataLoopContinue();
@@ -1319,7 +1449,10 @@ uint32_t HlsSegmentManager::SaveCacheBufferData(uint8_t* data, uint32_t len, boo
 
 uint32_t HlsSegmentManager::SaveData(uint8_t* data, uint32_t len, bool notBlock)
 {
-    if (cacheMediaBuffer_ == nullptr || data == nullptr) {
+    // Bug12(#176): 锁内快照 cacheMediaBuffer_，防止 PrepareToSeek 等置换点在判空与使用之间
+    // 将其替换/析构导致 UAF；快照 shared_ptr 保证本次写路径全程对象存活
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    if (cacheBuffer == nullptr || data == nullptr) {
         return 0;
     }
     int64_t start = loopInterruptClock_.ElapsedSeconds();
@@ -1335,16 +1468,17 @@ uint32_t HlsSegmentManager::SaveData(uint8_t* data, uint32_t len, bool notBlock)
     if (isSeekingFlag.load()) {
         return len;
     }
+    startedPlayStatus_ = true;
     uint32_t res = 0;
     if (GetAesDecryptor() == nullptr) {
         res = SaveCacheBufferData(data, len, notBlock);
     } else {
         res = SaveEncryptData(data, len, notBlock);
     }
-    uint64_t freeSize = cacheMediaBuffer_->GetFreeSize();
+    uint64_t freeSize = cacheBuffer->GetFreeSize();
     MEDIA_LOG_D("HLS SaveData, writeOffset: " PUBLIC_LOG_U64 " writeTsIndex: " PUBLIC_LOG_U32 " bufferSize: "
         PUBLIC_LOG_U64 ", free size: " PUBLIC_LOG_U64 ", stream id: " PUBLIC_LOG_D32 ", type: %{public}d",
-        writeOffset_, writeTsIndex_, GetCrossTsBuffersize(), freeSize, curStreamId_, type_);
+        writeOffset_.load(), writeTsIndex_.load(), GetCrossTsBuffersize(), freeSize, curStreamId_, type_);
     canReadCond_.notify_all();
     return res;
 }
@@ -1469,6 +1603,16 @@ void HlsSegmentManager::DownloadRecordHistory(int64_t nowTime)
 
 void HlsSegmentManager::OnWriteCacheBuffer(uint32_t len)
 {
+    {
+        AutoLock lock(initCacheMutex_);
+        if (initCacheSize_.load() != -1) {
+            if (IsCachedInitSizeReady(initCacheSize_.load()) && bufferingCbFunc_) {
+                bufferingCbFunc_(type_, BufferingInfoType::BUFFERING_END);
+                initCacheSize_.store(-1);
+                expectOffset_.store(-1);
+            }
+        }
+    }
     int64_t nowTime = steadyClock_.ElapsedMilliseconds();
     if (startDownloadTime_ == 0) {
         startDownloadTime_ = nowTime;
@@ -1479,7 +1623,7 @@ void HlsSegmentManager::OnWriteCacheBuffer(uint32_t len)
     totalBits_ += writeBits;
     lastWriteBit_ += writeBits;
     dataUsage_ += writeBits;
-    if ((totalBits_ > START_PLAY_DELAY_THRESHOLD) && (playDelayTime_ == 0)) {
+    if ((totalBits_ > START_PLAY_WATER_LINE) && (playDelayTime_ == 0)) {
         auto startPlayTime = steadyClock_.ElapsedMilliseconds();
         playDelayTime_ = startPlayTime - openTime_;
         MEDIA_LOG_D("Start play delay time: " PUBLIC_LOG_D64 ", type: %{public}d", playDelayTime_, type_);
@@ -1615,12 +1759,16 @@ bool HlsSegmentManager::SelectBitRate(uint32_t bitRate)
         fragmentDownloadStart.clear();
         fragmentPushed.clear();
     }
-    backPlayList_.clear();
+    {
+        // Bug14: clear 与读线程互斥
+        std::lock_guard<std::mutex> backPlayListLock(backPlayListMutex_);
+        backPlayList_.clear();
+    }
     {
         std::lock_guard<std::mutex> seekCandidatesLock(seekCandidatesMutex_);
         seekCandidates_.clear();
     }
-    MEDIA_LOG_D("SelectBitRate, writeTsIndex_: " PUBLIC_LOG_U32, writeTsIndex_);
+    MEDIA_LOG_D("SelectBitRate, writeTsIndex_: " PUBLIC_LOG_U32, writeTsIndex_.load());
     // switch to des bitrate
     playlistDownloader_->SelectBitRate(bitRate);
     playlistDownloader_->Start();
@@ -1685,7 +1833,7 @@ bool HlsSegmentManager::AdjustSeekStartPos(uint64_t seekTime, SeekMode mode, uin
             writeTsIndex_++;
             seekStartTimePos_ = static_cast<int64_t>(totalDuration);
             MEDIA_LOG_I("RequestNewTs update writeTsIndex " PUBLIC_LOG_U32 ", type: %{public}d",
-                writeTsIndex_, type_);
+                writeTsIndex_.load(), type_);
             return false;
         }
         startTimePos = 0;
@@ -1726,9 +1874,9 @@ void HlsSegmentManager::PushPlayInfo(PlayInfo playInfo)
         isDownloadStarted_ = true;
         // To avoid downloader potentially stopped by curl error caused by break readbuffer blocking in seeking
         OSAL::SleepFor(6); // sleep 6ms
-        readOffset_ = SpliceOffset(writeTsIndex_, 0);
-        writeOffset_ = readOffset_;
-        readTsIndex_.store(writeTsIndex_);
+        readOffset_ = SpliceOffset(writeTsIndex_.load(), 0);
+        writeOffset_ = readOffset_.load();
+        readTsIndex_.store(writeTsIndex_.load());
         {
             AutoLock lock(tsInfoMutex_);
             if (playlistDownloader_->IsLive()) {
@@ -1746,7 +1894,8 @@ void HlsSegmentManager::PushPlayInfo(PlayInfo playInfo)
 void HlsSegmentManager::SeekToTsForRead(uint32_t currentTsIndex)
 {
     MEDIA_LOG_I("SeekToTimeForRead: currentTsIndex " PUBLIC_LOG_U32 ", type: %{public}d", currentTsIndex, type_);
-    FALSE_RETURN_MSG(cacheMediaBuffer_ != nullptr, "cacheMediaBuffer_ is nullptr");
+    // Bug12(#176): 锁内快照判空，防止置换 buffer 的撕裂读窗口
+    FALSE_RETURN_MSG(GetCacheMediaBufferSnapshot() != nullptr, "cacheMediaBuffer_ is nullptr");
     AutoLock lock(switchMutex_);
     isSeekingFlag.store(true);
     PrepareToSeek();
@@ -1760,7 +1909,10 @@ void HlsSegmentManager::SeekToTsForRead(uint32_t currentTsIndex)
         writeOffset_ = 0;
         readTsIndex_.store(0);
     }
-    for (const auto &item : backPlayList_) {
+    // Bug14: 持 switchMutex_ 期间锁内快照 backPlayList_ 再迭代，
+    // 避免 RequestNewTsForRead（PutRequestIntoDownloader 链）期间 PlaylistBackup push_back 扩容导致迭代器失效
+    auto backPlayListSnapshot = GetBackPlayListSnapshot();
+    for (const auto &item : backPlayListSnapshot) {
         if (CheckLoopTimeout(loopStartTime)) {
             break;
         }
@@ -1861,8 +2013,9 @@ void HlsSegmentManager::UpdateDownloadFinished(const std::string &url, const std
 
 bool HlsSegmentManager::IsDownloadLastSplice()
 {
+    // Bug14: 锁内读 size，与 push_back/clear 互斥
     return playlistDownloader_ != nullptr && !playlistDownloader_->IsLive() &&
-        writeTsIndex_ + 1 == backPlayList_.size();
+        writeTsIndex_ + 1 == GetBackPlayListSize();
 }
 
 void HlsSegmentManager::SetReadBlockingFlag(bool isReadBlockingAllowed)
@@ -2069,7 +2222,14 @@ size_t HlsSegmentManager::GetTotalBufferSize()
 void HlsSegmentManager::SetInterruptState(bool isInterruptNeeded)
 {
     MEDIA_LOG_I("SetInterruptState: " PUBLIC_LOG_D32 ", type: %{public}d", isInterruptNeeded, type_);
-    isInterruptNeeded_ = isInterruptNeeded;
+    {
+        AutoLock lk(bufferingEndMutex_);
+        isInterruptNeeded_ = isInterruptNeeded;
+        if (isInterruptNeeded_) {
+            MEDIA_LOG_I("SetInterruptState bufferingEndCond NotifyAll, type: %{public}d", type_);
+            bufferingEndCond_.NotifyAll();
+        }
+    }
     if (playlistDownloader_ != nullptr) {
         playlistDownloader_->SetInterruptState(isInterruptNeeded);
     }
@@ -2088,7 +2248,7 @@ void HlsSegmentManager::GetDownloadInfo(DownloadInfo& downloadInfo)
     }
     downloadInfo.avgDownloadSpeed = avgDownloadSpeed_;
     downloadInfo.totalDownLoadBits = totalBits_;
-    downloadInfo.isTimeOut = false;
+    downloadInfo.isTimeOut = isTimeOut_;
 }
 
 void HlsSegmentManager::GetPlaybackInfo(PlaybackInfo& playbackInfo)
@@ -2162,6 +2322,10 @@ Status HlsSegmentManager::SetCurrentBitRate(int32_t bitRate, int32_t streamID)
         MEDIA_LOG_I("HLS playlistBitrate: " PUBLIC_LOG_D32 " currentBitRate: " PUBLIC_LOG_D32 ", type: %{public}d",
             playlistBitrate, currentBitRate_, type_);
     }
+    if (bufferDurationForPlaying_ > 0 && currentBitRate_ > 0) {
+        waterlineForPlaying_ = static_cast<uint64_t>(static_cast<double>(currentBitRate_) /
+            static_cast<double>(BYTES_TO_BIT) * bufferDurationForPlaying_);
+    }
     auto downloadRequest = GetDownloadRequest();
     if (downloadRequest) {
         downloadRequest->SetBitRateToRequestSize(currentBitRate_);
@@ -2219,12 +2383,21 @@ void HlsSegmentManager::SetAppUid(int32_t appUid)
     }
 }
 
+float HlsSegmentManager::GetCacheDuration(float ratio)
+{
+    if (ratio >= 1) {
+        return CACHE_LEVEL_1;
+    }
+    return DEFAULT_CACHE_TIME;
+}
 
 uint64_t HlsSegmentManager::GetBufferSize() const
 {
     uint64_t bufferSize = 0;
-    if (cacheMediaBuffer_ != nullptr) {
-        bufferSize = cacheMediaBuffer_->GetBufferSize(readOffset_);
+    // Bug12(#176): 锁内快照后读取（快照方法为 const，经 mutable cacheBufferMutex_ 保护）
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    if (cacheBuffer != nullptr) {
+        bufferSize = cacheBuffer->GetBufferSize(readOffset_);
     }
     return bufferSize;
 }
@@ -2232,21 +2405,83 @@ uint64_t HlsSegmentManager::GetBufferSize() const
 uint64_t HlsSegmentManager::GetCrossTsBuffersize()
 {
     uint64_t bufferSize = 0;
-    if (cacheMediaBuffer_ == nullptr) {
+    // Bug12(#176): 锁内快照后读取，与控制线程置换点互斥
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    if (cacheBuffer == nullptr) {
         return bufferSize;
     }
-    bufferSize = cacheMediaBuffer_->GetBufferSize(readOffset_);
-    if (!backPlayList_.empty() && readTsIndex_.load() + 1 < backPlayList_.size()) {
+    bufferSize = cacheBuffer->GetBufferSize(readOffset_);
+    size_t backPlayListSize = GetBackPlayListSize();
+    if (backPlayListSize > 0 && readTsIndex_.load() + 1 < backPlayListSize) {
         uint64_t nextTsOffset = SpliceOffset(readTsIndex_.load() + 1, 0);
-        uint64_t nextTsBuffersize = cacheMediaBuffer_->GetBufferSize(nextTsOffset);
+        uint64_t nextTsBuffersize = cacheBuffer->GetBufferSize(nextTsOffset);
         bufferSize += nextTsBuffersize;
     }
     return bufferSize;
 }
 
+bool HlsSegmentManager::IsCachedInitSizeReady(int32_t wantInitSize)
+{
+    if (wantInitSize < 0) {
+        return false;
+    }
+    uint64_t bufferSize = 0;
+    // Bug12(#176): 锁内快照后读取。调用方持 initCacheMutex_ 时形成
+    // initCacheMutex_ -> cacheBufferMutex_ 单向嵌套；cacheBufferMutex_ 临界区内
+    // 不获取任何锁，无反向路径，嵌套安全
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    if (cacheBuffer == nullptr) {
+        return false;
+    }
+    // Bug14: 锁内读 size 作为循环边界，与 push_back/clear 互斥
+    size_t listSize = GetBackPlayListSize();
+    int64_t loopStartTime = loopInterruptClock_.ElapsedSeconds();
+    for (size_t i = 0; i < listSize; i++) {
+        if (CheckLoopTimeout(loopStartTime)) {
+            break;
+        }
+        if (i + 1 == listSize) {
+            return true;
+        }
+        bool tsFinished;
+        {
+            AutoLock lock(tsInfoMutex_);
+            auto it = tsStorageInfo_.find(i);
+            if (it == tsStorageInfo_.end()) {
+                break;
+            }
+            tsFinished = it->second.second;
+        }
+        uint64_t currentTsStart = SpliceOffset(i, 0);
+        bufferSize += cacheBuffer->GetBufferSize(currentTsStart);
+        if (bufferSize >= static_cast<uint64_t>(wantInitSize)) {
+            return true;
+        }
+        if (!tsFinished) {
+            break;
+        }
+    }
+    return false;
+}
+
 bool HlsSegmentManager::GetPlayable()
 {
-    return GetBufferSize() > 0;
+    if (!isFirstFrameArrived_) {
+        return false;
+    }
+    size_t wantedLength = wantedReadLength_.load();
+    size_t waterLine = wantedLength > 0 ? std::max(PLAY_WATER_LINE, wantedLength) : 0;
+    return waterLine == 0 ? GetBufferSize() > waterLine : GetBufferSize() >= waterLine;
+}
+
+bool HlsSegmentManager::GetBufferingTimeOut()
+{
+    if (bufferingTime_.load() == 0) {
+        return false;
+    } else {
+        size_t now = static_cast<size_t>(steadyClock_.ElapsedMilliseconds());
+        return now >= bufferingTime_.load() ? now - bufferingTime_.load() >= timeoutInterval_ : false;
+    }
 }
 
 bool HlsSegmentManager::GetReadTimeOut(bool isDelay)
@@ -2298,7 +2533,8 @@ Status HlsSegmentManager::StopBufferring(bool isAppBackground)
 {
     MEDIA_LOG_W("HlsSegmentManager:StopBufferring enter, isBackground: %{public}d, type: %{public}d", isAppBackground,
         type_);
-    if (cacheMediaBuffer_ == nullptr || downloader_ == nullptr || playlistDownloader_ == nullptr) {
+    // Bug12(#176): 锁内快照判空，防止置换 buffer 的撕裂读窗口
+    if (GetCacheMediaBufferSnapshot() == nullptr || downloader_ == nullptr || playlistDownloader_ == nullptr) {
         MEDIA_LOG_E("StopBufferring error, type: %{public}d", type_);
         return Status::ERROR_NULL_POINTER;
     }
@@ -2308,9 +2544,10 @@ Status HlsSegmentManager::StopBufferring(bool isAppBackground)
     } else {
         isInterrupt_.store(false);
     }
+    bufferingTime_ = static_cast<size_t>(steadyClock_.ElapsedMilliseconds());
     downloader_->StopBufferring();
     playlistDownloader_->StopBufferring(isAppBackground);
-    MEDIA_LOG_W("HlsSegmentManager:StopBufferring out, isBackground: %{public}d, type: %{public}d", isAppBackground,
+    MEDIA_LOG_W("HlsSegmentManager:StopBufferring enter, isBackground: %{public}d, type: %{public}d", isAppBackground,
         type_);
     return Status::OK;
 }
@@ -2318,11 +2555,14 @@ Status HlsSegmentManager::StopBufferring(bool isAppBackground)
 bool HlsSegmentManager::ClearChunksOfFragment()
 {
     bool res = false;
+    // Bug12(#176): 锁内快照后清理，与控制线程置换点互斥
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_V_MSG(cacheBuffer != nullptr, false, "ClearChunksOfFragment cacheBuffer is nullptr");
     uint64_t offsetBegin = SpliceOffset(readTsIndex_.load(), 0);
     uint64_t diff = readOffset_ > offsetBegin ? readOffset_ - offsetBegin : 0;
     if (diff > READ_BACK_SAVE_SIZE) {
-        MEDIA_LOG_D("HLS ClearChunksOfFragment: " PUBLIC_LOG_U64 ", type: %{public}d", readOffset_, type_);
-        res = cacheMediaBuffer_->ClearChunksOfFragment(readOffset_ - READ_BACK_SAVE_SIZE);
+        MEDIA_LOG_D("HLS ClearChunksOfFragment: " PUBLIC_LOG_U64 ", type: %{public}d", readOffset_.load(), type_);
+        res = cacheBuffer->ClearChunksOfFragment(readOffset_ - READ_BACK_SAVE_SIZE);
     }
     return res;
 }
@@ -2338,7 +2578,16 @@ void HlsSegmentManager::SetIsReportedErrorCode()
 
 bool HlsSegmentManager::SetInitialBufferSize(int32_t offset, int32_t size)
 {
-    return false;
+    AutoLock lock(initCacheMutex_);
+    bool isInitBufferSizeOk = CheckBreakCondition();
+    auto downloadRequest = GetDownloadRequest();
+    if (isInitBufferSizeOk || !downloader_ || !downloadRequest || isTimeoutErrorNotified_.load()) {
+        MEDIA_LOG_I("HLS SetInitialBufferSize initCacheSize ok, type: %{public}d", type_);
+        return false;
+    }
+    MEDIA_LOG_I("HLS SetInitialBufferSize initCacheSize " PUBLIC_LOG_U32 "offset:" PUBLIC_LOG_U32 ", type: %{public}d",
+        size, offset, type_);
+    return true;
 }
 
 void HlsSegmentManager::SetPlayStrategy(const std::shared_ptr<PlayStrategy>& playStrategy)
@@ -2350,11 +2599,31 @@ void HlsSegmentManager::SetPlayStrategy(const std::shared_ptr<PlayStrategy>& pla
     if (playStrategy->width > 0 && playStrategy->height > 0) {
         playlistDownloader_->SetInitResolution(playStrategy->width, playStrategy->height);
     }
+    if (playStrategy->bufferDurationForPlaying > 0) {
+        bufferDurationForPlaying_ = playStrategy->bufferDurationForPlaying;
+        waterlineForPlaying_ = static_cast<uint64_t>(static_cast<double>(CURRENT_BIT_RATE) /
+            static_cast<double>(BYTES_TO_BIT) * bufferDurationForPlaying_);
+        MEDIA_LOG_I("HLS buffer duration for playing : " PUBLIC_LOG ".3f, type: %{public}d", bufferDurationForPlaying_,
+            type_);
+    }
 }
 
 void HlsSegmentManager::NotifyInitSuccess()
 {
     MEDIA_LOG_I("HLS NotifyInitSuccess in, type: %{public}d", type_);
+    isDemuxerInitSuccess_.store(true);
+    if (bufferDurationForPlaying_ <= 0) {
+        return;
+    }
+    uint32_t playlistBitrate = 0;
+    if (playlistDownloader_ != nullptr) {
+        playlistBitrate = static_cast<uint32_t>(playlistDownloader_->GetCurBitrate());
+    }
+    if (playlistBitrate > 0) {
+        waterlineForPlaying_ = static_cast<uint64_t>(static_cast<double>(playlistBitrate) /
+            static_cast<double>(BYTES_TO_BIT) * bufferDurationForPlaying_);
+    }
+    bufferingTime_ = static_cast<size_t>(steadyClock_.ElapsedMilliseconds());
 }
 
 uint64_t HlsSegmentManager::GetCachedDuration()
@@ -2447,12 +2716,14 @@ void HlsSegmentManager::HandleSeekReady(int32_t streamId, int32_t isEos)
 
 uint64_t HlsSegmentManager::GetTotalTsBuffersize()
 {
-    FALSE_RETURN_V_MSG(cacheMediaBuffer_ != nullptr, 0, "cacheMediaBuffer_ is nullptr.");
+    // Bug12(#176): 锁内快照后读取，与控制线程置换点互斥
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_V_MSG(cacheBuffer != nullptr, 0, "cacheMediaBuffer_ is nullptr.");
     uint64_t totalBufferSize = 0;
     uint32_t tsIndex = readTsIndex_.load();
     uint64_t offset = readOffset_;
     while (tsIndex < writeTsIndex_) {
-        uint64_t bufferSize = cacheMediaBuffer_->GetBufferSize(offset);
+        uint64_t bufferSize = cacheBuffer->GetBufferSize(offset);
         uint32_t loopTimes = tsIndex > readOffset_ ? tsIndex - readOffset_ : 0;
         if (bufferSize == 0 || loopTimes > MAX_LOOP_TIMES) {
             break;
@@ -2488,9 +2759,12 @@ uint64_t HlsSegmentManager::GetsourceLoaderClearThreshold()
 
 void HlsSegmentManager::ClearChunksInLargeSegment()
 {
+    // Bug12(#176): 锁内快照后清理，与控制线程置换点互斥
+    auto cacheBuffer = GetCacheMediaBufferSnapshot();
+    FALSE_RETURN_MSG(cacheBuffer != nullptr, "ClearChunksInLargeSegment cacheBuffer is nullptr");
     if (writeTsIndex_ == readTsIndex_.load() && writeOffset_ >= readOffset_ &&
         writeOffset_ - readOffset_ < GetsourceLoaderClearThreshold()) {
-        cacheMediaBuffer_->ClearMiddleReadFragment(0, readOffset_);
+        cacheBuffer->ClearMiddleReadFragment(0, readOffset_);
     }
 }
 
@@ -2509,7 +2783,9 @@ bool HlsSegmentManager::IsHlsEnd()
         }
         return false;
     }
-    if (CheckReadStatus() && GetBufferSize() == 0 && readTsIndex_ + 1 == backPlayList_.size() && readTsFinished) {
+    // Bug14: 锁内读 size，与 push_back/clear 互斥
+    if (CheckReadStatus() && GetBufferSize() == 0 && readTsIndex_ + 1 == GetBackPlayListSize() &&
+        readTsFinished) {
         if (isEos_) {
             MEDIA_LOG_I("HLS download done, type: %{public}d", type_);
         }
@@ -2547,13 +2823,18 @@ void HlsSegmentManager::Clone(const std::shared_ptr<HlsSegmentManager> &other)
     downloadErrorState_ = other->downloadErrorState_;
     autoBufferSize_ = other->autoBufferSize_;
     isInterruptNeeded_.store(other->isInterruptNeeded_.load());
-    httpHeader_ = other->httpHeader_;
+    // Bug32: Clone 可在运行期被调用，锁内拷贝双方的 httpHeader_，避免读撕裂
+    httpHeader_ = other->GetHttpHeaderSnapshot();
     isStopped.store(other->isStopped.load());
     isInterrupt_.store(other->isInterrupt_.load());
     isFirstFrameArrived_ = other->isFirstFrameArrived_;
     isReportedErrorCode_ = other->isReportedErrorCode_;
+    bufferDurationForPlaying_ = other->bufferDurationForPlaying_;
+    waterlineForPlaying_ = other->waterlineForPlaying_;
+    isDemuxerInitSuccess_.store(other->isDemuxerInitSuccess_.load());
     isTimeoutErrorNotified_.store(other->isTimeoutErrorNotified_.load());
     timeoutInterval_ = other->timeoutInterval_;
+    bufferingCbFunc_ = other->bufferingCbFunc_;
     segEventCb_ = other->segEventCb_;
     InitCacheWithDuration();
     FALSE_RETURN_MSG(playlistDownloader_ != nullptr, "Clone no playlistDownloader_");
@@ -2590,12 +2871,16 @@ bool HlsSegmentManager::SelectMedia(int32_t streamId, HlsSegmentType mediaType)
         fragmentDownloadStart.clear();
         fragmentPushed.clear();
     }
-    backPlayList_.clear();
+    {
+        // Bug14: clear 与读线程互斥
+        std::lock_guard<std::mutex> backPlayListLock(backPlayListMutex_);
+        backPlayList_.clear();
+    }
     {
         std::lock_guard<std::mutex> seekCandidatesLock(seekCandidatesMutex_);
         seekCandidates_.clear();
     }
-    
+
     // switch to des bitrate
     playlistDownloader_->SelectMedia(streamId, mediaType);
     isSelectingBitrate_.store(true);
@@ -2639,6 +2924,11 @@ HlsSegmentType HlsSegmentManager::GetSegType(uint32_t streamId)
     return HlsSegmentType::SEG_VIDEO;
 }
 
+void HlsSegmentManager::SetSegmentBufferingCallback(HlsSegmentBufferingCbFunc bufferingCbFunc)
+{
+    bufferingCbFunc_ = bufferingCbFunc;
+}
+
 void HlsSegmentManager::SetSegmentAllCallback(HlsSegmentEventCbFunc segEventCallback)
 {
     segEventCb_ = segEventCallback;
@@ -2671,7 +2961,9 @@ std::vector<PlayInfo> HlsSegmentManager::SeekListHelper(bool isLive)
             }
         }
     } else {
-        return std::vector<PlayInfo>(backPlayList_.begin(), backPlayList_.end());
+        // Bug14: 锁内快照后拷贝，避免迭代期间 PlaylistBackup push_back 触发 deque 扩容
+        auto backPlayListSnapshot = GetBackPlayListSnapshot();
+        return std::vector<PlayInfo>(backPlayListSnapshot.begin(), backPlayListSnapshot.end());
     }
     return seekList;
 }
