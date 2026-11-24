@@ -1504,6 +1504,41 @@ HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_004, TestSize.Level1)
 }
 
 /**
+ * @tc.name: AVCaps_FeatureProperties_ROI_001
+ * @tc.desc: AVCaps query VIDEO_ENCODER_ROI feature and max ROI count on hardware encoder
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_001, TestSize.Level1)
+{
+    OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_AVC, true, HARDWARE);
+    EXPECT_NE(cap, nullptr);
+    EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_ROI), true);
+    OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
+    EXPECT_NE(property, nullptr);
+    int32_t maxRoiCount = 0;
+    EXPECT_EQ(OH_AVFormat_GetIntValue(property, OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT,
+        &maxRoiCount), true);
+    EXPECT_EQ(maxRoiCount, 6);
+    OH_AVFormat_Destroy(property);
+}
+
+/**
+ * @tc.name: AVCaps_FeatureProperties_ROI_002
+ * @tc.desc: AVCaps query VIDEO_ENCODER_ROI feature unsupported on software avc encoder
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_002, TestSize.Level1)
+{
+    OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_AVC, true, SOFTWARE);
+    EXPECT_NE(cap, nullptr);
+    EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_ROI), false);
+    OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
+    EXPECT_EQ(property, nullptr);
+}
+
+/**
  * @tc.name: AVCaps_Levels_001
  * @tc.desc: AVCaps query H264 hw decoder supported levels for baseline\main\high profile
  * @tc.type: FUNC

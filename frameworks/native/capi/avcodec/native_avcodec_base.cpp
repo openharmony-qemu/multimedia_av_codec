@@ -146,6 +146,8 @@ const char *OH_FEATURE_VIDEO_LOW_LATENCY = "feature_video_low_latency";
 
 const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_LTR_FRAME_COUNT =
     "feature_property_video_encoder_max_ltr_frame_count";
+const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT =
+    "feature_property_video_encode_max_roi_count";
 const char *OH_MD_KEY_VIDEO_ENCODER_ENABLE_TEMPORAL_SCALABILITY = "video_encoder_enable_temporal_scalability";
 const char *OH_MD_KEY_VIDEO_ENCODER_TEMPORAL_GOP_SIZE = "video_encoder_temporal_gop_size";
 const char *OH_MD_KEY_VIDEO_ENCODER_TEMPORAL_GOP_REFERENCE_MODE = "video_encoder_temporal_gop_reference_mode";

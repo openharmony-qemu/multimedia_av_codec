@@ -71,6 +71,7 @@ enum class AVCapabilityFeature : int32_t {
     VIDEO_ENCODER_PREPROC_CROP = 10,
     VIDEO_ENCODER_OPEN_GOP = 11,
     VIDEO_DECODER_ONLY_I_FRAME = 12,
+    VIDEO_ENCODER_ROI = 13,
     MAX_VALUE
 };
 

@@ -45,6 +45,9 @@ static std::vector<CodecCompCapability> g_deviceCaps;
 static uint32_t g_maxDecInstCnt = 0;
 static uint32_t g_maxEncInstCnt = 0;
 constexpr int32_t MAX_COMPONENT_COUNT = 256;
+// The hardware video encoder supports ROI encoding with a fixed maximum ROI region count,
+// which is aligned with HEncoder's roiNum.
+constexpr int32_t MAX_ROI_COUNT = 6;
 
 class Listener : public ServStatListenerStub {
 public:
@@ -283,6 +286,12 @@ CapabilityData HCodecList::HdiCapToUserCap(const CodecCompCapability &hdiCap)
                 static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER)] = Format();
         }
         LOGI("isSupportDecOrder: %d", feature.support);
+    }
+    if (hdiCap.type == VIDEO_ENCODER) {
+        Format format;
+        format.PutIntValue(OHOS::Media::Tag::FEATURE_PROPERTY_VIDEO_ENCODE_MAX_ROI_COUNT, MAX_ROI_COUNT);
+        userCap.featuresMap[static_cast<int32_t>(AVCapabilityFeature::VIDEO_ENCODER_ROI)] = format;
+        LOGI("isSupportROI: 1, maxRoiCount: %d", MAX_ROI_COUNT);
     }
     return userCap;
 }
