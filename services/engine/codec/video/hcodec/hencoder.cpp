@@ -261,6 +261,33 @@ int32_t HEncoder::EnableFrameQPMap(const Format &format)
     return AVCS_ERR_OK;
 }
 
+int32_t HEncoder::ConfigOpenGop(const Format &format)
+{
+    // Open GOP only takes effect under B-frame GOP mode
+    int32_t useOpenGop = 0;
+    if (!format.GetIntValue(OHOS::Media::Tag::VIDEO_ENCODER_ENABLE_OPEN_GOP, useOpenGop) || useOpenGop == 0) {
+        return AVCS_ERR_OK;
+    }
+ 
+    CodecHDI::VideoFeature feature =
+        HCodecList::FindFeature(caps_.port.video.features,
+            static_cast<CodecHDI::VideoFeatureKey>(CODEC_VIDEO_FEATURE_OPEN_GOP));
+    if (!feature.support) {
+        HLOGE("open gop is not supported by this device or protocol");
+        return AVCS_ERR_UNSUPPORT;
+    }
+ 
+    OMX_CONFIG_BOOLEANTYPE param {};
+    InitOMXParam(param);
+    param.bEnabled = OMX_TRUE;
+ 
+    if (!SetParameter(OMX_IndexParamEncOpenGop, param)) {
+        HLOGE("set open gop param failed");
+        return AVCS_ERR_INVALID_VAL;
+    }
+    return AVCS_ERR_OK;
+}
+
 int32_t HEncoder::ConfigBEncodeMode(const Format &format)
 {
     Media::Plugins::VideoEncodeBFrameGopMode gopMode;
@@ -288,18 +315,11 @@ int32_t HEncoder::ConfigBEncodeMode(const Format &format)
         return AVCS_ERR_UNSUPPORT;
     }
 
-    // Open GOP only takes effect under B-frame GOP mode;
-    int32_t useOpenGop;
-    if (!format.GetIntValue(OHOS::Media::Tag::VIDEO_ENCODER_ENABLE_OPEN_GOP, useOpenGop)) {
-        useOpenGop = 0;
-    }
-    param.useOpenGop = (useOpenGop != 0);
-    HLOGI("encoder use %s gop", param.useOpenGop ? "open" : "close");
-
     if (!SetParameter(OMX_IndexParamEncBFrameMode, param)) {
         HLOGE("config b gop mode [%d] failed", gopMode);
         return AVCS_ERR_INVALID_VAL;
     }
+    (void)ConfigOpenGop(format);
     return AVCS_ERR_OK;
 }
 // LCOV_EXCL_STOP

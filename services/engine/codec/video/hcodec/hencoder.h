@@ -118,6 +118,7 @@ private:
     int32_t SetSQRMode(const Format &format);
     int32_t EnableFrameQPMap(const Format &format);
     int32_t ConfigBEncodeMode(const Format &format);
+    int32_t ConfigOpenGop(const Format &format);
     int32_t SetCRFMode(int32_t targetQp);
     void EnableVariableFrameRate(const Format &format);
     int32_t SetIdrAppendXpsParam(const Format &format);
