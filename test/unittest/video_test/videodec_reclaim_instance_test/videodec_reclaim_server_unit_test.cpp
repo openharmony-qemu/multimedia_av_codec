@@ -188,6 +188,11 @@ public:
         sptr<IRemoteObject> object = stub->AsObject();
         ASSERT_TRUE(object != nullptr);
 
+        auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+        ASSERT_NE(nullptr, server);
+        server->status_ = CodecServer::CONFIGURED;
+        ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
+
         InstanceInfo info;
         info.instanceId = instanceId;
         info.caller.pid = WATERMARK_VICTIM_PID;
@@ -328,20 +333,25 @@ public:
 
 /**
  * @tc.name      : ReclaimStart_InsufficientHwReclaim_019
- * @tc.desc      : Start with INSUFFICIENT_HARDWARE_RESOURCES triggers reclaim then retry
+ * @tc.desc      : Start reports INSUFFICIENT_HARDWARE_RESOURCES below the create watermark: the reclaim
+ *                 evaluation is suspended, the original error is returned and no retry happens
  * @tc.type      : FUNC
  */
 HWTEST_F(ReclaimStartErrorTest, ReclaimStart_InsufficientHwReclaim_019, TestSize.Level1)
 {
+    CodecAbilitySingleton::ClearTestCapabilityArray();
+    ASSERT_EQ(0u, ReclaimManager::GetInstance().GetMaxHwDecInstCnt());
     ExpectCreateAndInit();
-    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2) // first Start fails, retry succeeds after reclaim orchestration
-        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES))
-        .WillOnce(Return(AVCS_ERR_OK));
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1) // suspended reclaim: the retry never happens
+        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES));
 
     sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
     ASSERT_TRUE(stub != nullptr);
+    auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+    ASSERT_TRUE(server != nullptr);
 
-    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_EQ(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES, stub->Start());
+    EXPECT_EQ(CodecServer::ERROR, server->status_);
 }
 
 /**
@@ -362,15 +372,15 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_NonDmaErrorNoReclaim_013, TestSize.
 
 /**
  * @tc.name      : ReclaimStart_SurfaceModeStartFail_017
- * @tc.desc      : Input-surface mode start failure triggers reclaim retries
+ * @tc.desc      : An input-surface mode start failure below the create watermark also keeps the original error
+ *                 and does not retry
  * @tc.type      : FUNC
  */
 HWTEST_F(ReclaimStartErrorTest, ReclaimStart_SurfaceModeStartFail_017, TestSize.Level1)
 {
     ExpectCreateAndInit();
-    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(2)
-        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES))
-        .WillOnce(Return(AVCS_ERR_OK));
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1) // surface mode does not change the suspended reclaim
+        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES));
 
     sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
     ASSERT_TRUE(stub != nullptr);
@@ -379,23 +389,21 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_SurfaceModeStartFail_017, TestSize.
     server->isCreateSurface_ = true;
     server->isSurfaceMode_ = true;
 
-    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
+    EXPECT_EQ(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES, stub->Start());
+    EXPECT_EQ(CodecServer::ERROR, server->status_);
 }
 
 /**
  * @tc.name      : ReclaimStart_FullFunctionAfterRetry_018
- * @tc.desc      : Full lifecycle works after reclaim retry succeeds
+ * @tc.desc      : A start failure below the create watermark leaves the instance in ERROR: the retry, flush and
+ *                 stop report the state error, a Reset brings the instance back to INITIALIZED
  * @tc.type      : FUNC
  */
 HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_018, TestSize.Level1)
 {
     ExpectCreateAndInit();
-    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(3)
-        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES)) // first attempt fails (with out-param)
-        .WillOnce(Return(AVCS_ERR_OK))                              // retry succeeds after reclaim orchestration
-        .WillOnce(Return(AVCS_ERR_OK));                             // Start again after Flush
-    EXPECT_CALL(*codecBaseMock_, Flush()).WillRepeatedly(Return(AVCS_ERR_OK));
-    EXPECT_CALL(*codecBaseMock_, Stop()).WillRepeatedly(Return(AVCS_ERR_OK));
+    EXPECT_CALL(*codecBaseMock_, Start(_)).Times(1)
+        .WillOnce(Return(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES));
     EXPECT_CALL(*codecBaseMock_, Reset()).WillRepeatedly(Return(AVCS_ERR_OK));
 
     sptr<CodecServiceStub> stub = CreateConfiguredHwDecoderStub();
@@ -403,16 +411,17 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_018, TestSiz
     auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
     ASSERT_TRUE(server != nullptr);
 
-    EXPECT_EQ(AVCS_ERR_OK, stub->Start());
-    EXPECT_EQ(CodecServer::RUNNING, server->status_);
+    EXPECT_EQ(AVCS_ERR_INSUFFICIENT_HARDWARE_RESOURCES, stub->Start());
+    EXPECT_EQ(CodecServer::ERROR, server->status_);
 
-    EXPECT_EQ(AVCS_ERR_OK, server->Flush());
-    EXPECT_EQ(CodecServer::FLUSHED, server->status_);
+    // ERROR is not a startable state, so the retry, the flush and the stop are rejected by the state guard
+    EXPECT_EQ(AVCS_ERR_INVALID_STATE, stub->Start());
+    EXPECT_EQ(AVCS_ERR_INVALID_STATE, stub->Flush());
+    EXPECT_EQ(AVCS_ERR_INVALID_STATE, stub->Stop());
 
-    EXPECT_EQ(AVCS_ERR_OK, server->Start());
-    EXPECT_EQ(CodecServer::RUNNING, server->status_);
-
-    EXPECT_EQ(AVCS_ERR_OK, server->Stop());
+    // Reset has no state guard and brings the instance back to INITIALIZED
+    EXPECT_EQ(AVCS_ERR_OK, stub->Reset());
+    EXPECT_EQ(CodecServer::INITIALIZED, server->status_);
     EXPECT_EQ(CodecServer::CONFIGURED, server->status_);
 
     EXPECT_EQ(AVCS_ERR_OK, server->Reset());
@@ -436,6 +445,11 @@ public:
         ASSERT_NE(nullptr, stub->codecServer_);
         sptr<IRemoteObject> object = stub->AsObject();
         ASSERT_TRUE(object != nullptr);
+
+        auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+        ASSERT_NE(nullptr, server);
+        server->status_ = CodecServer::CONFIGURED;
+        ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
 
         InstanceInfo info;
         info.instanceId = instanceId;
@@ -695,6 +709,11 @@ public:
         sptr<IRemoteObject> object = stub->AsObject();
         ASSERT_TRUE(object != nullptr);
 
+        auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+        ASSERT_NE(nullptr, server);
+        server->status_ = CodecServer::CONFIGURED;
+        ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
+
         InstanceInfo info;
         info.instanceId = instanceId;
         info.caller.pid = VICTIM_PID;
@@ -869,6 +888,11 @@ public:
         ASSERT_TRUE(stub != nullptr);
         sptr<IRemoteObject> object = stub->AsObject();
         ASSERT_TRUE(object != nullptr);
+
+        auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+        ASSERT_NE(nullptr, server);
+        server->status_ = CodecServer::CONFIGURED;
+        ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
 
         InstanceInfo info;
         info.instanceId = instanceId;

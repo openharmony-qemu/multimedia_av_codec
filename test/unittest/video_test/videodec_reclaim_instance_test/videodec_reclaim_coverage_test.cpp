@@ -1358,6 +1358,11 @@ protected:
         ASSERT_TRUE(stub != nullptr);
         sptr<IRemoteObject> object = stub->AsObject();
         ASSERT_TRUE(object != nullptr);
+    
+        auto server = std::static_pointer_cast<CodecServer>(stub->codecServer_);
+        ASSERT_NE(nullptr, server);
+        server->status_ = CodecServer::CONFIGURED;
+        ASSERT_EQ(AVCS_ERR_OK, server->SetReclaimCallback([]() {}));
 
         InstanceInfo info;
         info.instanceId = instanceId;
