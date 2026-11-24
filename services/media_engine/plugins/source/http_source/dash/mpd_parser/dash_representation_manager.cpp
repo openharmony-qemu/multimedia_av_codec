@@ -27,7 +27,13 @@ DashRepresentationManager::DashRepresentationManager(DashRepresentationInfo *rep
 
 DashRepresentationManager::~DashRepresentationManager()
 {
+    // 析构时 shared_ptr 引用计数已归零，保证无并发访问者，无需加锁
     Clear();
+    while (!retiredInitSegments_.empty()) {
+        DashUrlType *retiredInitSegment = retiredInitSegments_.front();
+        retiredInitSegments_.pop_front();
+        delete retiredInitSegment;
+    }
 }
 
 void DashRepresentationManager::Reset()
@@ -64,8 +70,10 @@ void DashRepresentationManager::Init()
 
 void DashRepresentationManager::Clear()
 {
+    // Defer the free of initSegment_: any pointer already handed out by GetInitSegment() must stay
+    // valid until the manager is destroyed. Retired segments are released in the destructor.
     if (initSegment_ != nullptr) {
-        delete initSegment_;
+        retiredInitSegments_.push_back(initSegment_);
         initSegment_ = nullptr;
     }
 
@@ -119,6 +127,8 @@ DashUrlType *DashRepresentationManager::GetInitSegment(int32_t &flag)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     flag = this->segTmpltFlag_;
+    // The returned pointer stays valid until the manager is destroyed (replaced init segments are
+    // only freed in the destructor), so the caller may safely use it after unlocking.
     return this->initSegment_;
 }
 

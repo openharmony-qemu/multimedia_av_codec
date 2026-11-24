@@ -16,6 +16,7 @@
 #ifndef DASH_ADAPTATION_SET_MANAGER_H
 #define DASH_ADAPTATION_SET_MANAGER_H
 
+#include <mutex>
 #include "dash_mpd_def.h"
 
 namespace OHOS {
@@ -55,6 +56,8 @@ private:
     DashUrlType *initSegment_{nullptr};
     DashAdptSetInfo *previousAdptSetInfo_{nullptr};
     DashAdptSetInfo *adptSetInfo_{nullptr};
+    DashList<DashUrlType *> retiredInitSegments_; // replaced init segments kept alive until destruction
+    mutable std::mutex mutex_; // protects all member variables above
 };
 } // namespace HttpPluginLite
 } // namespace Plugin

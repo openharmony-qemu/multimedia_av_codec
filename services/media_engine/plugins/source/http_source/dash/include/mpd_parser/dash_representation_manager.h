@@ -50,6 +50,7 @@ private:
     DashRepresentationInfo *representationInfo_{nullptr};
     DashRepresentationInfo *previousRepresentationInfo_{nullptr};
     int32_t segTmpltFlag_{0}; // indicate the initialization segment is get from SegmentTemplate@Initialization
+    DashList<DashUrlType *> retiredInitSegments_; // replaced init segments kept alive until destruction
 };
 } // namespace HttpPluginLite
 } // namespace Plugin

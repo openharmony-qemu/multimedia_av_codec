@@ -43,7 +43,13 @@ DashAdptSetManager::DashAdptSetManager(DashAdptSetInfo *adptSet)
 
 DashAdptSetManager::~DashAdptSetManager()
 {
+    // 析构时 shared_ptr 引用计数已归零，保证无并发访问者，无需加锁
     Clear();
+    while (!retiredInitSegments_.empty()) {
+        DashUrlType *retiredInitSegment = retiredInitSegments_.front();
+        retiredInitSegments_.pop_front();
+        delete retiredInitSegment;
+    }
 }
 
 /**
@@ -75,8 +81,10 @@ void DashAdptSetManager::Init()
 
 void DashAdptSetManager::Clear()
 {
+    // Defer the free of initSegment_: any pointer already handed out by GetInitSegment() must stay
+    // valid until the manager is destroyed. Retired segments are released in the destructor.
     if (initSegment_ != nullptr) {
-        delete initSegment_;
+        retiredInitSegments_.push_back(initSegment_);
         initSegment_ = nullptr;
     }
 
@@ -85,6 +93,7 @@ void DashAdptSetManager::Clear()
 
 void DashAdptSetManager::Reset()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     Clear();
     adptSetInfo_ = nullptr;
     previousAdptSetInfo_ = nullptr;
@@ -129,6 +138,7 @@ void DashAdptSetManager::ParseInitSegmentBySegTmplt()
 
 void DashAdptSetManager::SetAdptSetInfo(DashAdptSetInfo *adptSet)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     adptSetInfo_ = adptSet;
 
     // adaptationset changed
@@ -140,6 +150,7 @@ void DashAdptSetManager::SetAdptSetInfo(DashAdptSetInfo *adptSet)
 
 void DashAdptSetManager::GetBaseUrlList(std::list<std::string> &baseUrlList)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (this->adptSetInfo_ != nullptr) {
         baseUrlList = this->adptSetInfo_->baseUrl_;
     }
@@ -147,6 +158,7 @@ void DashAdptSetManager::GetBaseUrlList(std::list<std::string> &baseUrlList)
 
 void DashAdptSetManager::GetBandwidths(DashVector<uint32_t> &bandwidths)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (representationList_.size() == 0) {
         return;
     }
@@ -161,28 +173,37 @@ void DashAdptSetManager::GetBandwidths(DashVector<uint32_t> &bandwidths)
 
 DashUrlType *DashAdptSetManager::GetInitSegment(int32_t &flag)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     flag = this->segTmpltFlag_;
+    // The returned pointer stays valid until the manager is destroyed (retired init segments
+    // are only freed in the destructor), so the caller may safely use it after unlocking.
     return this->initSegment_;
 }
 
 DashAdptSetInfo *DashAdptSetManager::GetAdptSetInfo()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     return this->adptSetInfo_;
 }
 
 DashAdptSetInfo *DashAdptSetManager::GetPreviousAdptSetInfo()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     return this->previousAdptSetInfo_;
 }
 
 DashRepresentationInfo *DashAdptSetManager::GetRepresentationByBandwidth(uint32_t bandwidth)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (this->representationList_.size() == 0) {
         return nullptr;
     }
 
     DashList<DashRepresentationInfo *>::iterator it = this->representationList_.begin();
     for (; it != this->representationList_.end(); ++it) {
+        if (*it == nullptr) {
+            continue;
+        }
         if ((*it)->bandwidth_ == bandwidth) {
             return (*it);
         }
@@ -193,22 +214,31 @@ DashRepresentationInfo *DashAdptSetManager::GetRepresentationByBandwidth(uint32_
 
 DashRepresentationInfo *DashAdptSetManager::GetHighRepresentation()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (this->representationList_.size() == 0) {
         return nullptr;
     }
 
     DashList<DashRepresentationInfo *>::iterator it = this->representationList_.end();
-    return *(--it); // list sort up
+    DashRepresentationInfo *highRepresentation = *(--it); // list sort up
+    if (highRepresentation == nullptr) {
+        return nullptr;
+    }
+    return highRepresentation;
 }
 
 DashRepresentationInfo *DashAdptSetManager::GetLowRepresentation()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (this->representationList_.size() == 0) {
         return nullptr;
     }
 
-    DashList<DashRepresentationInfo *>::iterator it = this->representationList_.begin();
-    return (*it); // list sort up
+    DashRepresentationInfo *lowRepresentation = *(this->representationList_.begin()); // list sort up
+    if (lowRepresentation == nullptr) {
+        return nullptr;
+    }
+    return lowRepresentation;
 }
 
 static void GetMimeTypeFromRepresentation(const DashAdptSetInfo *adptSetInfo, std::string &mimeType)
@@ -230,6 +260,7 @@ static void GetMimeTypeFromRepresentation(const DashAdptSetInfo *adptSetInfo, st
 
 std::string DashAdptSetManager::GetMime() const
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     std::string mimeInfo;
     if (this->adptSetInfo_ == nullptr) {
         return mimeInfo;
@@ -251,6 +282,7 @@ std::string DashAdptSetManager::GetMime() const
 
 bool DashAdptSetManager::IsOnDemand()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (adptSetInfo_ == nullptr) {
         return false;
     }
@@ -284,6 +316,7 @@ bool DashAdptSetManager::IsOnDemand()
 
 bool DashAdptSetManager::IsHdr()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (adptSetInfo_ == nullptr ||
         adptSetInfo_->commonAttrsAndElements_.essentialPropertyList_.size() == 0) {
         return false;

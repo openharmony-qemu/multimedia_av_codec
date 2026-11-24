@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <mutex>
 #include "dash_mpd_def.h"
 #include "i_dash_mpd_node.h"
 
@@ -121,6 +122,8 @@ private:
     void ProcessMpdElement(const std::shared_ptr<XmlParser> &xmlParser,
         DashList <std::shared_ptr<XmlElement>> &periodElementList, std::shared_ptr<XmlElement> &childElement);
     void GetAdaptationSetAttr(IDashMpdNode *adptSetNode, DashAdptSetInfo *adptSetInfo);
+    void ParseAdptSetSwitchAndAlignmentAttrs(IDashMpdNode *adptSetNode, DashAdptSetInfo *adptSetInfo,
+        std::string &str);
     void GetAdaptationSetElement(std::shared_ptr<XmlParser> xmlParser, std::shared_ptr<XmlElement> rootElement,
         const DashPeriodInfo *periodInfo, DashAdptSetInfo *adptSetInfo);
     void ProcessAdpSetElement(std::shared_ptr<XmlParser> &xmlParser, DashAdptSetInfo *adptSetInfo,
@@ -180,6 +183,7 @@ private:
     DashMpdInfo dashMpdInfo_;
     std::atomic<bool> parseFailed_{false};
     std::atomic<int32_t> stopFlag_{0};
+    std::mutex mpdMutex_; // protects dashMpdInfo_ shared by ParseMPD/GetMPD/Clear across threads
 };
 } // namespace HttpPlugin
 } // namespace Plugin
