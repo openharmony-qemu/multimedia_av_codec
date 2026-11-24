@@ -87,6 +87,7 @@ public:
 
 private:
     uint64_t avcodecUniqueId_ = MediaAVCodec::AllocateUniqueId();
+    FairMutex mutex_ {};
 };
 }
 }
