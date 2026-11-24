@@ -228,7 +228,6 @@ public:
 
     void OnReclaim() override
     {
-        std::lock_guard<std::recursive_mutex> reclaimGuard(reclaimMutex_);
         OH_AVCodecOnReclaim cb = nullptr;
         void *userData = nullptr;
         OH_AVCodec *codec = nullptr;
@@ -247,11 +246,8 @@ public:
 
     void StopCallback()
     {
-        {
-            std::lock_guard<std::shared_mutex> lock(mutex_);
-            codec_ = nullptr;
-        }
-        std::lock_guard<std::recursive_mutex> reclaimGuard(reclaimMutex_);
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        codec_ = nullptr;
     }
 
     struct ReclaimCallbackInfo {
@@ -289,7 +285,6 @@ private:
     OH_AVCodecOnReclaim reclaimCallback_ = nullptr;
     void *reclaimUserData_ = nullptr;
     void *userData_ = nullptr;
-    std::recursive_mutex reclaimMutex_;
     std::shared_mutex mutex_;
 };
 
