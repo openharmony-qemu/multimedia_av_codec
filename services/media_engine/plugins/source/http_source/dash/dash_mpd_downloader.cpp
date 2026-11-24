@@ -139,13 +139,19 @@ DashMpdDownloader::~DashMpdDownloader()
     if (downloader_ != nullptr) {
         downloader_->Stop(false);
     }
-    streamDescriptions_.clear();
-    FALSE_RETURN_MSG(reportInfo_ != nullptr, "reportInfo_ is nullptr");
-    FALSE_RETURN_MSG(mpdInfo_ != nullptr, "mpdInfo_ is nullptr");
-    if (mpdInfo_->type_ == DashType::DASH_TYPE_STATIC) {
-        reportInfo_->sourceType_ = static_cast<int8_t>(MediaAVCodec::DfxSourceType::DASHVOD);
-    } else if (mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
-        reportInfo_->sourceType_ = static_cast<int8_t>(MediaAVCodec::DfxSourceType::DASHLIVE);
+    {
+        std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
+        streamDescriptions_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mpdInfoMutex_);
+        FALSE_RETURN_MSG(reportInfo_ != nullptr, "reportInfo_ is nullptr");
+        FALSE_RETURN_MSG(mpdInfo_ != nullptr, "mpdInfo_ is nullptr");
+        if (mpdInfo_->type_ == DashType::DASH_TYPE_STATIC) {
+            reportInfo_->sourceType_ = static_cast<int8_t>(MediaAVCodec::DfxSourceType::DASHVOD);
+        } else if (mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
+            reportInfo_->sourceType_ = static_cast<int8_t>(MediaAVCodec::DfxSourceType::DASHLIVE);
+        }
     }
     FALSE_RETURN_MSG(downloader_ != nullptr, "downloader_ is nullptr");
     reportInfo_->ca_ = downloader_->GetCertIssuerNames();
@@ -324,7 +330,7 @@ std::vector<MpdStreamResource> DashMpdDownloader::ParseMpdResources(const uint8_
         downloader->streamDescriptions_.size());
 
     BuildMpdStreamResources(downloader, resources);
-
+ 
     MEDIA_LOG_I("ParseMpdResources: done, total resources=%{public}zu", resources.size());
     return resources;
 }
@@ -332,6 +338,7 @@ std::vector<MpdStreamResource> DashMpdDownloader::ParseMpdResources(const uint8_
 void DashMpdDownloader::BuildMpdStreamResources(std::shared_ptr<DashMpdDownloader>& downloader,
     std::vector<MpdStreamResource>& resources)
 {
+    std::lock_guard<std::mutex> streamLock(downloader->streamDescriptionsMutex_);
     for (size_t i = 0; i < downloader->streamDescriptions_.size(); i++) {
         auto& streamDesc = downloader->streamDescriptions_[i];
         if (streamDesc == nullptr) {
@@ -400,6 +407,29 @@ void DashMpdDownloader::Init()
 void DashMpdDownloader::SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback)
 {
     downloadCallback_ = callback;
+}
+
+void DashMpdDownloader::InjectDownloader(std::shared_ptr<Downloader> downloader)
+{
+    if (downloader == nullptr) {
+        // Fallback: restore the self-built downloader saved during the prior inject.
+        if (selfDownloader_ != nullptr) {
+            downloader_ = selfDownloader_;
+            if (downloadCallback_ != nullptr) {
+                downloader_->SetDownloadCallback(downloadCallback_);
+            }
+            MEDIA_LOG_I("DASH event=downloader_inject_reverted");
+        }
+        return;
+    }
+    // Save self-built downloader for potential fallback before replacing it.
+    selfDownloader_ = downloader_;
+    downloader_ = downloader;
+    // The injected downloader was already Init'd during sniffing; rebind the metrics callback.
+    if (downloadCallback_ != nullptr) {
+        downloader_->SetDownloadCallback(downloadCallback_);
+    }
+    MEDIA_LOG_I("DASH event=downloader_injected");
 }
 
 void DashMpdDownloader::SetCallback(const std::shared_ptr<Callback>& cb)
@@ -596,6 +626,7 @@ void DashMpdDownloader::UpdateDownloadFinished(const std::string &url)
 
 int DashMpdDownloader::GetInUseVideoStreamId() const
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     for (uint32_t index = 0; index < streamDescriptions_.size(); index++) {
         if (streamDescriptions_[index]->inUse_ && streamDescriptions_[index]->type_ == MediaAVCodec::MEDIA_TYPE_VID) {
             return streamDescriptions_[index]->streamId_;
@@ -607,6 +638,7 @@ int DashMpdDownloader::GetInUseVideoStreamId() const
 DashMpdGetRet DashMpdDownloader::GetNextSegmentByStreamId(int streamId, std::shared_ptr<DashSegment> &seg)
 {
     MEDIA_LOG_I("GetNextSegmentByStreamId streamId:" PUBLIC_LOG_D32, streamId);
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     seg = nullptr;
     DashMpdGetRet ret = DASH_MPD_GET_ERROR;
     for (auto &streamDescription : streamDescriptions_) {
@@ -667,6 +699,7 @@ DashMpdGetRet DashMpdDownloader::GetBreakPointSegment(int streamId, int64_t brea
                                                       std::shared_ptr<DashSegment> &seg)
 {
     MEDIA_LOG_I("GetBreakPointSegment streamId:" PUBLIC_LOG_D32 ", breakpoint:" PUBLIC_LOG_D64, streamId, breakpoint);
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     seg = nullptr;
     DashMpdGetRet ret = DASH_MPD_GET_ERROR;
     for (auto &streamDescription : streamDescriptions_) {
@@ -713,27 +746,10 @@ DashMpdGetRet DashMpdDownloader::GetBreakPointSegment(int streamId, int64_t brea
 
 DashMpdGetRet DashMpdDownloader::GetNextVideoStream(DashMpdBitrateParam &param, int &streamId)
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     std::shared_ptr<DashStreamDescription> currentStream = nullptr;
     std::shared_ptr<DashStreamDescription> destStream = nullptr;
-    bool isFirstSelect = true;
-    uint32_t maxGap = 0;
-    for (const auto &stream : streamDescriptions_) {
-        if (stream->type_ != MediaAVCodec::MediaType::MEDIA_TYPE_VID) {
-            continue;
-        }
-
-        uint32_t tempGap = (stream->bandwidth_ > param.bitrate_) ?
-            (stream->bandwidth_ - param.bitrate_) : (param.bitrate_ - stream->bandwidth_);
-        if (isFirstSelect || (tempGap < maxGap)) {
-            isFirstSelect = false;
-            maxGap = tempGap;
-            destStream = stream;
-        }
-
-        if (stream->inUse_) {
-            currentStream = stream;
-        }
-    }
+    SelectNearestBandwidthStream(param.bitrate_, currentStream, destStream);
 
     if (destStream == nullptr || currentStream == nullptr) {
         MEDIA_LOG_E("switch to bandwidth:" PUBLIC_LOG_U32 ", can not find stream", param.bitrate_);
@@ -757,17 +773,69 @@ DashMpdGetRet DashMpdDownloader::GetNextVideoStream(DashMpdBitrateParam &param, 
 
     DashMpdGetRet ret = GetSegmentsInNewStream(destStream);
     if (ret == DASH_MPD_GET_DONE && param.nextSegTime_ > 0) {
-        UpdateCurrentNumberSeqByTime(destStream, param.nextSegTime_);
+        UpdateCurrentNumberSeqByTimeInLock(destStream, param.nextSegTime_);
         param.nextSegTime_ = 0;
     }
 
     return ret;
 }
 
+void DashMpdDownloader::SelectNearestBandwidthStream(uint32_t bitrate,
+    std::shared_ptr<DashStreamDescription> &currentStream, std::shared_ptr<DashStreamDescription> &destStream)
+{
+    bool isFirstSelect = true;
+    uint32_t maxGap = 0;
+    for (const auto &stream : streamDescriptions_) {
+        if (stream->type_ != MediaAVCodec::MediaType::MEDIA_TYPE_VID) {
+            continue;
+        }
+
+        uint32_t tempGap = (stream->bandwidth_ > bitrate) ?
+            (stream->bandwidth_ - bitrate) : (bitrate - stream->bandwidth_);
+        if (isFirstSelect || (tempGap < maxGap)) {
+            isFirstSelect = false;
+            maxGap = tempGap;
+            destStream = stream;
+        }
+
+        if (stream->inUse_) {
+            currentStream = stream;
+        }
+    }
+}
+
 DashMpdGetRet DashMpdDownloader::GetNextTrackStream(DashMpdTrackParam &param)
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     std::shared_ptr<DashStreamDescription> currentStream = nullptr;
     std::shared_ptr<DashStreamDescription> destStream = nullptr;
+    SelectTrackStreamByParam(param, currentStream, destStream);
+
+    if (destStream == nullptr || currentStream == nullptr) {
+        MEDIA_LOG_E("switch to streamId:" PUBLIC_LOG_D32 ", can not find stream", param.streamId_);
+        return DASH_MPD_GET_ERROR;
+    }
+
+    currentStream->inUse_ = false;
+    destStream->inUse_ = true;
+    AlignTrackSequence(destStream, currentStream, param);
+
+    param.nextSegTime_ = GetSegTimeByStream(currentStream, destStream->currentNumberSeq_);
+    MEDIA_LOG_I("select track current lang:" PUBLIC_LOG_S ", change to:" PUBLIC_LOG_S ",nextSegTime:"
+        PUBLIC_LOG_U64, currentStream->lang_.c_str(), destStream->lang_.c_str(), param.nextSegTime_);
+
+    DashMpdGetRet ret = GetSegmentsInNewStream(destStream);
+    if (ret == DASH_MPD_GET_DONE && param.nextSegTime_ > 0) {
+        UpdateCurrentNumberSeqByTimeInLock(destStream, param.nextSegTime_);
+        param.nextSegTime_ = 0;
+    }
+
+    return ret;
+}
+
+void DashMpdDownloader::SelectTrackStreamByParam(const DashMpdTrackParam &param,
+    std::shared_ptr<DashStreamDescription> &currentStream, std::shared_ptr<DashStreamDescription> &destStream)
+{
     for (const auto &stream : streamDescriptions_) {
         if (stream->type_ != param.type_) {
             continue;
@@ -783,15 +851,11 @@ DashMpdGetRet DashMpdDownloader::GetNextTrackStream(DashMpdTrackParam &param)
             currentStream = stream;
         }
     }
+}
 
-    if (destStream == nullptr || currentStream == nullptr) {
-        MEDIA_LOG_E("switch to streamId:" PUBLIC_LOG_D32 ", can not find stream", param.streamId_);
-        return DASH_MPD_GET_ERROR;
-    }
-
-    currentStream->inUse_ = false;
-    destStream->inUse_ = true;
-
+void DashMpdDownloader::AlignTrackSequence(const std::shared_ptr<DashStreamDescription> &destStream,
+    const std::shared_ptr<DashStreamDescription> &currentStream, DashMpdTrackParam &param)
+{
     if (destStream->startNumberSeq_ != currentStream->startNumberSeq_) {
         MEDIA_LOG_E("select track streamId:" PUBLIC_LOG_D32 " but seq:" PUBLIC_LOG_D64 " is not equal bitrate:"
             PUBLIC_LOG_D32 ", seq:" PUBLIC_LOG_D64, destStream->streamId_, destStream->startNumberSeq_,
@@ -809,22 +873,11 @@ DashMpdGetRet DashMpdDownloader::GetNextTrackStream(DashMpdTrackParam &param)
             destStream->currentNumberSeq_ = -1;
         }
     }
-
-    param.nextSegTime_ = GetSegTimeByStream(currentStream, destStream->currentNumberSeq_);
-    MEDIA_LOG_I("select track current lang:" PUBLIC_LOG_S ", change to:" PUBLIC_LOG_S ",nextSegTime:"
-        PUBLIC_LOG_U64, currentStream->lang_.c_str(), destStream->lang_.c_str(), param.nextSegTime_);
-
-    DashMpdGetRet ret = GetSegmentsInNewStream(destStream);
-    if (ret == DASH_MPD_GET_DONE && param.nextSegTime_ > 0) {
-        UpdateCurrentNumberSeqByTime(destStream, param.nextSegTime_);
-        param.nextSegTime_ = 0;
-    }
-
-    return ret;
 }
 
 std::shared_ptr<DashStreamDescription> DashMpdDownloader::GetStreamByStreamId(int streamId)
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     auto iter = std::find_if(streamDescriptions_.begin(), streamDescriptions_.end(),
         [&](const std::shared_ptr<DashStreamDescription> &stream) {
             return stream->streamId_ == streamId;
@@ -838,6 +891,7 @@ std::shared_ptr<DashStreamDescription> DashMpdDownloader::GetStreamByStreamId(in
 
 std::shared_ptr<DashStreamDescription> DashMpdDownloader::GetUsingStreamByType(MediaAVCodec::MediaType type)
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     auto iter = std::find_if(streamDescriptions_.begin(), streamDescriptions_.end(),
         [&](const std::shared_ptr<DashStreamDescription> &stream) {
             return stream->type_ == type && stream->inUse_;
@@ -851,6 +905,7 @@ std::shared_ptr<DashStreamDescription> DashMpdDownloader::GetUsingStreamByType(M
 
 std::shared_ptr<DashInitSegment> DashMpdDownloader::GetInitSegmentByStreamId(int streamId)
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     auto iter = std::find_if(streamDescriptions_.begin(), streamDescriptions_.end(),
         [&](const std::shared_ptr<DashStreamDescription> &streamDescription) {
             return streamDescription->streamId_ == streamId;
@@ -863,6 +918,7 @@ std::shared_ptr<DashInitSegment> DashMpdDownloader::GetInitSegmentByStreamId(int
 
 void DashMpdDownloader::SetCurrentNumberSeqByStreamId(int streamId, int64_t numberSeq)
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     for (unsigned int index = 0; index < streamDescriptions_.size(); index++) {
         if (streamDescriptions_[index]->streamId_ == streamId) {
             streamDescriptions_[index]->currentNumberSeq_ = numberSeq;
@@ -879,7 +935,14 @@ void DashMpdDownloader::UpdateCurrentNumberSeqByTime(const std::shared_ptr<DashS
     if (streamDesc == nullptr) {
         return;
     }
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
+    UpdateCurrentNumberSeqByTimeInLock(streamDesc, nextSegTime);
+}
 
+void DashMpdDownloader::UpdateCurrentNumberSeqByTimeInLock(const std::shared_ptr<DashStreamDescription> &streamDesc,
+    uint64_t nextSegTime)
+{
+    // 调用方须持有 streamDescriptionsMutex_
     uint64_t previousSegsDuration = 0;
     int64_t numberSeq = -1;
     uint64_t segCount = streamDesc->GetMediaSegmentCount();
@@ -947,18 +1010,42 @@ std::string DashMpdDownloader::GetUrl() const
     return url_;
 }
 
-DashList<DashEventStreamInfo *> DashMpdDownloader::GetCurrentPeriodEventStreams() const
+std::vector<std::shared_ptr<MediaAVCodec::AVTimedMetaData>> DashMpdDownloader::GetCurrentPeriodTimedMetadata() const
 {
+    std::vector<std::shared_ptr<MediaAVCodec::AVTimedMetaData>> metadataList;
+    std::lock_guard<std::mutex> lock(mpdInfoMutex_);
     if (mpdInfo_ == nullptr || mpdManager_ == nullptr) {
-        return DashList<DashEventStreamInfo *>();
+        return metadataList;
     }
 
-    DashPeriodInfo *currentPeriod = mpdManager_->GetCurrentPeriod();
+    // GetMPD 返回 parser 内嵌成员的固定地址（&dashMpdInfo_），刷新不释放旧对象，
+    // 已知 Update/Reset 生产不可达，故此处直读 mpdInfo 无悬垂风险（bug6 判定不成立）
+    DashMpdInfo *info = mpdManager_->GetMpdInfo();
+    if (info == nullptr || info->periodInfoList_.size() == 0) {
+        return metadataList;
+    }
+    DashPeriodInfo *currentPeriod = *(info->periodInfoList_.begin());
     if (currentPeriod == nullptr) {
-        return DashList<DashEventStreamInfo *>();
+        return metadataList;
     }
-
-    return currentPeriod->eventStreamList_;
+    for (auto *eventStream : currentPeriod->eventStreamList_) {
+        if (eventStream == nullptr) {
+            continue;
+        }
+        for (auto *event : eventStream->eventList_) {
+            if (event == nullptr) {
+                continue;
+            }
+            auto metaData = std::make_shared<MediaAVCodec::AVTimedMetaData>();
+            metaData->id = event->id_;
+            metaData->classify = event->classify_;
+            metaData->start = static_cast<int64_t>(event->start_);
+            metaData->duration = static_cast<int64_t>(event->duration_);
+            metaData->contents = event->contents_;
+            metadataList.emplace_back(metaData);
+        }
+    }
+    return metadataList;
 }
 
 void DashMpdDownloader::ParseManifest()
@@ -972,39 +1059,83 @@ void DashMpdDownloader::ParseManifest()
         MEDIA_LOG_I("ParseManifest content length is 0");
         return;
     }
-
-    mpdParser_->ParseMPD(content.c_str(), content.length());
-    if (mpdParser_->IsParseFailed()) {
-        MEDIA_LOG_E("MPD parse failed, report error to upper layer");
+    DashMpdInfo* parsedMpdInfo = ParseMpdContentUnderLock(content);
+    if (parsedMpdInfo == nullptr) {
         auto callback = callback_.lock();
         if (callback) {
             callback->OnMpdInfoUpdate(DASH_MPD_EVENT_PARSE_FAILED);
         }
         return;
     }
-    mpdParser_->GetMPD(mpdInfo_);
-    if (mpdInfo_ != nullptr) {
-        mpdManager_->SetMpdInfo(mpdInfo_, url_);
-        mpdManager_->GetDuration(&duration_);
-        UpdateSeekRanges();
-        SetOndemandSegBase();
-        GetStreamsInfoInMpd();
-        ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_VID);
-        ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_AUD);
-        ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_SUBTITLE);
-        auto eventCallback = eventCallback_.lock();
-        if (eventCallback) {
-            std::string type = "dash";
-            eventCallback->OnEvent({PluginEventType::STREAM_UPDATE, {type}, "Stream update."});
+
+    // phase 2: build stream descriptions and choose default streams. streamDescriptionsMutex_
+    // is acquired inside GetStreamsInfoInMpd / ChooseStreamToPlay.
+    GetStreamsInfoInMpd();
+    ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_VID);
+    ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_AUD);
+    ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_SUBTITLE);
+    auto eventCallback = eventCallback_.lock();
+    if (eventCallback) {
+        std::string type = "dash";
+        eventCallback->OnEvent({PluginEventType::STREAM_UPDATE, {type}, "Stream update."});
+    }
+}
+
+DashMpdInfo* DashMpdDownloader::ParseMpdContentUnderLock(const std::string &content)
+{
+    DashMpdInfo* parsedMpdInfo = nullptr;
+    // Full XML parsing (ParseMPD) runs OUTSIDE mpdInfoMutex_ to narrow the critical
+    // section: the parser has its own internal mpdMutex_ protecting its state, and the
+    // parsing itself does not touch mpdInfo_.
+    mpdParser_->ParseMPD(content.c_str(), content.length());
+    if (mpdParser_->IsParseFailed()) {
+        MEDIA_LOG_E("MPD parse failed, report error to upper layer");
+    } else {
+        // Publish MPD info under mpdInfoMutex_. GetMPD() may Clear() the previous
+        // parse (deleting old period objects), so it must not run concurrently
+        // with readers of mpdInfo_. streamDescriptions_ must NOT be touched in this
+        // phase to keep the lock order: streamDescriptionsMutex_ -> mpdInfoMutex_.
+        std::lock_guard<std::mutex> lock(mpdInfoMutex_);
+        mpdParser_->GetMPD(parsedMpdInfo);
+        mpdInfo_ = parsedMpdInfo;
+        if (parsedMpdInfo != nullptr) {
+            mpdManager_->SetMpdInfo(parsedMpdInfo, url_);
+            mpdManager_->GetDuration(&duration_);
+            UpdateSeekRanges();
+            SetOndemandSegBase();
         }
     }
+    return parsedMpdInfo;
 }
 
 bool DashMpdDownloader::ChooseStreamToPlay(MediaAVCodec::MediaType type)
 {
-    if (mpdInfo_ == nullptr || streamDescriptions_.empty()) {
-        return false;
+    std::shared_ptr<DashStreamDescription> choosedStream = nullptr;
+    {
+        std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
+        {
+            std::lock_guard<std::mutex> mpdLock(mpdInfoMutex_);
+            if (mpdInfo_ == nullptr || streamDescriptions_.empty()) {
+                return false;
+            }
+        }
+        choosedStream = ChooseStreamInLock(type);
+        FALSE_RETURN_V(choosedStream != nullptr, false);
+        if (type == MediaAVCodec::MediaType::MEDIA_TYPE_VID) {
+            videoStreamId_ = choosedStream->streamId_;
+        } else if (type == MediaAVCodec::MediaType::MEDIA_TYPE_AUD) {
+            audioStreamId_ = choosedStream->streamId_;
+        } else if (type == MediaAVCodec::MediaType::MEDIA_TYPE_SUBTITLE) {
+            subTitleStreamId_ = choosedStream->streamId_;
+        } else {
+            MEDIA_LOG_I("ChooseStreamToPlay type error!");
+        }
     }
+    return true;
+}
+
+std::shared_ptr<DashStreamDescription> DashMpdDownloader::ChooseStreamInLock(MediaAVCodec::MediaType type)
+{
     std::shared_ptr<DashStreamDescription> choosedStream = nullptr;
     std::shared_ptr<DashStreamDescription> backupStream = nullptr;
     for (const auto &stream : streamDescriptions_) {
@@ -1032,40 +1163,34 @@ bool DashMpdDownloader::ChooseStreamToPlay(MediaAVCodec::MediaType type)
     if (choosedStream == nullptr && type == MediaAVCodec::MediaType::MEDIA_TYPE_VID) {
         choosedStream = backupStream;
     }
-    FALSE_RETURN_V(choosedStream != nullptr, false);
-    if (type == MediaAVCodec::MediaType::MEDIA_TYPE_VID) {
-        videoStreamId_ = choosedStream->streamId_;
-    } else if (type == MediaAVCodec::MediaType::MEDIA_TYPE_AUD) {
-        audioStreamId_ = choosedStream->streamId_;
-    } else if (type == MediaAVCodec::MediaType::MEDIA_TYPE_SUBTITLE) {
-        subTitleStreamId_ = choosedStream->streamId_;
-    } else {
-        MEDIA_LOG_I("ChooseStreamToPlay type error!");
-    }
-    return true;
+    return choosedStream;
 }
 
 void DashMpdDownloader::SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId)
 {
-    if (mpdInfo_ == nullptr) {
-        return;
-    }
-    if (videoStreamId != -1) {
-        videoStreamId_ = videoStreamId;
-    } else {
-        videoStreamId = videoStreamId_;
-    }
+    {
+        std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
+        std::lock_guard<std::mutex> mpdLock(mpdInfoMutex_);
+        if (mpdInfo_ == nullptr) {
+            return;
+        }
+        if (videoStreamId != -1) {
+            videoStreamId_ = videoStreamId;
+        } else {
+            videoStreamId = videoStreamId_;
+        }
 
-    if (audioStreamId != -1) {
-        audioStreamId_ = audioStreamId;
-    } else {
-        audioStreamId = audioStreamId_;
-    }
+        if (audioStreamId != -1) {
+            audioStreamId_ = audioStreamId;
+        } else {
+            audioStreamId = audioStreamId_;
+        }
 
-    if (subTitleStreamId != -1) {
-        subTitleStreamId_ = subTitleStreamId;
-    } else {
-        subTitleStreamId = subTitleStreamId_;
+        if (subTitleStreamId != -1) {
+            subTitleStreamId_ = subTitleStreamId;
+        } else {
+            subTitleStreamId = subTitleStreamId_;
+        }
     }
 
     ChooseStreamToPlay(MediaAVCodec::MediaType::MEDIA_TYPE_VID, videoStreamId_);
@@ -1088,6 +1213,7 @@ void DashMpdDownloader::SetDefaultStreamId(int32_t &videoStreamId, int32_t &audi
 
 void DashMpdDownloader::GetDrmInfos(std::vector<DashDrmInfo>& drmInfos)
 {
+    std::lock_guard<std::mutex> lock(mpdInfoMutex_);
     std::list<DashPeriodInfo*> periods = mpdInfo_->periodInfoList_;
     for (auto &periodInfo : periods) {
         if (periodInfo == nullptr) {
@@ -1140,44 +1266,49 @@ void DashMpdDownloader::ProcessDrmInfos()
         if (isReported) {
             continue;
         }
-
-        std::string psshString = drmInfo.pssh_;
-        if (psshString.length() > MAX_PSSH_BASE64_LEN) {
-            MEDIA_LOG_W("pssh base64 length too large, drmId " PUBLIC_LOG_S, drmInfo.drmId_.c_str());
-            continue;
-        }
-        uint8_t pssh[2048]; // 2048: pssh len
-        uint32_t psshSize = 2048; // 2048: pssh len
-        if (Base64Utils::Base64Decode(reinterpret_cast<const uint8_t *>(psshString.c_str()),
-                                      static_cast<uint32_t>(psshString.length()), pssh, &psshSize)) {
-            uint32_t uuidSize = 16; // 16: uuid len
-            if (psshSize < DRM_UUID_OFFSET + uuidSize) {
-                continue;
-            }
-
-            uint8_t uuid[16]; // 16: uuid len
-            errno_t ret = memcpy_s(uuid, sizeof(uuid), pssh + DRM_UUID_OFFSET, uuidSize);
-            if (ret != EOK) {
-                MEDIA_LOG_W("fetch uuid from pssh error, drmId " PUBLIC_LOG_S, drmInfo.drmId_.c_str());
-                continue;
-            }
-            std::stringstream ssConverter;
-            std::string uuidString;
-            for (uint32_t i = 0; i < uuidSize; i++) {
-                ssConverter << std::hex << std::setfill('0') << std::setw(2) << static_cast<int32_t>(uuid[i]); // 2:w
-                uuidString = ssConverter.str();
-            }
-            drmInfoMap.insert({uuidString, std::vector<uint8_t>(pssh, pssh + psshSize)});
-            localDrmInfos_.emplace_back(drmInfo);
-        } else {
-            MEDIA_LOG_W("Base64Decode pssh error, drmId " PUBLIC_LOG_S, drmInfo.drmId_.c_str());
-        }
+        ProcessSingleDrmInfo(drmInfo, drmInfoMap);
     }
 
     auto callback = callback_.lock();
     if (callback) {
         callback->OnDrmInfoChanged(drmInfoMap);
     }
+}
+
+void DashMpdDownloader::ProcessSingleDrmInfo(const DashDrmInfo &drmInfo,
+    std::multimap<std::string, std::vector<uint8_t>> &drmInfoMap)
+{
+    std::string psshString = drmInfo.pssh_;
+    if (psshString.length() > MAX_PSSH_BASE64_LEN) {
+        MEDIA_LOG_W("pssh base64 length too large, drmId " PUBLIC_LOG_S, drmInfo.drmId_.c_str());
+        return;
+    }
+    uint8_t pssh[2048]; // 2048: pssh len
+    uint32_t psshSize = 2048; // 2048: pssh len
+    if (!Base64Utils::Base64Decode(reinterpret_cast<const uint8_t *>(psshString.c_str()),
+                                   static_cast<uint32_t>(psshString.length()), pssh, &psshSize)) {
+        MEDIA_LOG_W("Base64Decode pssh error, drmId " PUBLIC_LOG_S, drmInfo.drmId_.c_str());
+        return;
+    }
+    uint32_t uuidSize = 16; // 16: uuid len
+    if (psshSize < DRM_UUID_OFFSET + uuidSize) {
+        return;
+    }
+
+    uint8_t uuid[16]; // 16: uuid len
+    errno_t ret = memcpy_s(uuid, sizeof(uuid), pssh + DRM_UUID_OFFSET, uuidSize);
+    if (ret != EOK) {
+        MEDIA_LOG_W("fetch uuid from pssh error, drmId " PUBLIC_LOG_S, drmInfo.drmId_.c_str());
+        return;
+    }
+    std::stringstream ssConverter;
+    std::string uuidString;
+    for (uint32_t i = 0; i < uuidSize; i++) {
+        ssConverter << std::hex << std::setfill('0') << std::setw(2) << static_cast<int32_t>(uuid[i]); // 2:w
+        uuidString = ssConverter.str();
+    }
+    drmInfoMap.insert({uuidString, std::vector<uint8_t>(pssh, pssh + psshSize)});
+    localDrmInfos_.emplace_back(drmInfo);
 }
 
 void DashMpdDownloader::GetDrmInfos(const std::string &drmId, const DashList<DashDescriptor *> &contentProtections,
@@ -1209,20 +1340,25 @@ void DashMpdDownloader::ParseSidx()
         std::lock_guard<std::mutex> lock(downloadContentMutex_);
         content = downloadContent_;
     }
-    if (content.length() == 0 || currentDownloadStream_ == nullptr ||
-        currentDownloadStream_->indexSegment_ == nullptr) {
+    std::shared_ptr<DashStreamDescription> currentStream;
+    {
+        std::lock_guard<std::mutex> lock(currentDownloadStreamMutex_);
+        currentStream = currentDownloadStream_;
+    }
+    if (content.length() == 0 || currentStream == nullptr ||
+        currentStream->indexSegment_ == nullptr) {
         MEDIA_LOG_I("ParseSidx content length is 0 or stream is nullptr");
         return;
     }
 
     std::string sidxContent = content;
-    if (CheckToDownloadSidxWithInitSeg(currentDownloadStream_)) {
-        currentDownloadStream_->initSegment_->content_ = content;
-        currentDownloadStream_->initSegment_->isDownloadFinish_ = true;
+    if (CheckToDownloadSidxWithInitSeg(currentStream)) {
+        currentStream->initSegment_->content_ = content;
+        currentStream->initSegment_->isDownloadFinish_ = true;
         MEDIA_LOG_I("ParseSidx update init segment content size is "
-            PUBLIC_LOG_ZU, currentDownloadStream_->initSegment_->content_.size());
-        int64_t initLen = currentDownloadStream_->indexSegment_->indexRangeBegin_ -
-            currentDownloadStream_->initSegment_->rangeBegin_;
+            PUBLIC_LOG_ZU, currentStream->initSegment_->content_.size());
+        int64_t initLen = currentStream->indexSegment_->indexRangeBegin_ -
+            currentStream->initSegment_->rangeBegin_;
         if (initLen >= 0 && static_cast<size_t>(initLen) < content.size()) {
             sidxContent = content.substr(static_cast<size_t>(initLen));
             MEDIA_LOG_I("ParseSidx update sidx segment content size is " PUBLIC_LOG_ZU, sidxContent.size());
@@ -1231,14 +1367,20 @@ void DashMpdDownloader::ParseSidx()
 
     std::list<std::shared_ptr<SubSegmentIndex>> subSegIndexList;
     int32_t parseRet = SidxBoxParser::ParseSidxBox(sidxContent.data(), sidxContent.length(),
-        currentDownloadStream_->indexSegment_->indexRangeEnd_, subSegIndexList);
+        currentStream->indexSegment_->indexRangeEnd_, subSegIndexList);
     if (parseRet != 0) {
         MEDIA_LOG_E("sidx box parse error");
         return;
     }
 
-    BuildSidxEntries(subSegIndexList);
-    currentDownloadStream_->segsState_ = DASH_SEGS_STATE_FINISH;
+    {
+        std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
+        BuildSidxEntries(subSegIndexList, currentStream);
+        currentStream->segsState_ = DASH_SEGS_STATE_FINISH;
+    }
+    // NotifyParseSidxResult must be called without holding streamDescriptionsMutex_/
+    // currentDownloadStreamMutex_/mpdInfoMutex_ because PutStreamToDownload() inside
+    // acquires streamDescriptionsMutex_ (ABBA deadlock otherwise).
     NotifyParseSidxResult();
 }
 
@@ -1259,22 +1401,26 @@ void DashMpdDownloader::NotifyParseSidxResult()
     }
 }
 
-void DashMpdDownloader::BuildSidxEntries(std::list<std::shared_ptr<SubSegmentIndex>> &subSegIndexList) const
+void DashMpdDownloader::BuildSidxEntries(std::list<std::shared_ptr<SubSegmentIndex>> &subSegIndexList,
+    const std::shared_ptr<DashStreamDescription>& streamDesc) const
 {
+    if (streamDesc == nullptr) {
+        return;
+    }
     uint64_t segDurSum = 0; // the sum of segment duration, not devide timescale
     uint64_t segAddDuration = 0; // add all segments duration(ns) before current segment
-    int64_t segSeq = currentDownloadStream_->startNumberSeq_;
+    int64_t segSeq = streamDesc->startNumberSeq_;
     std::string segUrl;
-    if (currentDownloadStream_->indexSegment_ != nullptr) {
-        segUrl = currentDownloadStream_->indexSegment_->url_;
+    if (streamDesc->indexSegment_ != nullptr) {
+        segUrl = streamDesc->indexSegment_->url_;
     }
     // Lazy loading: store compact sidx entries instead of expanding into DashSegment objects.
-    currentDownloadStream_->lazyMode_ = DASH_LAZY_MODE_SIDX;
-    currentDownloadStream_->sidxEntries_.reserve(subSegIndexList.size());
+    streamDesc->lazyMode_ = DASH_LAZY_MODE_SIDX;
+    streamDesc->sidxEntries_.reserve(subSegIndexList.size());
     for (const auto &subSegIndex : subSegIndexList) {
-        if (currentDownloadStream_->sidxEntries_.size() >= MAX_SIDX_ENTRIES) {
+        if (streamDesc->sidxEntries_.size() >= MAX_SIDX_ENTRIES) {
             MEDIA_LOG_W("sidxEntries count " PUBLIC_LOG_ZU " exceeds max " PUBLIC_LOG_ZU
-                ", stop parsing", currentDownloadStream_->sidxEntries_.size(), MAX_SIDX_ENTRIES);
+                ", stop parsing", streamDesc->sidxEntries_.size(), MAX_SIDX_ENTRIES);
             break;
         }
         if (!AppendSidxEntry(subSegIndex, segUrl, segDurSum, segAddDuration, segSeq)) {
@@ -1283,10 +1429,15 @@ void DashMpdDownloader::BuildSidxEntries(std::list<std::shared_ptr<SubSegmentInd
     }
 
     // For static MPD, isLast_ is set dynamically in BuildLazySegment (index == count - 1).
-    if (mpdInfo_ != nullptr && mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
-        if (sourceLoader_ && sourceLoader_->GetenableOfflineCache()) {
-            sourceLoader_->Close(-1);
+    bool needClose = false;
+    {
+        std::lock_guard<std::mutex> lock(mpdInfoMutex_);
+        if (mpdInfo_ != nullptr && mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
+            needClose = sourceLoader_ && sourceLoader_->GetenableOfflineCache();
         }
+    }
+    if (needClose) {
+        sourceLoader_->Close(-1);
     }
 }
 
@@ -1334,7 +1485,10 @@ bool DashMpdDownloader::AppendSidxEntry(const std::shared_ptr<SubSegmentIndex> &
 void DashMpdDownloader::OpenStream(std::shared_ptr<DashStreamDescription> stream)
 {
     stream->segsState_ = DASH_SEGS_STATE_PARSING;
-    currentDownloadStream_ = stream;
+    {
+        std::lock_guard<std::mutex> lock(currentDownloadStreamMutex_);
+        currentDownloadStream_ = stream;
+    }
     int64_t startRange = stream->indexSegment_->indexRangeBegin_;
     int64_t endRange = stream->indexSegment_->indexRangeEnd_;
     // exist init segment, download together
@@ -1411,6 +1565,7 @@ void DashMpdDownloader::SetMpdCallback(const std::shared_ptr<DashMpdCallback>& c
 
 int64_t DashMpdDownloader::GetDuration() const
 {
+    std::lock_guard<std::mutex> lock(mpdInfoMutex_);
     if (mpdInfo_ != nullptr && mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
         uint64_t timeShiftDepth = mpdInfo_->timeShiftBufferDepth_;
         if (timeShiftDepth > 0) {
@@ -1430,8 +1585,11 @@ Seekable DashMpdDownloader::GetSeekable() const
     // need wait mpdInfo_ not null
     size_t times = 0;
     while (times < RETRY_TIMES && !isInterruptNeeded_.load()) {
-        if (mpdInfo_ != nullptr && notifyOpenOk_.load()) {
-            break;
+        {
+            std::lock_guard<std::mutex> lock(mpdInfoMutex_);
+            if (mpdInfo_ != nullptr && notifyOpenOk_.load()) {
+                break;
+            }
         }
         OSAL::SleepFor(SLEEP_TIME);
         times++;
@@ -1443,6 +1601,7 @@ Seekable DashMpdDownloader::GetSeekable() const
     }
 
     MEDIA_LOG_I("GetSeekable end");
+    std::lock_guard<std::mutex> lock(mpdInfoMutex_);
     FALSE_RETURN_V(mpdInfo_ != nullptr, Seekable::INVALID);
     if (mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
         return mpdInfo_->timeShiftBufferDepth_ > 0 ? Seekable::SEEKABLE : Seekable::UNSEEKABLE;
@@ -1489,6 +1648,7 @@ void DashMpdDownloader::UpdateSeekRanges()
 
 std::vector<uint32_t> DashMpdDownloader::GetBitRates() const
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     std::vector<uint32_t> bitRates;
     for (const auto &item : streamDescriptions_) {
         if (item->type_ == MediaAVCodec::MediaType::MEDIA_TYPE_VID && item->bandwidth_ > 0) {
@@ -1500,6 +1660,7 @@ std::vector<uint32_t> DashMpdDownloader::GetBitRates() const
 
 std::vector<uint32_t> DashMpdDownloader::GetBitRatesByHdr(bool isHdr) const
 {
+    std::lock_guard<std::mutex> lock(streamDescriptionsMutex_);
     std::vector<uint32_t> bitRates;
     for (const auto &item : streamDescriptions_) {
         if (item->type_ == MediaAVCodec::MediaType::MEDIA_TYPE_VID &&
@@ -1588,6 +1749,7 @@ int64_t DashMpdDownloader::SeekToTs(int streamId, int64_t seekTime, std::shared_
 {
     seg = nullptr;
 
+    std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
     std::shared_ptr<DashStreamDescription> currentStream = FindStreamByStreamId(streamId);
 
     if (currentStream == nullptr) {
@@ -1729,6 +1891,8 @@ bool DashMpdDownloader::CheckToDownloadSidxWithInitSeg(std::shared_ptr<DashStrea
 
 bool DashMpdDownloader::GetStreamsInfoInMpd()
 {
+    std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
+    std::lock_guard<std::mutex> mpdLock(mpdInfoMutex_);
     if (mpdInfo_ == nullptr) {
         return false;
     }
@@ -1988,34 +2152,40 @@ bool DashMpdDownloader::IsLangMatch(const std::string &lang, MediaAVCodec::Media
 
 bool DashMpdDownloader::ChooseStreamToPlay(MediaAVCodec::MediaType type, int32_t streamId)
 {
-    if (mpdInfo_ == nullptr || streamDescriptions_.size() == 0) {
-        return false;
-    }
-
     std::shared_ptr<DashStreamDescription> choosedStream = nullptr;
-    for (const auto &stream : streamDescriptions_) {
-        if (stream->type_ != type || stream->inUse_) {
-            continue;
+    {
+        std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
+        {
+            std::lock_guard<std::mutex> mpdLock(mpdInfoMutex_);
+            if (mpdInfo_ == nullptr || streamDescriptions_.size() == 0) {
+                return false;
+            }
         }
 
-        if (streamId == stream->streamId_) {
-            choosedStream = stream;
-            break;
-        }
-    }
+        for (const auto &stream : streamDescriptions_) {
+            if (stream->type_ != type || stream->inUse_) {
+                continue;
+            }
 
-    if (choosedStream != nullptr) {
-        choosedStream->inUse_ = true;
-        MEDIA_LOG_I("ChooseStreamToPlay type:" PUBLIC_LOG_D32 " type: " PUBLIC_LOG_D32 " mimeType" PUBLIC_LOG_S
-            " frameRate: " PUBLIC_LOG_S " bitRate: " PUBLIC_LOG_D32 "channels: " PUBLIC_LOG_D32
-            " hight: " PUBLIC_LOG_D32 " width:" PUBLIC_LOG_D32 "lang: " PUBLIC_LOG_S,
-            choosedStream->streamId_, choosedStream->type_, choosedStream->mimeType_.c_str(),
-            choosedStream->frameRate_.c_str(), choosedStream->bandwidth_, choosedStream->channels_,
-            choosedStream->height_, choosedStream->width_, choosedStream->lang_.c_str());
-        if (!ondemandSegBase_) {
-            GetSegmentsInMpd(choosedStream);
+            if (streamId == stream->streamId_) {
+                choosedStream = stream;
+                break;
+            }
         }
-        return true;
+
+        if (choosedStream != nullptr) {
+            choosedStream->inUse_ = true;
+            MEDIA_LOG_I("ChooseStreamToPlay type:" PUBLIC_LOG_D32 " type: " PUBLIC_LOG_D32 " mimeType" PUBLIC_LOG_S
+                " frameRate: " PUBLIC_LOG_S " bitRate: " PUBLIC_LOG_D32 "channels: " PUBLIC_LOG_D32
+                " hight: " PUBLIC_LOG_D32 " width:" PUBLIC_LOG_D32 "lang: " PUBLIC_LOG_S,
+                choosedStream->streamId_, choosedStream->type_, choosedStream->mimeType_.c_str(),
+                choosedStream->frameRate_.c_str(), choosedStream->bandwidth_, choosedStream->channels_,
+                choosedStream->height_, choosedStream->width_, choosedStream->lang_.c_str());
+            if (!ondemandSegBase_) {
+                GetSegmentsInMpd(choosedStream);
+            }
+            return true;
+        }
     }
 
     return false;
@@ -2071,6 +2241,7 @@ uint64_t DashMpdDownloader::GetSegTimeByStream(const std::shared_ptr<DashStreamD
 
 DashSegmentInitValue DashMpdDownloader::GetSegmentsInMpd(std::shared_ptr<DashStreamDescription> streamDesc)
 {
+    std::unique_lock<std::mutex> mpdLock(mpdInfoMutex_);
     if (mpdInfo_ == nullptr || streamDesc == nullptr) {
         MEDIA_LOG_E("GetSegments but mpdInfo_ or streamDesc is nullptr");
         return DASH_SEGMENT_INIT_FAILED;
@@ -2100,7 +2271,9 @@ DashSegmentInitValue DashMpdDownloader::GetSegmentsInMpd(std::shared_ptr<DashStr
         return DASH_SEGMENT_INIT_FAILED;
     }
 
-    // Mark last segment for static MPD (lazy modes compute isLast_ dynamically in BuildLazySegment)
+    // Mark last segment for static MPD (lazy modes compute isLast_ dynamically in BuildLazySegment).
+    // Restored from the pre-refactor baseline: UpdateMediaSegmentState() relies on isLast_
+    // to set isAllSegmentFinished_, without it whole-file/SegmentList streams never signal EOS.
     if (mpdInfo_ != nullptr && mpdInfo_->type_ == DashType::DASH_TYPE_STATIC &&
         streamDesc->lazyMode_ == DASH_LAZY_MODE_NONE && !streamDesc->mediaSegments_.empty()) {
         std::shared_ptr<DashSegment> lastSegment = streamDesc->mediaSegments_.back();
@@ -2108,10 +2281,17 @@ DashSegmentInitValue DashMpdDownloader::GetSegmentsInMpd(std::shared_ptr<DashStr
             lastSegment->isLast_ = true;
         }
     }
+
+    // Snapshot under mpdInfoMutex_, then release the lock before Close(-1): no mpdInfo_
+    // access after the unlock point. Callers of this path ignore the return value or
+    // only log it, so the SUCCESS return matches the original behavior.
+    bool needClose = false;
     if (mpdInfo_ != nullptr && mpdInfo_->type_ == DashType::DASH_TYPE_DYNAMIC) {
-        if (sourceLoader_ && sourceLoader_->GetenableOfflineCache()) {
-            sourceLoader_->Close(-1);
-        }
+        needClose = sourceLoader_ && sourceLoader_->GetenableOfflineCache();
+    }
+    mpdLock.unlock();
+    if (needClose) {
+        sourceLoader_->Close(-1);
     }
     return DASH_SEGMENT_INIT_SUCCESS;
 }
@@ -2888,6 +3068,7 @@ Status DashMpdDownloader::GetStreamInfo(std::vector<StreamInfo> &streams)
     // only support one audio/subtitle Representation in one AdaptationSet
     std::map<std::pair<unsigned int, uint32_t>, bool> audioAdptSetSeen;
     std::map<std::pair<unsigned int, uint32_t>, bool> subtitleAdptSetSeen;
+    std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
     for (unsigned int index = 0; index < streamDescriptions_.size(); index++) {
         if (streamDescriptions_[index] == nullptr) {
             continue;
@@ -2915,15 +3096,7 @@ Status DashMpdDownloader::GetStreamInfo(std::vector<StreamInfo> &streams)
         }
 
         StreamInfo info = AssignStreamInfo(index);
-        if (streamDescriptions_[index]->type_ == MediaAVCodec::MediaType::MEDIA_TYPE_SUBTITLE) {
-            info.type = SUBTITLE;
-        } else if (streamDescriptions_[index]->type_ == MediaAVCodec::MediaType::MEDIA_TYPE_AUD) {
-            info.type = AUDIO;
-        } else {
-            info.type = VIDEO;
-        }
-        info.codecs = GetMimeType(streamDescriptions_[index]->codecs_, info.type);
-        info.originCodecs = streamDescriptions_[index]->codecs_;
+        FillStreamInfoType(info, streamDescriptions_[index]);
         MEDIA_LOG_D("GetStreamInfo streamId:" PUBLIC_LOG_D32 ", type:" PUBLIC_LOG_D32 ", bitRate:"
             PUBLIC_LOG_U32, info.streamId, info.type, info.bitRate);
         if (streamDescriptions_[index]->inUse_ && streams.size() > 0) {
@@ -2936,8 +3109,23 @@ Status DashMpdDownloader::GetStreamInfo(std::vector<StreamInfo> &streams)
     return Status::OK;
 }
 
+void DashMpdDownloader::FillStreamInfoType(StreamInfo& info,
+    const std::shared_ptr<DashStreamDescription>& desc)
+{
+    if (desc->type_ == MediaAVCodec::MediaType::MEDIA_TYPE_SUBTITLE) {
+        info.type = SUBTITLE;
+    } else if (desc->type_ == MediaAVCodec::MediaType::MEDIA_TYPE_AUD) {
+        info.type = AUDIO;
+    } else {
+        info.type = VIDEO;
+    }
+    info.codecs = GetMimeType(desc->codecs_, info.type);
+    info.originCodecs = desc->codecs_;
+}
+
 bool DashMpdDownloader::PutStreamToDownload()
 {
+    std::lock_guard<std::mutex> streamLock(streamDescriptionsMutex_);
     auto iter = std::find_if(streamDescriptions_.begin(), streamDescriptions_.end(),
         [&](const std::shared_ptr<DashStreamDescription> &stream) {
             return stream->inUse_ &&
