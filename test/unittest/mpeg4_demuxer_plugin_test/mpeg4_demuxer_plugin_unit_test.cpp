@@ -12368,4 +12368,120 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacProbeDtsDiffOverflow_
     EXPECT_GE(mediaInfo.tracks.size(), 1);
 }
 
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FileDurationTrackIndexOutOfRange_001
+ * @tc.desc: Verify file duration helpers ignore a track index outside mediaInfo_.tracks
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FileDurationTrackIndexOutOfRange_001,
+    TestSize.Level1)
+{
+    constexpr int64_t untouchedStartTime = -1;
+    auto parser = std::make_shared<Plugins::MPEG4::MPEG4AtomParser>();
+    ASSERT_NE(parser, nullptr);
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    ASSERT_NE(track, nullptr);
+    track->trackIndex = 0;
+    track->timeScale = 12800;
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    ASSERT_NE(track->sampleHelper, nullptr);
+    track->sampleHelper->mimeType_ = MimeType::VIDEO_AVC;
+    parser->firstTrack_ = track;
+    parser->mediaInfo_.tracks.clear();
+    parser->hasMoofBox_ = false;
+
+    // Pre-fix code indexes tracks[0] of the empty track metadata table here.
+    parser->SetFileDuration();
+    int64_t duration = 0;
+    EXPECT_FALSE(parser->mediaInfo_.general.Get<Tag::MEDIA_DURATION>(duration));
+    EXPECT_EQ(parser->GetMpeg4FileDuration(), 0);
+
+    int64_t trackStartTime = untouchedStartTime;
+    int64_t containerStartTime = untouchedStartTime;
+    parser->UpdateTrackStartTime(track, trackStartTime, containerStartTime);
+    EXPECT_EQ(trackStartTime, untouchedStartTime);
+    EXPECT_EQ(containerStartTime, untouchedStartTime);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_PrevSyncFallbackIndexOutOfRange_001
+ * @tc.desc: Verify the previous-sync fallback rejects a sync sample number beyond the sample index
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_PrevSyncFallbackIndexOutOfRange_001,
+    TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 4;
+    constexpr uint32_t outOfRangeSyncIndex = sampleCount + 4;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareSparseSampleHelper(helper, sampleCount);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    ASSERT_EQ(helper.sampleIndexEntry_.size(), static_cast<size_t>(sampleCount));
+    helper.stssEntry_ = {{outOfRangeSyncIndex}};
+
+    // Pre-fix code reads sampleIndexEntry_[outOfRangeSyncIndex] through the fallback index.
+    int64_t currentIndex = 0;
+    EXPECT_EQ(helper.CheckSyncSampleByPts(0, true, SeekMode::SEEK_PREVIOUS_SYNC, currentIndex),
+        Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_NegativePtsFallbackIndexOutOfRange_001
+ * @tc.desc: Verify seeking before the first PTS rejects a sync sample number out of range
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_NegativePtsFallbackIndexOutOfRange_001,
+    TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 4;
+    constexpr uint32_t outOfRangeSyncIndex = sampleCount + 4;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareSparseSampleHelper(helper, sampleCount);
+    ASSERT_EQ(helper.EnsureDenseIndex(), Status::OK);
+    ASSERT_EQ(helper.sampleIndexEntry_.size(), static_cast<size_t>(sampleCount));
+    helper.stssEntry_ = {{outOfRangeSyncIndex}};
+
+    uint32_t sampleIndex = 0;
+    EXPECT_EQ(helper.FindSyncSampleByPts(-1, true, SeekMode::SEEK_PREVIOUS_SYNC, sampleIndex),
+        Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FlatSampleSizeSummaryShortStsz_001
+ * @tc.desc: Verify the flat size summary rejects a sample count larger than the parsed stsz table
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FlatSampleSizeSummaryShortStsz_001,
+    TestSize.Level1)
+{
+    constexpr uint32_t sttsSampleCount = 1;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.hasDefaultStszSize_ = false;
+    helper.sampleSizes_.clear();
+    helper.sampleTableSummary_.rawSampleCount = sttsSampleCount;
+
+    // Pre-fix code indexes the empty stsz table here.
+    EXPECT_EQ(helper.CalculateFlatSampleSizeSummary(sttsSampleCount), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_RealSeekTimeTrackIndexOutOfRange_001
+ * @tc.desc: Verify the real seek time calculation rejects a track index outside mediaInfo_.tracks
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_RealSeekTimeTrackIndexOutOfRange_001,
+    TestSize.Level1)
+{
+    auto plugin = std::make_shared<Plugins::MPEG4::MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    ASSERT_NE(plugin, nullptr);
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    ASSERT_NE(track, nullptr);
+    track->trackIndex = 0;
+    plugin->mediaInfo_.tracks.clear();
+
+    // Pre-fix code indexes tracks[0] of the empty track metadata table here.
+    int64_t realSeekTime = 0;
+    EXPECT_EQ(plugin->CalculateRealSeekTime(track, 0, realSeekTime), Status::ERROR_INVALID_DATA);
+}
+
 } // namespace OHOS

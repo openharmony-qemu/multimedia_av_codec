@@ -337,10 +337,14 @@ Status MPEG4SampleHelper::CheckSyncSampleByPts(
 {
     MEDIA_LOG_D("In");
     const auto& entry = sampleIndexEntry_;
+    FALSE_RETURN_V_NOLOG(!entry.empty(), Status::ERROR_INVALID_DATA);
     if (flag == SeekMode::SEEK_PREVIOUS_SYNC) {
         currentIndex = FindPrevSyncByPts(inputPts, currentIndex - 1);
         if (currentIndex < 0) {
-            currentIndex = stssEntry_.empty() ? 0 : stssEntry_[0].index;
+            // Sync sample numbers come from the file and may exceed the materialized sample index.
+            currentIndex = stssEntry_.empty() ? 0 : static_cast<int64_t>(stssEntry_[0].index);
+            FALSE_RETURN_V_NOLOG(static_cast<size_t>(currentIndex) < entry.size(),
+                Status::ERROR_INVALID_DATA);
             FALSE_RETURN_V_NOLOG(
                 inputPts >= entry[currentIndex].GetPts() || !isBaseTrack, Status::ERROR_INVALID_PARAMETER);
         }
@@ -625,7 +629,9 @@ Status MPEG4SampleHelper::ResolveEarlySeekSampleByPts(int64_t inputPts, bool isB
     const auto& entry = sampleIndexEntry_;
     FALSE_RETURN_V_NOLOG(!entry.empty(), Status::ERROR_INVALID_DATA);
     if (inputPts < 0) {
-        sampleIndex = stssEntry_.empty() ? 0 : stssEntry_[0].index;
+        const uint32_t syncSampleIndex = stssEntry_.empty() ? 0 : stssEntry_[0].index;
+        FALSE_RETURN_V_NOLOG(syncSampleIndex < entry.size(), Status::ERROR_INVALID_DATA);
+        sampleIndex = syncSampleIndex;
         return Status::OK;
     }
     if (trackType_ == AUDIO_TYPE && isBaseTrack && inputPts == 0 && entry.front().GetPts() < 0 &&

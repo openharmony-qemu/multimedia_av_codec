@@ -3974,6 +3974,8 @@ Status MPEG4DemuxerPlugin::FragmentSeek(int64_t seekTime, SeekMode mode, int32_t
 Status MPEG4DemuxerPlugin::CalculateRealSeekTime(const std::shared_ptr<MPEG4AtomParser::Track>& track,
     int64_t seekTime, int64_t& realSeekTime)
 {
+    FALSE_RETURN_V_MSG_E(track->trackIndex < mediaInfo_.tracks.size(), Status::ERROR_INVALID_DATA,
+        "Invalid track index");
     int64_t trackStartTimeUs = 0;
     FALSE_RETURN_V_MSG_E(mediaInfo_.tracks[track->trackIndex].Get<Tag::MEDIA_START_TIME>(trackStartTimeUs),
         Status::ERROR_INVALID_DATA, "Get track start time failed");

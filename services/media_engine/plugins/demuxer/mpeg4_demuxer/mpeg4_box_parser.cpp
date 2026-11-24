@@ -7299,6 +7299,7 @@ void MPEG4AtomParser::SetFileDuration()
             if (IsImageMimeType(track->sampleHelper ? track->sampleHelper->mimeType_ : "")) {
                 continue;
             }
+            FALSE_CONTINUE_NOLOG(IsValidTrackIndex(mediaInfo_, track->trackIndex));
             int64_t trackStartTime = 0;
             if (mediaInfo_.tracks[track->trackIndex].Get<Tag::MEDIA_START_TIME>(trackStartTime) &&
                 trackStartTime > 0) {
@@ -7351,6 +7352,7 @@ int64_t MPEG4AtomParser::GetMpeg4FileDuration()
     // 遍历所有轨道，找出最早开始时间和最晚结束时间
     for (auto track = firstTrack_; track; track = track->next) {
         FALSE_CONTINUE_NOLOG(!IsImageMimeType(track->sampleHelper ? track->sampleHelper->mimeType_ : ""));
+        FALSE_CONTINUE_NOLOG(IsValidTrackIndex(mediaInfo_, track->trackIndex));
         int64_t trackDuration = GetTrackDuration(track);
         mediaInfo_.tracks[track->trackIndex].Get<Tag::MEDIA_START_TIME>(trackStartTime);
         trackTimeScale = track->timeScale;
@@ -7544,6 +7546,7 @@ bool SetStartTimeFromFirstSamplePts(const std::shared_ptr<MPEG4AtomParser::Track
 void MPEG4AtomParser::UpdateTrackStartTime(const std::shared_ptr<Track>& track, int64_t& trackStartTime,
     int64_t& containerStartTimeForTrack)
 {
+    FALSE_RETURN_MSG(IsValidTrackIndex(mediaInfo_, track->trackIndex), "Invalid track index");
     if (mediaInfo_.tracks[track->trackIndex].Get<Tag::MEDIA_START_TIME>(trackStartTime)) {
         MEDIA_LOG_D("Track " PUBLIC_LOG_U32 " already has start time", track->trackIndex);
         containerStartTimeForTrack = trackStartTime;
