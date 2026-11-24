@@ -44,26 +44,38 @@ Status InterstitialController::Init(const std::shared_ptr<MediaDemuxer>& mainDem
 {
     FALSE_RETURN_V_MSG_E(mainDemuxer, Status::ERROR_INVALID_PARAMETER, "Init failed: mainDemuxer is null");
     mainDemuxer_ = mainDemuxer;
-    syncMgr_ = syncMgr;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        syncMgr_ = syncMgr;
+    }
     MEDIA_LOG_I("Init success, syncMgr is null=" PUBLIC_LOG_D32, syncMgr == nullptr);
     return Status::OK;
 }
 
 void InterstitialController::SetSyncCenter(std::shared_ptr<MediaSyncManager> syncMgr)
 {
-    syncMgr_ = std::move(syncMgr);
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        syncMgr_ = std::move(syncMgr);
+    }
     MEDIA_LOG_I("SetSyncCenter OK");
 }
 
 void InterstitialController::SetScheduler(std::shared_ptr<InterstitialScheduler> scheduler)
 {
-    scheduler_ = scheduler;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        scheduler_ = scheduler;
+    }
     MEDIA_LOG_I("SetScheduler success");
 }
 
 void InterstitialController::SetMainContentUri(const std::string& uri)
 {
-    mainContentUri_ = uri;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        mainContentUri_ = uri;
+    }
     MEDIA_LOG_I("SetMainContentUri: " PUBLIC_LOG_S, uri.c_str());
 }
 
@@ -71,6 +83,7 @@ void InterstitialController::SetLiveSource(bool isLive)
 {
     isLive_.store(isLive);
     std::shared_ptr<IScheduleStrategy> strategy;
+    std::shared_ptr<InterstitialScheduler> scheduler;
     {
         std::lock_guard<std::mutex> lock(adMutex_);
         if (isLive) {
@@ -79,23 +92,30 @@ void InterstitialController::SetLiveSource(bool isLive)
             scheduleStrategy_ = std::make_shared<VodScheduleStrategy>();
         }
         strategy = scheduleStrategy_;
+        scheduler = scheduler_;
     }
 
-    if (scheduler_) {
-        scheduler_->SetScheduleStrategy(strategy);
+    if (scheduler) {
+        scheduler->SetScheduleStrategy(strategy);
     }
     MEDIA_LOG_I("SetLiveSource: isLive=" PUBLIC_LOG_D32, isLive);
 }
 
 void InterstitialController::SetAdsEventCallback(AdsEventCallback cb)
 {
-    adsEventCallback_ = cb;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        adsEventCallback_ = cb;
+    }
     MEDIA_LOG_I("SetAdsEventCallback success");
 }
 
 void InterstitialController::SetSpeedChangeCallback(SpeedChangeCallback cb)
 {
-    speedChangeCallback_ = cb;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        speedChangeCallback_ = cb;
+    }
     MEDIA_LOG_I("SetSpeedChangeCallback success");
 }
 
@@ -111,7 +131,7 @@ Status InterstitialController::AddAdsMediaSource(const std::shared_ptr<MediaSour
         for (const auto& kv : entries_) {
             if (kv.second.resourceUri == uri && kv.second.startMs == startMs) {
                 outId = kv.first;
-                MEDIA_LOG_I("AddAdsMediaSource: duplicate uri=" PUBLIC_LOG_S ", startMs=" PUBLIC_LOG_D64
+                MEDIA_LOG_I("AddAdsMediaSource: duplicate uri=%{private}s, startMs=" PUBLIC_LOG_D64
                     ", existing id=" PUBLIC_LOG_S, uri.c_str(), startMs, kv.first.c_str());
                 return Status::OK;
             }
@@ -119,7 +139,7 @@ Status InterstitialController::AddAdsMediaSource(const std::shared_ptr<MediaSour
 
         id = CreateAndAddEntry(uri, startMs, source);
         outId = id;
-        MEDIA_LOG_I("AddAdsMediaSource: id=" PUBLIC_LOG_S ", uri=" PUBLIC_LOG_S ", startMs=" PUBLIC_LOG_D64,
+        MEDIA_LOG_I("AddAdsMediaSource: id=" PUBLIC_LOG_S ", uri=%{private}s, startMs=" PUBLIC_LOG_D64,
             id.c_str(), uri.c_str(), startMs);
     }
 
@@ -180,6 +200,8 @@ Status InterstitialController::DisableAllAdsMediaSource()
 
 Status InterstitialController::SkipCurrentAdsMediaSource()
 {
+    // Serialize with other switch entries to avoid concurrent DoSourceSwitch (HWPSIRT-2026-88719)
+    std::lock_guard<std::mutex> switchLock(switchMutex_);
     {
         std::lock_guard<std::mutex> lock(adMutex_);
         if (playState_ != InterstitialPlayState::PLAYING) {
@@ -194,8 +216,23 @@ Status InterstitialController::SkipCurrentAdsMediaSource()
 
 void InterstitialController::OnPreloadTick()
 {
+    // Serialize with other switch entries to avoid concurrent DoSourceSwitch (HWPSIRT-2026-88719)
+    std::lock_guard<std::mutex> switchLock(switchMutex_);
     MEDIA_LOG_I("OnPreloadTick");
     FALSE_RETURN_MSG_W(!isDisableAds_.load(), "InterstitialController::OnPreloadTick failed: ads are disabled");
+
+    std::shared_ptr<MediaSyncManager> syncMgr;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        if (playState_ != InterstitialPlayState::IDLE) {
+            MEDIA_LOG_W("is playing ad");
+            return;
+        }
+        syncMgr = syncMgr_;
+    }
+    FALSE_RETURN_MSG_W(syncMgr, "InterstitialController::OnPreloadTick failed: syncMgr is null");
+    int64_t currentPosMs = syncMgr->GetMediaTimeNow() / US_PER_MS;
+    float playbackRate = syncMgr->GetPlaybackRate();
 
     int64_t targetStartMs = -1;
     {
@@ -204,9 +241,7 @@ void InterstitialController::OnPreloadTick()
             MEDIA_LOG_W("is playing ad");
             return;
         }
-        FALSE_RETURN_MSG_W(syncMgr_, "InterstitialController::OnPreloadTick failed: syncMgr is null");
-        int64_t currentPosMs = syncMgr_->GetMediaTimeNow() / US_PER_MS;
-        std::string nextId = FindNextAdId(currentPosMs);
+        std::string nextId = FindNextAdId(currentPosMs, playbackRate);
         if (nextId.empty()) {
             return;
         }
@@ -220,6 +255,8 @@ void InterstitialController::OnPreloadTick()
 
 void InterstitialController::OnAdEos()
 {
+    // Serialize with other switch entries to avoid concurrent DoSourceSwitch (HWPSIRT-2026-88719)
+    std::lock_guard<std::mutex> switchLock(switchMutex_);
     {
         std::lock_guard<std::mutex> lock(adMutex_);
         if (playState_ != InterstitialPlayState::PLAYING) {
@@ -233,6 +270,8 @@ void InterstitialController::OnAdEos()
 
 void InterstitialController::TryPreRollAd()
 {
+    // Serialize with other switch entries to avoid concurrent DoSourceSwitch (HWPSIRT-2026-88719)
+    std::lock_guard<std::mutex> switchLock(switchMutex_);
     {
         std::lock_guard<std::mutex> lock(adMutex_);
         if (preRollAdId_.empty()) {
@@ -259,6 +298,8 @@ void InterstitialController::TryPreRollAd()
 
 void InterstitialController::OnStop()
 {
+    // Serialize with other switch entries to avoid concurrent DoSourceSwitch (HWPSIRT-2026-88719)
+    std::lock_guard<std::mutex> switchLock(switchMutex_);
     std::lock_guard<std::mutex> lock(adMutex_);
 
     if (playState_ == InterstitialPlayState::PLAYING) {
@@ -276,6 +317,8 @@ void InterstitialController::OnStop()
 
 void InterstitialController::OnSeek(int64_t seekTargetMs)
 {
+    // Serialize with other switch entries to avoid concurrent DoSourceSwitch (HWPSIRT-2026-88719)
+    std::lock_guard<std::mutex> switchLock(switchMutex_);
     MEDIA_LOG_I("OnSeek: seekTargetMs=" PUBLIC_LOG_D64, seekTargetMs);
     {
         std::lock_guard<std::mutex> lock(adMutex_);
@@ -284,6 +327,7 @@ void InterstitialController::OnSeek(int64_t seekTargetMs)
             return;
         }
     }
+
 
     std::string preRollToTrigger;
     {
@@ -351,31 +395,21 @@ std::shared_ptr<IScheduleStrategy> InterstitialController::GetScheduleStrategy()
 bool InterstitialController::DoSwitch(const std::string& id)
 {
     MEDIA_LOG_I("DoSwitch: id=" PUBLIC_LOG_S, id.c_str());
-    FALSE_RETURN_V_MSG_E(syncMgr_, false, "DoSwitch: syncMgr_ is null, cannot switch");
-
-    bool shouldSaveResumePoint = false;
+    std::shared_ptr<MediaSyncManager> syncMgr;
     {
         std::lock_guard<std::mutex> lock(adMutex_);
-        shouldSaveResumePoint = scheduleStrategy_ && scheduleStrategy_->ShouldSaveResumePoint();
+        syncMgr = syncMgr_;
     }
-    if (shouldSaveResumePoint && resumePointMs_ == 0) {
-        resumePointMs_ = syncMgr_->GetMediaTimeNow() / US_PER_MS;
-        MEDIA_LOG_I("DoSwitch: recorded resumePointMs=" PUBLIC_LOG_D64, resumePointMs_.load());
-    }
+    FALSE_RETURN_V_MSG_E(syncMgr, false, "DoSwitch: syncMgr_ is null, cannot switch");
+
+    SaveResumePointBeforeSwitch(syncMgr);
 
     InterstitialEntry entry;
-    {
-        std::lock_guard<std::mutex> lock(adMutex_);
-        auto it = entries_.find(id);
-        if (it == entries_.end()) {
-            MEDIA_LOG_E("DoSwitch: entry not found for id=" PUBLIC_LOG_S, id.c_str());
-            return false;
-        }
-        entry = it->second;
-        currentAdId_ = id;
+    if (!PrepareSwitchEntry(id, entry)) {
+        return false;
     }
 
-    originalSpeed_ = syncMgr_->GetPlaybackRate();
+    originalSpeed_ = syncMgr->GetPlaybackRate();
     MEDIA_LOG_I("DoSwitch: saved originalSpeed=" PUBLIC_LOG_F, originalSpeed_.load());
 
     SetPlayState(InterstitialPlayState::PLAYING);
@@ -393,6 +427,32 @@ bool InterstitialController::DoSwitch(const std::string& id)
     }
 
     MEDIA_LOG_I("DoSwitch success: change to ads");
+    return true;
+}
+
+void InterstitialController::SaveResumePointBeforeSwitch(const std::shared_ptr<MediaSyncManager>& syncMgr)
+{
+    bool shouldSaveResumePoint = false;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        shouldSaveResumePoint = scheduleStrategy_ && scheduleStrategy_->ShouldSaveResumePoint();
+    }
+    if (shouldSaveResumePoint && resumePointMs_ == 0) {
+        resumePointMs_ = syncMgr->GetMediaTimeNow() / US_PER_MS;
+        MEDIA_LOG_I("DoSwitch: recorded resumePointMs=" PUBLIC_LOG_D64, resumePointMs_.load());
+    }
+}
+
+bool InterstitialController::PrepareSwitchEntry(const std::string& id, InterstitialEntry& entry)
+{
+    std::lock_guard<std::mutex> lock(adMutex_);
+    auto it = entries_.find(id);
+    if (it == entries_.end()) {
+        MEDIA_LOG_E("DoSwitch: entry not found for id=" PUBLIC_LOG_S, id.c_str());
+        return false;
+    }
+    entry = it->second;
+    currentAdId_ = id;
     return true;
 }
 
@@ -449,56 +509,68 @@ bool InterstitialController::TrySwitchAdCandidates(int64_t startMs)
 
 void InterstitialController::DoResume()
 {
-    int64_t seekMs = resumePointMs_;
+    int64_t seekMs = resumePointMs_.load();
+    std::string mainContentUri;
+    std::shared_ptr<MediaSyncManager> syncMgr;
     std::shared_ptr<IScheduleStrategy> strategy;
     {
         std::lock_guard<std::mutex> lock(adMutex_);
+        seekMs = resumePointMs_.load();
         strategy = scheduleStrategy_;
+        mainContentUri = mainContentUri_;
+        syncMgr = syncMgr_;
     }
     if (strategy) {
-        seekMs = strategy->GetResumeSeekMs(resumePointMs_, mainDemuxer_);
+        seekMs = strategy->GetResumeSeekMs(seekMs, mainDemuxer_);
     }
 
     MEDIA_LOG_I("DoResume: mainContentUri=" PUBLIC_LOG_S ", seekMs=" PUBLIC_LOG_D64,
-        mainContentUri_.c_str(), seekMs);
+        mainContentUri.c_str(), seekMs);
 
-    if (mainContentUri_.empty() || !syncMgr_ || !mainDemuxer_) {
+    if (mainContentUri.empty() || !syncMgr || !mainDemuxer_) {
         MEDIA_LOG_E("DoResume: cannot resume, mainContentUri is empty=%{public}d, syncMgr is null=%{public}d"
-            ", mainDemuxer is null=%{public}d", mainContentUri_.empty(), !syncMgr_, !mainDemuxer_);
+            ", mainDemuxer is null=%{public}d", mainContentUri.empty(), !syncMgr, !mainDemuxer_);
         SetPlayState(InterstitialPlayState::IDLE);
         {
             std::lock_guard<std::mutex> lock(adMutex_);
             currentAdId_.clear();
+            resumePointMs_ = 0;
         }
-        resumePointMs_ = 0;
         return;
     }
 
     float speed = originalSpeed_.load();
-    DoSourceSwitch(mainContentUri_, seekMs, speed);
+    DoSourceSwitch(mainContentUri, seekMs, speed);
     SetPlayState(InterstitialPlayState::IDLE);
     {
         std::lock_guard<std::mutex> lock(adMutex_);
         currentAdId_.clear();
+        resumePointMs_ = 0;
     }
-    resumePointMs_ = 0;
     MEDIA_LOG_I("DoResume success: change to main, speed=" PUBLIC_LOG_F, speed);
 }
 
 Status InterstitialController::DoSourceSwitch(const std::string& uri, int64_t seekMs, float speed,
     std::function<void()> preStartAction)
 {
-    MEDIA_LOG_I("DoSourceSwitch: uri=" PUBLIC_LOG_S ", seekMs=" PUBLIC_LOG_D64 ", speed=" PUBLIC_LOG_F,
+    MEDIA_LOG_I("DoSourceSwitch: uri=%{private}s, seekMs=" PUBLIC_LOG_D64 ", speed=" PUBLIC_LOG_F,
         uri.c_str(), seekMs, speed);
 
-    FALSE_RETURN_V_MSG_E(syncMgr_, Status::ERROR_INVALID_OPERATION, "DoSourceSwitch: syncMgr_ is null, cannot switch");
+    std::shared_ptr<MediaSyncManager> syncMgr;
+    SpeedChangeCallback speedChangeCb;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        syncMgr = syncMgr_;
+        speedChangeCb = speedChangeCallback_;
+    }
+    FALSE_RETURN_V_MSG_E(syncMgr, Status::ERROR_INVALID_OPERATION, "DoSourceSwitch: syncMgr_ is null, cannot switch");
     FALSE_RETURN_V_MSG_E(mainDemuxer_, Status::ERROR_INVALID_OPERATION,
         "DoSourceSwitch: mainDemuxer_ is null, cannot switch");
     uint32_t capturedBitRate = mainDemuxer_->GetCurrentBitRate();
     MEDIA_LOG_I("DoSourceSwitch: captured bitrate=" PUBLIC_LOG_U32, capturedBitRate);
 
-    if (speedChangeCallback_) {
-        speedChangeCallback_(speed);
+    if (speedChangeCb) {
+        speedChangeCb(speed);
     }
 
     mainDemuxer_->HandleForSourceSwitch();
@@ -514,7 +586,7 @@ Status InterstitialController::DoSourceSwitch(const std::string& uri, int64_t se
     status = mainDemuxer_->SeekTo(seekMs, Plugins::SeekMode::SEEK_CLOSEST_INNER, realSeekTime);
     FALSE_RETURN_V_MSG_E(status == Status::OK, status, "DoSourceSwitch: SeekTo failed");
     MEDIA_LOG_I("DoSourceSwitch: SeekTo success, realSeekTime=" PUBLIC_LOG_D64, realSeekTime);
-    syncMgr_->Seek(seekMs * US_PER_MS, true);
+    syncMgr->Seek(seekMs * US_PER_MS, true);
     MEDIA_LOG_I("DoSourceSwitch: syncMgr_->Seek done");
 
     if (preStartAction) {
@@ -576,13 +648,12 @@ int64_t InterstitialController::ClampSeekMs(int64_t seekMs)
     return seekMs;
 }
 
-std::string InterstitialController::FindNextAdId(int64_t currentPosMs)
+std::string InterstitialController::FindNextAdId(int64_t currentPosMs, float playbackRate)
 {
     MEDIA_LOG_I("FindNextAdId: currentPosMs=" PUBLIC_LOG_D64, currentPosMs);
-    FALSE_RETURN_V_MSG_E(syncMgr_, "", "FindNextAdId: syncMgr is null");
     std::string bestId;
     int64_t bestStartMs = INT64_MAX;
-    float speed = syncMgr_->GetPlaybackRate();
+    float speed = playbackRate;
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         if (it->second.played) {
             continue;
@@ -641,7 +712,12 @@ std::string InterstitialController::CreateAndAddEntry(const std::string& uri, in
 
 void InterstitialController::EmitStartEvent(const InterstitialEntry& entry)
 {
-    if (!adsEventCallback_) {
+    AdsEventCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        callback = adsEventCallback_;
+    }
+    if (!callback) {
         return;
     }
 
@@ -652,13 +728,18 @@ void InterstitialController::EmitStartEvent(const InterstitialEntry& entry)
 
     MEDIA_LOG_I("EmitStartEvent: eventId=" PUBLIC_LOG_S ", durationMs=" PUBLIC_LOG_D64,
         entry.eventId.c_str(), entry.durationMs);
-    adsEventCallback_(event);
+    callback(event);
 }
 
 void InterstitialController::EmitEndEvent(const InterstitialEntry& entry, AdsEventType eventType,
     int32_t errorCode, const std::string& errorMessage)
 {
-    if (!adsEventCallback_ || entry.eventId.empty()) {
+    AdsEventCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(adMutex_);
+        callback = adsEventCallback_;
+    }
+    if (!callback || entry.eventId.empty()) {
         return;
     }
 
@@ -672,7 +753,7 @@ void InterstitialController::EmitEndEvent(const InterstitialEntry& entry, AdsEve
     MEDIA_LOG_I("EmitEndEvent: eventId=" PUBLIC_LOG_S ", durationMs=" PUBLIC_LOG_D64
         ", type=" PUBLIC_LOG_D32 ", errorCode=" PUBLIC_LOG_D32,
         entry.eventId.c_str(), entry.durationMs, static_cast<int32_t>(eventType), errorCode);
-    adsEventCallback_(event);
+    callback(event);
 }
 
 void InterstitialController::SetPlayState(InterstitialPlayState state)
