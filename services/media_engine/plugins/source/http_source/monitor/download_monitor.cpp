@@ -40,18 +40,9 @@ namespace {
     constexpr int32_t REDIRECT_CODE = 302;
     const std::string CLIENT_ERROR_MSG = "client error";
     const std::string SERVER_ERROR_MSG = "server error";
-    // Framework errors: no retry, no error report to App (internal handling)
     const std::set<int32_t> CLIENT_NOT_RETRY_ERROR_CODES = {
         992,
         42, // CURLE_ABORTED_BY_CALLBACK: intentional abort (seek/stop), not a network error
-    };
-    // App errors: no retry, but must report error back to App
-    const std::set<int32_t> APP_NOT_RETRY_ERROR_CODES = {
-        -2, // LOADING_ERROR_NO_RESOURCE
-        -3, // LOADING_ERROR_INVAID_HANDLE
-        -4, // LOADING_ERROR_ACCESS_DENIED
-        -5, // LOADING_ERROR_ACCESS_TIMEOUT
-        -6, // LOADING_ERROR_AUTHORIZE_FAILED
     };
     const std::set<int32_t> CLIENT_RETRY_ERROR_CODES = {
         -1, // Application resource not ready for access
@@ -76,6 +67,7 @@ namespace {
         500,
         0,
     };
+
     const std::unordered_map<RequestType, std::string> REQUEST_TYPE_MAP = {
         {RequestType::DEFAULT, "DEFAULT"},
         {RequestType::HTTP_MEDIA_DATA, "HTTP_MEDIA_DATA"},
@@ -108,11 +100,12 @@ void DownloadMonitor::Init()
     };
     downloader_->SetStatusCallback(statusCallback);
     task_ = std::make_shared<Task>(std::string("OS_HttpMonitor"));
-    task_->RegisterJob([weakDownloader] {
-        auto shareDownloader = weakDownloader.lock();
-        FALSE_RETURN_V_MSG_E(shareDownloader != nullptr, static_cast<int64_t>(RETRY_SEG),
-            "task job, Downloader monitor already destructed.");
-        return shareDownloader->HttpMonitorLoop();
+    auto weakMonitor = weak_from_this();
+    task_->RegisterJob([weakMonitor] {
+        auto self = weakMonitor.lock();
+        FALSE_RETURN_V_MSG_E(self != nullptr, RETRY_SEG * static_cast<int64_t>(MS_2_US),
+            "job, downloader monitor already destructed.");
+        return self->HttpMonitorLoop();
     });
     task_->Start();
 }
@@ -198,10 +191,10 @@ Status DownloadMonitor::Read(unsigned char* buff, ReadDataInfo& readDataInfo)
     return ret;
 }
 
-bool DownloadMonitor::SeekToPos(int64_t offset, bool& isSeekHit)
+bool DownloadMonitor::SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek)
 {
     isPlaying_ = true;
-    bool res = downloader_->SeekToPos(offset, isSeekHit);
+    bool res = downloader_->SeekToPos(offset, isSeekHit, isManualSeek);
     if (!isSeekHit) {
         AutoLock lock(taskMutex_);
         retryTasks_.clear();
@@ -283,6 +276,11 @@ void DownloadMonitor::SetCallback(const std::shared_ptr<Callback>& cb)
 void DownloadMonitor::SetStatusCallback(StatusCallbackFunc cb)
 {
     (void)cb;
+}
+
+bool DownloadMonitor::GetStartedStatus()
+{
+    return downloader_->GetStartedStatus();
 }
 
 // Notify client and server error.
@@ -403,16 +401,6 @@ bool DownloadMonitor::CheckRetryLimitReached(int32_t clientError, int32_t retryT
     return false;
 }
 
-void DownloadMonitor::ReportAndStopDownload(const std::shared_ptr<DownloadRequest>& request,
-    int32_t clientError, int32_t serverError, const NetworkErrorInfo& networkErrorInfo)
-{
-    ReportLoadingErrorEvent(request, clientError, serverError);
-    NotifyError(networkErrorInfo);
-    if (downloader_ != nullptr) {
-        downloader_->SetDownloadErrorState();
-    }
-}
-
 bool DownloadMonitor::NeedRetry(const std::shared_ptr<DownloadRequest>& request)
 {
     auto clientError = request->GetClientError();
@@ -422,18 +410,15 @@ bool DownloadMonitor::NeedRetry(const std::shared_ptr<DownloadRequest>& request)
     isNeedClearBuffer_ = serverError == REDIRECT_CODE;
     MEDIA_LOG_I("NeedRetry: clientError = " PUBLIC_LOG_D32 ", serverError = " PUBLIC_LOG_D32
         ", retryTimes = " PUBLIC_LOG_D32, clientError, serverError, retryTimes);
-
+    
     if (CLIENT_NOT_RETRY_ERROR_CODES.find(static_cast<int32_t>(clientError)) != CLIENT_NOT_RETRY_ERROR_CODES.end()) {
-        MEDIA_LOG_I("Client error code " PUBLIC_LOG_D32 " not retry.", static_cast<int32_t>(clientError));
-        return false;
-    }
-    if (APP_NOT_RETRY_ERROR_CODES.find(static_cast<int32_t>(clientError)) != APP_NOT_RETRY_ERROR_CODES.end()) {
-        MEDIA_LOG_I("App error code " PUBLIC_LOG_D32 " not retry, report error.", static_cast<int32_t>(clientError));
-        ReportAndStopDownload(request, clientError, serverError, networkErrorInfo);
+        MEDIA_LOG_I("Client error code is 23 or 992, not retry.");
         return false;
     }
     if (downloader_ != nullptr && downloader_->IsNotRetry(request)) {
-        ReportAndStopDownload(request, clientError, serverError, networkErrorInfo);
+        ReportLoadingErrorEvent(request, clientError, serverError);
+        NotifyError(networkErrorInfo);
+        downloader_->SetDownloadErrorState();
         return false;
     }
     if (clientError == 0 && serverError == 0) {
@@ -453,7 +438,11 @@ bool DownloadMonitor::NeedRetry(const std::shared_ptr<DownloadRequest>& request)
         return false;
     }
     if (CheckRetryLimitReached(clientError, retryTimes)) {
-        ReportAndStopDownload(request, clientError, serverError, networkErrorInfo);
+        ReportLoadingErrorEvent(request, clientError, serverError);
+        NotifyError(networkErrorInfo);
+        if (downloader_ != nullptr) {
+            downloader_->SetDownloadErrorState();
+        }
         return false;
     }
     MEDIA_LOG_W("DoRetryL clientError = " PUBLIC_LOG_D32 ", serverError = " PUBLIC_LOG_D32
@@ -588,6 +577,15 @@ bool DownloadMonitor::GetPlayable()
         return downloader_->GetPlayable();
     }
     return false;
+}
+
+bool DownloadMonitor::GetBufferingTimeOut()
+{
+    if (downloader_) {
+        return downloader_->GetBufferingTimeOut();
+    } else {
+        return false;
+    }
 }
 
 bool DownloadMonitor::GetReadTimeOut(bool isDelay)
@@ -734,6 +732,14 @@ void DownloadMonitor::SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioS
 {
     if (downloader_) {
         downloader_->SetDefaultStreamId(videoStreamId, audioStreamId, subTitleStreamId);
+    }
+}
+
+void DownloadMonitor::InjectDownloader(std::shared_ptr<Downloader> downloader)
+{
+    // Pass-through to the inner MediaDownloader (HttpMediaDownloader/HlsMediaDownloader/DashMediaDownloader).
+    if (downloader_ != nullptr) {
+        downloader_->InjectDownloader(downloader);
     }
 }
 
