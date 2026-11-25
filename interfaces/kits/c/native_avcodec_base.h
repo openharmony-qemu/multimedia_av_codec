@@ -1609,8 +1609,8 @@ extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
 /**
  * @brief Key for querying the maximum ROI count supported by the video encoder, value type is int32_t.
  * You should query the count through interface {@link OH_AVCapability_GetFeatureProperties}
- * with enum {@link VIDEO_ENCODER_ROI}. It is only used in query. If the encoder does not support
- * ROI encoding, the returned count is 0.
+ * with enum {@link VIDEO_ENCODER_ROI}. It is only used for querying. If the encoder does not support
+ * ROI encoding, the return value will be 0.
  *
  * @since 26.1.0
  */
