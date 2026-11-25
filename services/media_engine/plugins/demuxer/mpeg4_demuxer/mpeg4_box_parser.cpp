@@ -5556,13 +5556,13 @@ Status MPEG4AtomParser::ParseSencSampleEntry(int64_t& dataOffset, size_t entryIn
 {
     uint32_t perSampleIvSize = lastTrack_->drmInfo.perSampleIvSize;
     if (perSampleIvSize > 0) {
-        FALSE_RETURN_V_MSG_E(dataOffset + perSampleIvSize <= atomEndOffset,
+        FALSE_RETURN_V_MSG_E(dataOffset + static_cast<int64_t>(perSampleIvSize) <= atomEndOffset,
             Status::ERROR_INVALID_DATA, "senc iv read overflow");
         lastTrack_->drmInfo.sampleEncryptionEntries[entryIndex].iv.resize(perSampleIvSize);
         Status ret = dataReader_->ReadUintData(dataOffset,
             lastTrack_->drmInfo.sampleEncryptionEntries[entryIndex].iv.data(), perSampleIvSize);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read senc iv failed");
-        dataOffset += perSampleIvSize;
+        dataOffset += static_cast<int64_t>(perSampleIvSize);
     }
     if (!useSubsamples) {
         return Status::OK;
