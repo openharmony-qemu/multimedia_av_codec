@@ -45,8 +45,10 @@ static std::vector<CodecCompCapability> g_deviceCaps;
 static uint32_t g_maxDecInstCnt = 0;
 static uint32_t g_maxEncInstCnt = 0;
 constexpr int32_t MAX_COMPONENT_COUNT = 256;
-// The hardware video encoder supports ROI encoding with a fixed maximum ROI region count,
-// which is aligned with HEncoder's roiNum.
+// HDI does not report an ROI feature, but the ROI parameter channel (OMX_IndexParamRoi with
+// CodecRoiParam) has been available for all hardware video encoders. The framework therefore
+// declares the ROI capability directly, with the max count aligned with the roiInfo array size
+// of CodecRoiParam (HEncoder::roiNum).
 constexpr int32_t MAX_ROI_COUNT = 6;
 
 class Listener : public ServStatListenerStub {
@@ -278,6 +280,7 @@ CapabilityData HCodecList::HdiCapToUserCap(const CodecCompCapability &hdiCap)
     GetSupportedFeatureParam(hdiVideoCap, userCap);
     GetSupportedLtrFeatureParam(hdiVideoCap, userCap);
     GetSupportedBFrameFeatureParam(hdiVideoCap, userCap);
+    GetSupportedRoiFeatureParam(hdiCap, userCap);
     LOGI("isSupportPassthrough: %d", FindFeature(hdiVideoCap.features, VIDEO_FEATURE_PASS_THROUGH).support);
     if (hdiCap.type == VIDEO_DECODER) {
         VideoFeature feature = FindFeature(hdiVideoCap.features, VIDEO_FEATURE_LOW_LATENCY);
@@ -286,12 +289,6 @@ CapabilityData HCodecList::HdiCapToUserCap(const CodecCompCapability &hdiCap)
                 static_cast<int32_t>(AVCapabilityFeature::VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER)] = Format();
         }
         LOGI("isSupportDecOrder: %d", feature.support);
-    }
-    if (hdiCap.type == VIDEO_ENCODER) {
-        Format format;
-        format.PutIntValue(OHOS::Media::Tag::FEATURE_PROPERTY_VIDEO_ENCODE_MAX_ROI_COUNT, MAX_ROI_COUNT);
-        userCap.featuresMap[static_cast<int32_t>(AVCapabilityFeature::VIDEO_ENCODER_ROI)] = format;
-        LOGI("isSupportROI: 1, maxRoiCount: %d", MAX_ROI_COUNT);
     }
     return userCap;
 }
@@ -474,5 +471,21 @@ void HCodecList::GetSupportedBFrameFeatureParam(const CodecVideoPortCap& hdiVide
     }
     LOGI("isSupportBFrame: 0");
     return;
+}
+
+void HCodecList::GetSupportedRoiFeatureParam(const CodecCompCapability& hdiCap,
+                                             CapabilityData& userCap)
+{
+    // ROI encoding applies only to video encoders. Since HDI does not report an ROI feature,
+    // the framework declares the capability directly based on the existing ROI parameter
+    // channel (OMX_IndexParamRoi/CodecRoiParam). Migrate to FindFeature() if HDI reports
+    // an ROI feature in the future.
+    if (hdiCap.type != VIDEO_ENCODER) {
+        return;
+    }
+    Format format;
+    format.PutIntValue(OHOS::Media::Tag::FEATURE_PROPERTY_VIDEO_ENCODE_MAX_ROI_COUNT, MAX_ROI_COUNT);
+    userCap.featuresMap[static_cast<int32_t>(AVCapabilityFeature::VIDEO_ENCODER_ROI)] = format;
+    LOGI("isSupportROI: 1, maxRoiCount: %d", MAX_ROI_COUNT);
 }
 } // namespace OHOS::MediaAVCodec

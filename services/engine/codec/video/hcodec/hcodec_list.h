@@ -44,6 +44,8 @@ private:
                                   CapabilityData& userCap);
     void GetSupportedBFrameFeatureParam(const CodecHDI::CodecVideoPortCap& hdiVideoCap,
                                         CapabilityData& userCap);
+    void GetSupportedRoiFeatureParam(const CodecHDI::CodecCompCapability& hdiCap,
+                                     CapabilityData& userCap);
 };
 
 sptr<CodecHDI::ICodecComponentManager> GetManager(bool getCap,
