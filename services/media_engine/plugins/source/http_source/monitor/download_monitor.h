@@ -66,7 +66,7 @@ public:
     bool Open(const std::string& url, const std::map<std::string, std::string>& httpHeader) override;
     void Close(bool isAsync) override;
     Status Read(unsigned char* buff, ReadDataInfo& readDataInfo) override;
-    bool SeekToPos(int64_t offset, bool& isSeekHit) override;
+    bool SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek = false) override;
     void Pause() override;
     void Resume() override;
     size_t GetContentLength() const override;
@@ -77,6 +77,7 @@ public:
     void SetMediaDuration(int64_t duration) override;
     void SetCallback(const std::shared_ptr<Callback>& cb) override;
     void SetStatusCallback(StatusCallbackFunc cb) override;
+    bool GetStartedStatus() override;
     bool SeekToTime(int64_t seekTime, SeekMode mode) override;
     bool MediaSeekTimeByStreamId(int64_t seekTime, SeekMode mode, int32_t streamId) override;
     std::vector<uint32_t> GetBitRates() override;
@@ -95,6 +96,7 @@ public:
     void GetPlaybackInfo(PlaybackInfo& playbackInfo) override;
     uint64_t GetBufferSize() const override;
     bool GetPlayable() override;
+    bool GetBufferingTimeOut() override;
     bool GetReadTimeOut(bool isDelay) override;
     void SetAppUid(int32_t appUid) override;
     size_t GetSegmentOffset(StreamType streamType = StreamType::VIDEO) override;
@@ -116,6 +118,7 @@ public:
     bool IsHlsEnd(int32_t streamId = -1) override;
     std::string GetMaskUrlByReadIndex(int32_t streamId) override;
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) override;
+    void InjectDownloader(std::shared_ptr<Downloader> downloader) override;
 
 private:
     int64_t HttpMonitorLoop();
@@ -124,8 +127,6 @@ private:
     void ReportErrorAndClose(const std::shared_ptr<DownloadRequest>& request,
         int32_t clientError, int32_t serverError);
     bool CheckRetryLimitReached(int32_t clientError, int32_t retryTimes);
-    void ReportAndStopDownload(const std::shared_ptr<DownloadRequest>& request,
-        int32_t clientError, int32_t serverError, const NetworkErrorInfo& networkErrorInfo);
     void NotifyError(NetworkErrorInfo networkErrorInfo);
     void ReportLoadingErrorEvent(const std::shared_ptr<DownloadRequest>& request,
         int32_t clientErrorCode, int32_t serverErrorCode);
