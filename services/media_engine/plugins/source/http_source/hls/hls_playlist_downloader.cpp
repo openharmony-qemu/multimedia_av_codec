@@ -513,7 +513,7 @@ void HlsPlayListDownloader::UpdateLiveBaseOffset(const std::vector<M3U8Segment>&
                 liveBaseOffset_ = normalizedSeq * avgDuration;
             }
         } else if (firstSeq < lastFirstSeq_) {
-            MEDIA_LOG_W("Sequence number decreased. from: %{public}ld to: %{public}ld", lastFirstSeq_, firstSeq);
+            MEDIA_LOG_W("Sequence number decreased. from: %{public}lld to: %{public}lld", lastFirstSeq_, firstSeq);
         } else if (lastFirstSeq_ >= 0 && firstSeq > lastFirstSeq_) {
             int64_t removedCount = firstSeq - lastFirstSeq_;
             int64_t avgDuration = GetAverageDuration(lastSegDurations_, files);
