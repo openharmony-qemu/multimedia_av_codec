@@ -53,7 +53,7 @@ public:
     virtual void Pause() = 0;
     virtual void Resume() = 0;
     virtual Status Read(unsigned char* buff, ReadDataInfo& readDataInfo) = 0;
-    virtual bool SeekToPos(int64_t offset, bool& isSeekHit)
+    virtual bool SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek = false)
     {
         MEDIA_LOG_E("SeekToPos is unimplemented.");
         return false;
@@ -63,6 +63,7 @@ public:
     {
         return false;
     }
+    virtual bool GetBufferingTimeOut() = 0;
     virtual size_t GetContentLength() const = 0;
     virtual int64_t GetDuration() const = 0;
     virtual Seekable GetSeekable() const = 0;
@@ -76,6 +77,7 @@ public:
     }
     virtual void SetCallback(const std::shared_ptr<Callback>& cb) = 0;
     virtual void SetStatusCallback(StatusCallbackFunc cb) = 0;
+    virtual bool GetStartedStatus() = 0;
     virtual void GetDownloadInfo(DownloadInfo& downloadInfo)
     {
         MEDIA_LOG_E("GetDownloadInfo is unimplemented.");
@@ -180,9 +182,9 @@ public:
     }
 
     virtual void WaitForBufferingEnd() {}
-
+     
     virtual void SetIsReportedErrorCode() {}
-
+    
     virtual bool GetReadTimeOut(bool isDelay)
     {
         return false;
@@ -254,6 +256,10 @@ public:
     }
 
     virtual void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) {}
+
+    // Inject an externally established Downloader (with a live RCP session) to reuse the probe
+    // connection. Must be called before Open(). Passing nullptr falls back to self-built downloader.
+    virtual void InjectDownloader(std::shared_ptr<Downloader> downloader) { (void)downloader; }
 };
 }
 }
