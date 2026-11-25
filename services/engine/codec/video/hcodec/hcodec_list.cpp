@@ -484,7 +484,7 @@ void HCodecList::GetSupportedRoiFeatureParam(const CodecCompCapability& hdiCap,
         return;
     }
     Format format;
-    format.PutIntValue(OHOS::Media::Tag::FEATURE_PROPERTY_VIDEO_ENCODE_MAX_ROI_COUNT, MAX_ROI_COUNT);
+    format.PutIntValue(OHOS::Media::Tag::FEATURE_PROPERTY_VIDEO_ENCODER_MAX_ROI_COUNT, MAX_ROI_COUNT);
     userCap.featuresMap[static_cast<int32_t>(AVCapabilityFeature::VIDEO_ENCODER_ROI)] = format;
     LOGI("isSupportROI: 1, maxRoiCount: %d", MAX_ROI_COUNT);
 }

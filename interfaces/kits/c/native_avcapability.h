@@ -156,7 +156,7 @@ typedef enum OH_AVCapabilityFeature {
      *
      * To query the maximum number of ROI regions supported by the encoder, use
      * {@link OH_AVCapability_GetFeatureProperties} with this feature and read the result with
-     * {@link OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT}.
+     * {@link OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT}.
      * @since 26.1.0
      */
     VIDEO_ENCODER_ROI = 13,

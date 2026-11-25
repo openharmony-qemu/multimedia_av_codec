@@ -1614,7 +1614,7 @@ extern const char *OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME;
  *
  * @since 26.1.0
  */
-extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT;
+extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT;
 
 /**
  * @brief Media type.

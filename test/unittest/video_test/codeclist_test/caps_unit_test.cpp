@@ -1517,7 +1517,7 @@ HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_001, TestSize.Level1)
     OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
     EXPECT_NE(property, nullptr);
     int32_t maxRoiCount = 0;
-    EXPECT_EQ(OH_AVFormat_GetIntValue(property, OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODE_MAX_ROI_COUNT,
+    EXPECT_EQ(OH_AVFormat_GetIntValue(property, OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT,
         &maxRoiCount), true);
     EXPECT_EQ(maxRoiCount, 6);
     OH_AVFormat_Destroy(property);
