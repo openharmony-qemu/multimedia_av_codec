@@ -1084,7 +1084,7 @@ void HDecoder::CombineConsumerUsageByVpe(uint64_t& consumerUsage)
     }
     if (std::find(g_autoEffectSupportList.cbegin(), g_autoEffectSupportList.cend(), caller_.app.processName) !=
         g_autoEffectSupportList.cend()) {
-        consumerUsage |= (BUFFER_USAGE_CPU_READ | BUFFER_USAGE_CPU_WRITE | BUFFER_USAGE_MEM_DMA);
+        consumerUsage |= (BUFFER_USAGE_MEM_DMA | BUFFER_USAGE_VENDOR_PRI10);
         HLOGI("VPE auto effect update usage = 0x%" PRIx64 "", consumerUsage);
     }
 }
