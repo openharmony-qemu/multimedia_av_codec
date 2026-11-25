@@ -39,17 +39,34 @@ struct ProbeFailure {
     int32_t serverCode {0};
     uint64_t routeId {0};
 };
-// Owns a disposable request. No transport or bytes are transferred to media downloaders.
+// Owns a disposable probe request. Sniffed bytes are never transferred; on a successful,
+// uninterrupted classification the probe Downloader itself (with its live RCP session) may be
+// transferred to a media downloader via CancelCurrentRequest + TakeDownloader. This applies to
+// the network backend only; an app loader's session ends at FinishLoading and is never handed
+// over. Every other path force-closes the request on Finalize/destruction.
 class SnifferCoordinator : public std::enable_shared_from_this<SnifferCoordinator> {
 public:
+    enum class RequestMode {
+        RANGE,
+        WHOLE_FILE
+    };
     using DownloaderFactory = std::function<std::shared_ptr<Downloader>()>;
     explicit SnifferCoordinator(std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader = nullptr,
-        DownloaderFactory downloaderFactory = {}, uint64_t routeId = 0);
+        DownloaderFactory downloaderFactory = {}, uint64_t routeId = 0,
+        RequestMode requestMode = RequestMode::WHOLE_FILE);
     ~SnifferCoordinator();
     // UID -1 retains the network backend's default application identity.
     void Start(const std::string& url, const std::map<std::string, std::string>& headers,
         bool localManifest = false, int32_t appUid = -1, int32_t timeoutMs = SNIFF_TIMEOUT_MS);
     bool WaitResult(std::shared_ptr<SniffResult>& out, int32_t timeoutMs = SNIFF_TIMEOUT_MS);
+    // Cancel the in-flight probe request after a successful classification so the RCP session
+    // (TCP+TLS keep-alive) is preserved for reuse. Must be called after WaitResult returns true
+    // and before TakeDownloader. Unlike Stop(), the Downloader is not ForceClosed.
+    void CancelCurrentRequest();
+    // Transfer ownership of the probe Downloader (with its live session) to the caller.
+    // After this call SnifferCoordinator no longer holds the Downloader; Finalize/destruction
+    // will skip ForceClose. Returns nullptr if already taken or never created.
+    std::shared_ptr<Downloader> TakeDownloader();
     void Stop();
     ProbeFailure GetFailure() const;
     uint64_t GetRouteId() const { return routeId_; }
@@ -105,6 +122,7 @@ private:
     static const char* ProtocolName(StreamProtocolType type);
 
     const uint64_t routeId_;
+    const RequestMode requestMode_;
     Clock::time_point startedAt_ {Clock::now()};
     Clock::time_point decisionAt_ {};
     Clock::time_point firstDataAt_ {};

@@ -41,8 +41,9 @@ constexpr int64_t TIME_NOT_RECORDED = -1;
 }
 
 SnifferCoordinator::SnifferCoordinator(std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader,
-    DownloaderFactory downloaderFactory, uint64_t routeId)
+    DownloaderFactory downloaderFactory, uint64_t routeId, RequestMode requestMode)
     : routeId_(routeId != 0 ? routeId : MediaAVCodec::AllocateUniqueId()),
+      requestMode_(requestMode),
       sourceLoader_(std::move(sourceLoader)), downloaderFactory_(std::move(downloaderFactory))
 {
     if (sourceLoader_ != nullptr && sourceLoader_->loader_ == nullptr) {
@@ -164,9 +165,10 @@ void SnifferCoordinator::Start(const std::string& url, const std::map<std::strin
         cancelled = stopped_;
     }
     MEDIA_LOG_I("route=%{public}" PRIu64 " event=probe_start local=%{public}d backend=%{public}s "
-        "budgetMs=%{public}d target=%{public}zu capacity=%{public}zu", routeId_, localManifest,
+        "requestMode=%{public}s budgetMs=%{public}d target=%{public}zu capacity=%{public}zu", routeId_, localManifest,
         localManifest ? "fd" : (downloaderFactory_ ? "injected" :
             (sourceLoader_ != nullptr ? "app_loader" : "default_network")),
+        localManifest ? "local_fd" : (requestMode_ == RequestMode::RANGE ? "range" : "whole_file"),
         std::max(MIN_SNIFF_TIMEOUT_MS, std::min(timeoutMs, SNIFF_TIMEOUT_MS)),
         MIN_SNIFF_BUFFER_SIZE, SNIFF_THRESHOLD);
     LogEvent("start");
@@ -199,7 +201,7 @@ std::shared_ptr<DownloadRequest> SnifferCoordinator::CreateRequest(const std::st
     info.url = url;
     info.httpHeader = headers_;
     info.timeoutMs = SNIFF_TIMEOUT_MS;
-    auto request = std::make_shared<DownloadRequest>(save, status, info, true);
+    auto request = std::make_shared<DownloadRequest>(save, status, info, requestMode_ == RequestMode::WHOLE_FILE);
     request->SetDownloadDoneCb([weakSelf](const std::string&, const std::string&) {
         auto self = weakSelf.lock();
         if (self != nullptr) {
@@ -301,6 +303,13 @@ uint32_t SnifferCoordinator::OnData(uint8_t* data, uint32_t len)
 
 uint32_t SnifferCoordinator::SaveDataLocked(uint8_t* data, uint32_t len)
 {
+    // After successful classification, return len (not 0) so curl does NOT treat this as a short
+    // write (CURLE_WRITE_ERROR) which would mark the connection connclose and prevent reuse.
+    // The transfer is stopped later by CancelCurrentRequest -> sniffer->Cancel() which does
+    // curl_multi_remove_handle without setting connclose, keeping the keep-alive connection.
+    if (state_ == State::SUCCEEDED) {
+        return len;
+    }
     if (state_ != State::PROBING || data == nullptr) {
         return 0;
     }
@@ -317,6 +326,11 @@ uint32_t SnifferCoordinator::SaveDataLocked(uint8_t* data, uint32_t len)
         size_ += count;
         consumed += count;
         ClassifyLocked(size_ == buffer_.size());
+    }
+    if (state_ == State::SUCCEEDED) {
+        // Classification succeeded during this callback; return len to avoid short-write abort.
+        readyCv_.notify_all();
+        return len;
     }
     if (state_ != State::PROBING) {
         // Publish the reason BEFORE the library reports response error 23 for this short write.
@@ -512,14 +526,29 @@ void SnifferCoordinator::Finalize()
     auto started = Clock::now();
     LogEvent("cleanup_begin");
     if (sniffer_ != nullptr) {
-        sniffer_->ForceClose();
+        // Keep the Downloader (and its live RCP session) when classification succeeded without
+        // interruption; TakeDownloader hands it over to a media downloader. Every other path
+        // force-closes as before. Handover applies to the network backend only: an app loader's
+        // session ends at FinishLoading, so reusing it would block the formal request forever.
+        // The destructor calls Stop() (sets stopped_) before Finalize(), so a success sniffer
+        // that was never taken is still released there.
+        bool keepForHandover = false;
+        {
+            std::lock_guard<std::mutex> lock(readyMutex_);
+            keepForHandover = state_ == State::SUCCEEDED && !stopped_ && sourceLoader_ == nullptr;
+        }
+        if (!keepForHandover) {
+            sniffer_->ForceClose();
+        }
         auto request = sniffer_->GetCurrentRequest();
         if (request != nullptr) {
             std::lock_guard<std::mutex> lock(readyMutex_);
             lastError_ = request->GetClientError();
             lastServerError_ = request->GetServerError();
         }
-        sniffer_.reset();
+        if (!keepForHandover) {
+            sniffer_.reset();
+        }
     }
     {
         std::lock_guard<std::mutex> lock(readyMutex_);
@@ -547,6 +576,31 @@ bool SnifferCoordinator::IsRetryableCurlError(int32_t code)
 {
     return code == RESOLVE_HOST_ERROR || code == CONNECT_ERROR || code == TLS_CONNECT_ERROR ||
         code == SEND_ERROR || code == RECEIVE_ERROR;
+}
+
+void SnifferCoordinator::CancelCurrentRequest()
+{
+    std::shared_ptr<Downloader> sniffer;
+    {
+        std::lock_guard<std::mutex> lock(readyMutex_);
+        if (state_ != State::SUCCEEDED) {
+            return; // Only after a successful classification.
+        }
+        stopped_ = true;
+        sniffer = sniffer_;
+    }
+    if (sniffer != nullptr) {
+        // RCP: session_->Cancel() preserves the session; curl_multi_remove_handle keeps the
+        // keep-alive connection in the pool for reuse. Must not ForceClose (would destroy session).
+        sniffer->Cancel();
+    }
+    readyCv_.notify_all();
+}
+
+std::shared_ptr<Downloader> SnifferCoordinator::TakeDownloader()
+{
+    std::lock_guard<std::mutex> lock(readyMutex_);
+    return std::move(sniffer_); // Transfer ownership; Finalize sees nullptr and skips ForceClose.
 }
 
 void SnifferCoordinator::Stop()

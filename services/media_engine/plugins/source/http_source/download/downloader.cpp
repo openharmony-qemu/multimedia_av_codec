@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2026 Huawei Device Co., Ltd.
+ * Copyright (c) 2024-2025 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -182,6 +182,12 @@ void DownloadRequest::SaveHeader(const HeaderInfo* header)
     MediaAVCodec::AVCodecTrace trace("DownloadRequest::SaveHeader");
     headerInfo_.Update(header);
     isHeaderUpdated_ = true;
+}
+
+void DownloadRequest::ResetHeaderState()
+{
+    headerInfo_.fileContentLen = 0;
+    isHeaderUpdated_.store(false);
 }
 
 Seekable DownloadRequest::IsChunked(bool isInterruptNeeded)
@@ -578,7 +584,7 @@ void Downloader::Cancel()
 }
 
 
-void Downloader::Resume()
+void Downloader::Resume(bool waitHeaderUpdated)
 {
     auto client = GetClient();
     MediaAVCodec::AVCodecTrace trace("Downloader::Resume");
@@ -594,7 +600,10 @@ void Downloader::Resume()
         if (currentRequest_ != nullptr) {
             currentRequest_->isEos_.store(false);
 
-            int64_t fileLength = currentRequest_->GetFileContentLength();
+            // waitHeaderUpdated=false 时用 NoWait 版本：调用方（如 SecondaryBuffer::RetryDownload）
+            // 已 reset isHeaderUpdated_ 以重新解析重试响应头，此处若等待头会锁内空转最多 30s。
+            int64_t fileLength = waitHeaderUpdated ? currentRequest_->GetFileContentLength()
+                : currentRequest_->GetFileContentLengthNoWait();
             if (currentRequest_->startPos_ + currentRequest_->requestSize_ > fileLength) {
                 int correctRequestSize = fileLength - currentRequest_->startPos_;
                 MEDIA_LOG_E("resume error startPos = " PUBLIC_LOG_D64 ", requestSize = " PUBLIC_LOG_D32
@@ -640,18 +649,26 @@ void Downloader::Stop(bool isAsync)
     MEDIA_LOG_I("Stop End");
 }
 
-bool Downloader::Seek(int64_t offset)
+bool Downloader::Seek(int64_t offset, bool waitHeaderUpdated)
 {
     MediaAVCodec::AVCodecTrace trace("Downloader::Seek, offset: " + std::to_string(offset));
     FALSE_RETURN_V_MSG(!isDestructor_ && !isInterruptNeeded_, false, "Seek fail, is Destructor or InterruptNeeded");
     AutoLock lock(operatorMutex_);
     FALSE_RETURN_V_MSG(currentRequest_ != nullptr, false, "Seek fail, currentRequest nullptr");
-    int64_t contentLength = currentRequest_->GetFileContentLength();
+    // waitHeaderUpdated=false 时用 NoWait 版本：调用方（如 SecondaryBuffer::RetryDownload）
+    // 已 reset isHeaderUpdated_ 以重新解析重试响应头，此处若等待头会锁内空转最多 30s。
+    int64_t contentLength = waitHeaderUpdated ? currentRequest_->GetFileContentLength()
+        : currentRequest_->GetFileContentLengthNoWait();
     MEDIA_LOG_I("Seek Begin, offset = " PUBLIC_LOG_D64 ", contentLength = " PUBLIC_LOG_D64, offset, contentLength);
     if (offset >= 0 && offset < contentLength) {
         currentRequest_->startPos_ = offset;
     }
     int64_t temp = contentLength - currentRequest_->startPos_;
+    if (temp <= 0 && currentRequest_->endPos_ > 0 && currentRequest_->endPos_ >= currentRequest_->startPos_) {
+        // contentLength 未知（如 SecondaryBuffer 首请求失败后重试，响应头尚未到达，fileContentLen=0）时，
+        // 按 endPos_ 推算剩余长度，对齐 RetryCore 的 rangeLen 回退逻辑，避免产生负 requestSize_。
+        temp = currentRequest_->GetRangeLength();
+    }
     currentRequest_->requestSize_ = static_cast<int>(std::min(temp,
         static_cast<int64_t>(std::max(currentRequest_->bitRateToRequestSize_, PER_REQUEST_SIZE))));
     if (downloadRequestSize_ > 0) {
@@ -756,9 +773,9 @@ std::string Downloader::GetCertIssuerNames()
 bool Downloader::BeginDownload()
 {
     auto client = GetClient();
-    MEDIA_LOG_I("BeginDownload %{public}s", name_.c_str());
     currentRequest_->downloaderName_ = name_;
     std::string url = currentRequest_->url_;
+    MEDIA_LOG_I("BeginDownload %{public}s, url: %{private}s", name_.c_str(), url.c_str());
     std::map<std::string, std::string> httpHeader = currentRequest_->httpHeader_;
 
     if (currentRequest_->httpHeader_.count(USER_AGENT) <= 0) {

@@ -116,6 +116,10 @@ public:
     int64_t GetFileContentLength() const;
     int64_t GetFileContentLengthNoWait() const;
     void SaveHeader(const HeaderInfo* header);
+    // 重试发请求前复位响应头状态，使新响应头可被重新解析：
+    // HandleContentRange 仅在 fileContentLen==0 时更新，且 isHeaderUpdated_ 为 true 时
+    // RxHeaderData/UpdateHeaderInfo 会早退（响应头整体丢弃）。
+    void ResetHeaderState();
     Seekable IsChunked(bool isInterruptNeeded);
     bool IsEos() const;
     int GetRetryTimes() const;
@@ -171,7 +175,6 @@ public:
     bool IsServerAcceptRange() const;
     void GetLocation(std::string& location) const;
     void SetRequestProtocolType(RequestProtocolType protocolType);
-    void SetIsM3u8Request(bool isM3u8Request);
     void SetBitRateToRequestSize(const int32_t videoBitrate);
     std::atomic<bool> isHeaderUpdated_ {false};
     std::atomic<bool> haveRedirectRetry_ {false};
@@ -213,7 +216,6 @@ private:
     std::atomic<bool> retryOnGoing_ {false};
     int64_t dropedDataLen_ {0};
     std::atomic<bool> isFirstRangeRequestReady_ {false};
-    bool isM3u8Request_ {false};
     bool isIndexM3u8Request_ {false};
     bool isAuthRequest_ {false};
     RequestProtocolType protocolType_ {RequestProtocolType::HTTP};
@@ -238,9 +240,9 @@ public:
     bool Download(const std::shared_ptr<DownloadRequest>& request, int32_t waitMs);
     void Start();
     void Pause(bool isAsync = false);
-    void Resume();
+    void Resume(bool waitHeaderUpdated = true);
     void Stop(bool isAsync = false);
-    bool Seek(int64_t offset);
+    bool Seek(int64_t offset, bool waitHeaderUpdated = true);
     void Cancel();
     bool Retry(const std::shared_ptr<DownloadRequest>& request);
     bool RetryCore(const std::shared_ptr<DownloadRequest>& request);

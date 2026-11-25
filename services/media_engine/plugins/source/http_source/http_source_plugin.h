@@ -51,7 +51,7 @@ public:
     Status Read(int32_t streamId, std::shared_ptr<Buffer>& buffer, uint64_t offset, size_t expectedLen) override;
     Status GetSize(uint64_t& size) override;
     Seekable GetSeekable() override;
-    Status SeekTo(uint64_t offset) override;
+    Status SeekTo(uint64_t offset, bool isManualSeek = false) override;
     Status SeekToTime(int64_t seekTime, SeekMode mode) override;
     Status MediaSeekTimeByStreamId(int64_t seekTime, SeekMode mode, int32_t streamId) override;
     Status GetDuration(int64_t& duration) override;
@@ -134,6 +134,9 @@ private:
     std::atomic<SourceState> sourceState_ {SourceState::IDLE};
     std::atomic<Status> routeStatus_ {Status::ERROR_UNKNOWN};
     std::shared_ptr<MediaDownloader> downloader_;
+    // Downloader transferred from the sniffer after successful classification, pending injection
+    // into the MediaDownloader created by CreateDownloader. Holds a live RCP session.
+    std::shared_ptr<Downloader> pendingSnifferDownloader_;
     mutable std::shared_mutex downloaderMutex_ {};
     bool delayReady_ {true};
     std::atomic<bool> sourceClosed_ {false};
