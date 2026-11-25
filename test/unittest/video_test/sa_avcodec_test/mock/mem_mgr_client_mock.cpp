@@ -95,5 +95,21 @@ int32_t MockNotifyProcessStatusForFuncPtr(int32_t pid, int32_t type, int32_t sta
     }
     return 0;
 }
+
+bool ProcessPriorityList::Marshalling(Parcel &parcel) const
+{
+    (void)parcel;
+    return true;
+}
+
+const std::vector<ProcessPriority>& ProcessPriorityList::GetList()
+{
+    return list_;
+}
+
+void ProcessPriorityList::AddProcessInfo(ProcessPriority &processInfo)
+{
+    list_.emplace_back(processInfo);
+}
 } // namespace Memory
 } // namespace OHOS

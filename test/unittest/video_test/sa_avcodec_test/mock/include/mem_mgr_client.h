@@ -20,6 +20,7 @@
 #include <memory>
 #include <vector>
 #include <refbase.h>
+#include "parcel.h"
 #include "avcodec_errors.h"
 #include "hilog/log.h"
 #include "av_codec_service_ipc_interface_code.h"
@@ -45,15 +46,13 @@ struct ProcessPriority {
     int32_t prio = 0;
 };
 
-class ProcessPriorityList {
+class ProcessPriorityList : public Parcelable {
 public:
     ProcessPriorityList() = default;
-    ~ProcessPriorityList() = default;
-
-    const std::vector<ProcessPriority> &GetList() const { return list_; }
-    std::vector<ProcessPriority> &GetList() { return list_; }
-    void AddProcessInfo(pid_t pid, int32_t prio) { list_.push_back({ pid, prio }); }
-
+    ~ProcessPriorityList() override = default;
+    bool Marshalling(Parcel &parcel) const override;
+    const std::vector<ProcessPriority>& GetList();
+    void AddProcessInfo(ProcessPriority &processInfo);
 private:
     std::vector<ProcessPriority> list_;
 };

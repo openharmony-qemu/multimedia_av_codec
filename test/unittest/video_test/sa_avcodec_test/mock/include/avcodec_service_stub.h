@@ -50,11 +50,7 @@ public:
     virtual int32_t VideoCallNotifyPiPState(const std::string &bundleName, const bool isFloatingWindow) = 0;
     virtual int32_t NotifyCamRegister(const bool camRegisterFlag) = 0;
     virtual int32_t Init(const sptr<IRemoteObject> &listener) = 0;
-    virtual int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances)
-    {
-        (void)instances;
-        return AVCS_ERR_OK;
-    }
+    virtual int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances) = 0;
     DECLARE_INTERFACE_DESCRIPTOR(u"IStandardAVCodecServiceInterface");
 };
 
@@ -78,6 +74,7 @@ public:
     MOCK_METHOD(int32_t, NotifyCamRegister, (const bool camRegisterFlag));
     MOCK_METHOD(int32_t, NotifyListenerByProcessName, (const std::string &bundleName, int32_t codecDecision));
     MOCK_METHOD(int32_t, Init, (const sptr<IRemoteObject> &listener));
+    MOCK_METHOD(int32_t, NotifyExternalHDecInstances, (const ExternalHDecInstances &instances));
 };
 
 class AVCodecServiceStub : public IRemoteStub<IStandardAVCodecService>, public NoCopyable {
@@ -98,6 +95,7 @@ public:
     int32_t NotifyCamRegister(const bool camRegisterFlag);
     int32_t NotifyListenerByProcessName(const std::string &bundleName, int32_t codecDecision);
     int32_t Init(const sptr<IRemoteObject> &listener);
+    int32_t NotifyExternalHDecInstances(const ExternalHDecInstances &instances);
     MOCK_METHOD(void, ReportStatisticsEvent, (StatisticsEventType type, Media::Meta &meta));
 };
 

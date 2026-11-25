@@ -16,6 +16,9 @@
 #ifndef VDEC_SYNC_SAMPLE_H
 #define VDEC_SYNC_SAMPLE_H
 #include "func_sample_decoder_base.h"
+#ifdef VIDEODEC_CAPI_UNIT_TEST
+#include "videodec_capi_mock.h"
+#endif
 
 namespace OHOS {
 namespace MediaAVCodec {
@@ -49,6 +52,10 @@ public:
     int32_t FreeOutputBuffer(uint32_t index);
     bool IsValid();
     int32_t SetVideoDecryptionConfig();
+    int32_t RegisterReclaimCallback(const std::function<void()> &callback);
+#ifdef VIDEODEC_CAPI_UNIT_TEST
+    OH_AVCodec *GetCodec() const;
+#endif
     void SetOutPath(const std::string &path);
     void SetSource(const std::string &path);
     void SetSourceType(bool isAvcStream);

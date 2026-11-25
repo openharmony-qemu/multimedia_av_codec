@@ -18,6 +18,7 @@
 
 #include <string>
 #include <map>
+#include <functional>
 #include "avbuffer_mock.h"
 #include "surfaceBuffer_mock.h"
 #include "avcodec_codec_name.h"
@@ -96,6 +97,7 @@ public:
     virtual int32_t FreeOutputBuffer(uint32_t index) = 0;
     virtual bool IsValid() = 0;
     virtual int32_t SetVideoDecryptionConfig() = 0;
+    virtual int32_t RegisterReclaimCallback(const std::function<void()> &callback) = 0;
 };
 
 class VideoEncMock : public NoCopyable {

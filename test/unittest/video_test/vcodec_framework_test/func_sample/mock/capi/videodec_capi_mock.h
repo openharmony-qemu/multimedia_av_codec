@@ -55,8 +55,11 @@ public:
     int32_t FreeOutputBuffer(uint32_t index) override;
     bool IsValid() override;
     int32_t SetVideoDecryptionConfig() override;
+    int32_t RegisterReclaimCallback(const std::function<void()> &callback) override;
+    OH_AVCodec *GetCodec() const { return codec_; }
 
 private:
+    static void OnReclaim(OH_AVCodec *codec, void *userData);
     static void OnError(OH_AVCodec *codec, int32_t errorCode, void *userData);
     static void OnStreamChanged(OH_AVCodec *codec, OH_AVFormat *format, void *userData);
     static void OnNeedInputData(OH_AVCodec *codec, uint32_t index, OH_AVMemory *data, void *userData);
@@ -78,6 +81,7 @@ private:
     static std::map<OH_AVCodec *, std::shared_ptr<AVCodecCallbackMock>> mockCbMap_;
     static std::map<OH_AVCodec *, std::shared_ptr<MediaCodecCallbackMock>> mockCbExtMap_;
     OH_AVCodec *codec_ = nullptr;
+    std::function<void()> reclaimCallback_;
 };
 } // namespace MediaAVCodec
 } // namespace OHOS

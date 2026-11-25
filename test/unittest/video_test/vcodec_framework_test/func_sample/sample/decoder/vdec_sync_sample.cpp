@@ -978,5 +978,23 @@ int32_t VideoDecSyncSample::SetVideoDecryptionConfig()
     }
     return videoDec_->SetVideoDecryptionConfig();
 }
+
+int32_t VideoDecSyncSample::RegisterReclaimCallback(const std::function<void()> &callback)
+{
+    if (videoDec_ == nullptr) {
+        return AV_ERR_UNKNOWN;
+    }
+    return videoDec_->RegisterReclaimCallback(callback);
+}
+
+#ifdef VIDEODEC_CAPI_UNIT_TEST
+OH_AVCodec *VideoDecSyncSample::GetCodec() const
+{
+    if (videoDec_ == nullptr) {
+        return nullptr;
+    }
+    return static_cast<VideoDecCapiMock *>(videoDec_.get())->GetCodec();
+}
+#endif
 } // namespace MediaAVCodec
 } // namespace OHOS
