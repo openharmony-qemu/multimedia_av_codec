@@ -1505,7 +1505,7 @@ HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_004, TestSize.Level1)
 
 /**
  * @tc.name: AVCaps_FeatureProperties_ROI_001
- * @tc.desc: AVCaps query VIDEO_ENCODER_ROI feature and max ROI count on hardware encoder
+ * @tc.desc: AVCaps query VIDEO_ENCODER_ROI feature and max ROI count on H.264 hardware encoder
  * @tc.type: FUNC
  * @tc.require:
  */
@@ -1536,6 +1536,99 @@ HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_002, TestSize.Level1)
     EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_ROI), false);
     OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
     EXPECT_EQ(property, nullptr);
+}
+
+/**
+ * @tc.name: AVCaps_FeatureProperties_ROI_003
+ * @tc.desc: AVCaps query VIDEO_ENCODER_ROI feature and max ROI count on H.265 hardware encoder
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_003, TestSize.Level1)
+{
+    OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, true, HARDWARE);
+    EXPECT_NE(cap, nullptr);
+    EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_ROI), true);
+    OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
+    EXPECT_NE(property, nullptr);
+    int32_t maxRoiCount = 0;
+    EXPECT_EQ(OH_AVFormat_GetIntValue(property, OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT,
+        &maxRoiCount), true);
+    EXPECT_EQ(maxRoiCount, 6);
+    OH_AVFormat_Destroy(property);
+}
+
+/**
+ * @tc.name: AVCaps_FeatureProperties_ROI_004
+ * @tc.desc: AVCaps query VIDEO_ENCODER_ROI unsupported on decoders and software encoders
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_004, TestSize.Level1)
+{
+    auto queryAndExpectUnsupported = [](const char *mime, bool isEncoder, OH_AVCodecCategory category,
+                                        const char *desc) {
+        OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(mime, isEncoder, category);
+        if (cap == nullptr) {
+            cout << desc << " not available." << endl;
+            return;
+        }
+        EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_ROI), false)
+            << desc << " should not support VIDEO_ENCODER_ROI.";
+        OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
+        EXPECT_EQ(property, nullptr) << desc << " should not have ROI properties.";
+        if (property != nullptr) {
+            OH_AVFormat_Destroy(property);
+        }
+    };
+
+    /* ROI is an encoder-only feature; decoders never expose it. */
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_AVC, false, HARDWARE, "H.264 hardware decoder");
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, false, HARDWARE, "H.265 hardware decoder");
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_VVC, false, HARDWARE, "H.266 hardware decoder");
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_VP9, false, HARDWARE, "VP9 hardware decoder");
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_AV1, false, HARDWARE, "AV1 hardware decoder");
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_AVC, false, SOFTWARE, "H.264 software decoder");
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, false, SOFTWARE, "H.265 software decoder");
+    /* fcodec (software encoder path) does not register ROI. */
+    queryAndExpectUnsupported(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, true, SOFTWARE, "H.265 software encoder");
+}
+
+/**
+ * @tc.name: AVCaps_FeatureProperties_ROI_005
+ * @tc.desc: AVCaps query VIDEO_ENCODER_ROI on H.266 encoder. The framework declares ROI for
+ *           every hardware video encoder because HDI does not report an ROI feature, so a
+ *           hardware H.266 encoder reports ROI supported with max count 6 (declared, not
+ *           verified against the vendor OMX_IndexParamRoi implementation). On devices without
+ *           a hardware H.266 encoder the capability does not exist and the query returns nullptr.
+ * @tc.type: FUNC
+ * @tc.require:
+ */
+HWTEST_F(CapsUnitTest, AVCaps_FeatureProperties_ROI_005, TestSize.Level1)
+{
+    OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_VVC, true, HARDWARE);
+    if (cap == nullptr) {
+        cout << "H.266 hardware encoder not available: ROI query returns nullptr." << endl;
+    } else {
+        cout << "H.266 hardware encoder " << OH_AVCapability_GetName(cap)
+             << " found: framework declares ROI for all hardware video encoders." << endl;
+        EXPECT_EQ(OH_AVCapability_IsFeatureSupported(cap, VIDEO_ENCODER_ROI), true);
+        OH_AVFormat *property = OH_AVCapability_GetFeatureProperties(cap, VIDEO_ENCODER_ROI);
+        EXPECT_NE(property, nullptr);
+        int32_t maxRoiCount = 0;
+        EXPECT_EQ(OH_AVFormat_GetIntValue(property, OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT,
+            &maxRoiCount), true);
+        EXPECT_EQ(maxRoiCount, 6);
+        OH_AVFormat_Destroy(property);
+    }
+
+    OH_AVCapability *swCap = OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_VVC, true, SOFTWARE);
+    if (swCap == nullptr) {
+        cout << "H.266 software encoder not available." << endl;
+    } else {
+        EXPECT_EQ(OH_AVCapability_IsFeatureSupported(swCap, VIDEO_ENCODER_ROI), false);
+        EXPECT_EQ(OH_AVCapability_GetFeatureProperties(swCap, VIDEO_ENCODER_ROI), nullptr);
+    }
 }
 
 /**
