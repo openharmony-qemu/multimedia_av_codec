@@ -45,13 +45,22 @@ void DestroyH264StreamParser(StreamParser* avcParser)
 
 MultiStreamParserManager::~MultiStreamParserManager()
 {
-    for (auto &streamInfo : streamMap_) {
-        VideoStreamType videoStreamType = (streamInfo.second).type;
-        StreamParser* streamParser = (streamInfo.second).parser;
-        if (streamParser && destroyFuncMap_.count(videoStreamType) > 0) {
-            destroyFuncMap_[videoStreamType](streamParser);
-            (streamInfo.second).parser = nullptr;
+    std::vector<std::pair<StreamParser*, DestroyFunc>> parsersToDestroy;
+    {
+        // Create() inserts into the process wide destroyFuncMap_ under mtx_, so the destructor copies
+        // what it needs under the same lock and runs the destroy callbacks after releasing it.
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (auto &streamInfo : streamMap_) {
+            StreamParser* streamParser = (streamInfo.second).parser;
+            auto destroyIt = destroyFuncMap_.find((streamInfo.second).type);
+            if (streamParser != nullptr && destroyIt != destroyFuncMap_.end()) {
+                parsersToDestroy.emplace_back(streamParser, destroyIt->second);
+                (streamInfo.second).parser = nullptr;
+            }
         }
+    }
+    for (auto &parser : parsersToDestroy) {
+        parser.second(parser.first);
     }
 }
 

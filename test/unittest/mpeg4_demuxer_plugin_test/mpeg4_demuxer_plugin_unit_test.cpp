@@ -5785,7 +5785,11 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToStart_ResetEosStat
     plugin.readToEnd_ = true;
     plugin.readLoopStatus_.store(Status::END_OF_STREAM, std::memory_order_release);
 
-    ASSERT_EQ(plugin.SeekToStartInternal(), Status::OK);
+    {
+        // SeekToStartInternal requires the caller's exclusive lock; SeekToStart is the locking entry.
+        std::lock_guard<std::shared_mutex> lock(plugin.sharedMutex_);
+        ASSERT_EQ(plugin.SeekToStartInternal(), Status::OK);
+    }
     EXPECT_FALSE(plugin.readToEnd_);
     EXPECT_EQ(plugin.readLoopStatus_.load(std::memory_order_acquire), Status::OK);
 }
@@ -12482,6 +12486,484 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_RealSeekTimeTrackIndexOu
     // Pre-fix code indexes tracks[0] of the empty track metadata table here.
     int64_t realSeekTime = 0;
     EXPECT_EQ(plugin->CalculateRealSeekTime(track, 0, realSeekTime), Status::ERROR_INVALID_DATA);
+}
+
+namespace {
+
+void PutBigEndianU32(std::vector<uint8_t>& data, size_t offset, uint32_t value)
+{
+    data[offset] = static_cast<uint8_t>(value >> 24);
+    data[offset + 1] = static_cast<uint8_t>(value >> 16);
+    data[offset + 2] = static_cast<uint8_t>(value >> 8);
+    data[offset + 3] = static_cast<uint8_t>(value);
+}
+
+std::vector<uint8_t> BuildPsshBox()
+{
+    std::vector<uint8_t> box(8, 0);
+    box.insert(box.end(), {0, 0, 0, 0});
+    box.insert(box.end(), 16, 0xAB);
+    box.insert(box.end(), {0, 0, 0, 0});
+    return box;
+}
+
+std::shared_ptr<ShortReadDataSource> AttachParserSource(Plugins::MPEG4::MPEG4AtomParser& parser,
+    const std::vector<uint8_t>& data)
+{
+    auto source = std::make_shared<ShortReadDataSource>(data, std::max<size_t>(data.size(), 1));
+    auto reader = std::make_shared<DemuxerDataReader>();
+    if (reader->SetDataReader(source) != Status::OK) {
+        return nullptr;
+    }
+    parser.dataReader_ = reader;
+    parser.dataSource_ = source;
+    return source;
+}
+
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParseTruncatedPsshSkipsBox_001
+ * @tc.desc: Verify a pssh clamped by a truncated moov is skipped instead of allocating its declared size
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseTruncatedPsshSkipsBox_001, TestSize.Level1)
+{
+    std::vector<uint8_t> box = BuildPsshBox();
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_EQ(parser.InitCurrentTrackForTrak(), Status::OK);
+    parser.dataReader_ = CreateReaderForBytes(box);
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("pssh");
+    atom.size = 4096;
+    atom.effectiveSize = box.size();
+    atom.dataSize = box.size() - 8;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.offset = 0;
+    ctx.dataOffset = 8;
+
+    EXPECT_EQ(parser.ParsePssh(atom, 0, &ctx), Status::OK);
+    EXPECT_TRUE(parser.psshList_.empty());
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(atom.effectiveSize));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_BuildPsshInfoSizeLimit_001
+ * @tc.desc: Verify a complete pssh box is kept and BuildPsshInfo rejects a box above the allocation limit
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_BuildPsshInfoSizeLimit_001, TestSize.Level1)
+{
+    std::vector<uint8_t> box = BuildPsshBox();
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_EQ(parser.InitCurrentTrackForTrak(), Status::OK);
+    parser.dataReader_ = CreateReaderForBytes(box);
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("pssh");
+    atom.size = box.size();
+    atom.effectiveSize = atom.size;
+    atom.dataSize = box.size() - 8;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.offset = 0;
+    ctx.dataOffset = 8;
+    ASSERT_EQ(parser.ParsePssh(atom, 0, &ctx), Status::OK);
+    ASSERT_EQ(parser.psshList_.size(), 1U);
+    EXPECT_EQ(parser.psshList_[0].psshLen, static_cast<uint32_t>(atom.size));
+
+    uint8_t uuid[16] = {0};
+    constexpr uint32_t overLimitSize = 100 * 1024 * 1024 + 1;
+    EXPECT_EQ(parser.BuildPsshInfo(0, uuid, overLimitSize), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(parser.psshList_.size(), 1U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParseTkhdVersionSize_001
+ * @tc.desc: Verify tkhd reads exactly the length of its version instead of crossing into the next atom
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseTkhdVersionSize_001, TestSize.Level1)
+{
+    constexpr uint32_t width = 1920;
+    constexpr uint32_t height = 1080;
+    auto buildTkhd = [](uint8_t version, size_t size) {
+        std::vector<uint8_t> data(size, 0);
+        data[0] = version;
+        size_t trackIdOffset = version == 1 ? 20 : 12;
+        PutBigEndianU32(data, trackIdOffset, 1);
+        size_t matrixOffset = version == 1 ? 52 : 40;
+        PutBigEndianU32(data, matrixOffset, 0x00010000);
+        PutBigEndianU32(data, matrixOffset + 16, 0x00010000);
+        PutBigEndianU32(data, matrixOffset + 32, 0x40000000);
+        return data;
+    };
+    auto runTkhd = [](std::vector<uint8_t> data, uint64_t dataSize, Status& result, uint32_t& readWidth) {
+        Plugins::MPEG4::MPEG4AtomParser parser;
+        result = parser.InitCurrentTrackForTrak();
+        if (result != Status::OK) {
+            return;
+        }
+        parser.dataReader_ = CreateReaderForBytes(data);
+        Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+        atom.type = Plugins::MPEG4::FourccType("tkhd");
+        atom.size = dataSize + 8;
+        atom.effectiveSize = atom.size;
+        atom.dataSize = dataSize;
+        Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+        ctx.dataOffset = 0;
+        result = parser.ParseTkhd(atom, 0, &ctx);
+        readWidth = parser.lastTrack_ != nullptr ? parser.lastTrack_->tkhdWidth : 0;
+    };
+
+    Status result = Status::ERROR_INVALID_DATA;
+    uint32_t readWidth = 0;
+    auto v0Data = buildTkhd(0, 84);
+    PutBigEndianU32(v0Data, 76, width << 16);
+    PutBigEndianU32(v0Data, 80, height << 16);
+    runTkhd(v0Data, 84, result, readWidth);
+    EXPECT_EQ(result, Status::OK);
+    EXPECT_EQ(readWidth, width);
+
+    auto v1Data = buildTkhd(1, 96);
+    PutBigEndianU32(v1Data, 88, width << 16);
+    PutBigEndianU32(v1Data, 92, height << 16);
+    runTkhd(v1Data, 96, result, readWidth);
+    EXPECT_EQ(result, Status::OK);
+    EXPECT_EQ(readWidth, width);
+
+    // A v1 box declaring the v0 length must be rejected, not read from the following atom.
+    runTkhd(v1Data, 84, result, readWidth);
+    EXPECT_EQ(result, Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FindNextMoofBounds_001
+ * @tc.desc: Verify the moof search rejects an atom beyond the source and still walks headers to moof
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FindNextMoofBounds_001, TestSize.Level1)
+{
+    std::vector<uint8_t> beyondSource(16, 0);
+    PutBigEndianU32(beyondSource, 0, 0x00100000);
+    PutBigEndianU32(beyondSource, 4, static_cast<uint32_t>(Plugins::MPEG4::FourccType("free")));
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(AttachParserSource(parser, beyondSource), nullptr);
+    int64_t headerOffset = 0;
+    uint32_t atomSize = 0;
+    EXPECT_EQ(parser.FindNextMoof(headerOffset, atomSize), Status::ERROR_INVALID_DATA);
+
+    std::vector<uint8_t> withMoof(32, 0);
+    PutBigEndianU32(withMoof, 0, 16);
+    PutBigEndianU32(withMoof, 4, static_cast<uint32_t>(Plugins::MPEG4::FourccType("free")));
+    PutBigEndianU32(withMoof, 16, 16);
+    PutBigEndianU32(withMoof, 20, static_cast<uint32_t>(Plugins::MPEG4::FourccType("moof")));
+    Plugins::MPEG4::MPEG4AtomParser moofParser;
+    ASSERT_NE(AttachParserSource(moofParser, withMoof), nullptr);
+    headerOffset = 0;
+    atomSize = 0;
+    EXPECT_EQ(moofParser.FindNextMoof(headerOffset, atomSize), Status::OK);
+    EXPECT_EQ(headerOffset, 16);
+    EXPECT_EQ(atomSize, 16U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FragmentScanNoZeroAdvance_001
+ * @tc.desc: Verify the unseekable mdat scan stops on a zero size atom and rejects a size below the header
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FragmentScanNoZeroAdvance_001, TestSize.Level1)
+{
+    auto runScan = [](const std::vector<uint8_t>& data, Status& result, int64_t& nextAtomOffset) {
+        Plugins::MPEG4::MPEG4AtomParser parser;
+        if (AttachParserSource(parser, data) == nullptr) {
+            return false;
+        }
+        parser.seekable_ = Plugins::Seekable::UNSEEKABLE;
+        Plugins::MPEG4::MPEG4AtomParser::FragmentEntry frag;
+        frag.moofOffset = 0;
+        parser.fragmentEntry_ = {frag};
+        int64_t currentOffset = 0;
+        result = parser.UpdateFragmentEntryAndOffset(true, 0, frag, 0, currentOffset);
+        nextAtomOffset = parser.fragmentEntry_[0].nextAtomOffset;
+        return true;
+    };
+
+    // size 0 declares an atom running to the end of the stream: nothing follows it.
+    std::vector<uint8_t> zeroSize(16, 0);
+    PutBigEndianU32(zeroSize, 4, static_cast<uint32_t>(Plugins::MPEG4::FourccType("free")));
+    Status result = Status::ERROR_INVALID_DATA;
+    int64_t nextAtomOffset = -1;
+    ASSERT_TRUE(runScan(zeroSize, result, nextAtomOffset));
+    EXPECT_EQ(result, Status::OK);
+    EXPECT_EQ(nextAtomOffset, 0);
+
+    // size 4 is below the header size, so the scan must fail instead of advancing by 4.
+    std::vector<uint8_t> shortBox(16, 0);
+    PutBigEndianU32(shortBox, 0, 4);
+    PutBigEndianU32(shortBox, 4, 8);
+    PutBigEndianU32(shortBox, 8, static_cast<uint32_t>(Plugins::MPEG4::FourccType("mdat")));
+    ASSERT_TRUE(runScan(shortBox, result, nextAtomOffset));
+    EXPECT_EQ(result, Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MoofUnknownAtomAdvances_001
+ * @tc.desc: Verify an unknown moof box is skipped by its declared size so the moof loop converges
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MoofUnknownAtomAdvances_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("zzzz");
+    atom.size = 16;
+    atom.headerSize = 8;
+    atom.dataSize = 8;
+    Plugins::MPEG4::MPEG4AtomParser::FragmentEntry frag;
+    int64_t currentOffset = 100;
+    Status ret = Status::OK;
+    EXPECT_TRUE(parser.UpdataMoofInfo(atom, ret, currentOffset, frag, -1));
+    EXPECT_EQ(currentOffset, 116);
+    EXPECT_EQ(ret, Status::OK);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParseSencSampleCountBound_001
+ * @tc.desc: Verify senc validates the declared sample count before materialising per-sample entries
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParseSencSampleCountBound_001, TestSize.Level1)
+{
+    auto runSenc = [](uint32_t sampleCount, uint32_t ivSize, uint8_t flags, uint32_t dataSize,
+        Status& result, size_t& entryCount) {
+        std::vector<uint8_t> data(dataSize, 0);
+        data[3] = flags;
+        PutBigEndianU32(data, 4, sampleCount);
+        std::fill(data.begin() + 8, data.end(), 0x11);
+        Plugins::MPEG4::MPEG4AtomParser parser;
+        result = parser.InitCurrentTrackForTrak();
+        if (result != Status::OK) {
+            return;
+        }
+        parser.dataReader_ = CreateReaderForBytes(data);
+        parser.lastTrack_->drmInfo.perSampleIvSize = ivSize;
+        Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+        atom.type = Plugins::MPEG4::FourccType("senc");
+        atom.dataSize = dataSize;
+        atom.size = dataSize + 8;
+        Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+        ctx.dataOffset = 0;
+        result = parser.ParseSenc(atom, 0, &ctx);
+        entryCount = parser.lastTrack_->drmInfo.sampleEncryptionEntries.size();
+    };
+
+    Status result = Status::ERROR_INVALID_DATA;
+    size_t entryCount = 0;
+    runSenc(2, 8, 0, 24, result, entryCount);
+    EXPECT_EQ(result, Status::OK);
+    EXPECT_EQ(entryCount, 2U);
+
+    // Three entries do not fit the payload, and the vector must stay untouched on rejection.
+    runSenc(3, 8, 0, 24, result, entryCount);
+    EXPECT_EQ(result, Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(entryCount, 0U);
+
+    runSenc(0xFFFFFFFF, 8, 0, 24, result, entryCount);
+    EXPECT_EQ(result, Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(entryCount, 0U);
+
+    // Without any per-entry payload the declared count would only allocate empty entries.
+    runSenc(2, 0, 0, 8, result, entryCount);
+    EXPECT_EQ(result, Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(entryCount, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SaizSampleCountBound_001
+ * @tc.desc: Verify a forged saiz sample count is rejected before it is stored for the allocation site
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SaizSampleCountBound_001, TestSize.Level1)
+{
+    std::vector<uint8_t> data = {8, 0xFF, 0xFF, 0xFF, 0xFF};
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_EQ(parser.InitCurrentTrackForTrak(), Status::OK);
+    parser.dataReader_ = CreateReaderForBytes(data);
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("saiz");
+    atom.dataSize = data.size();
+    atom.dataOffset = 0;
+    atom.size = data.size() + 8;
+    EXPECT_EQ(parser.ParseSaizBody(0, atom), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(parser.lastTrack_->drmInfo.auxiliaryInfoSampleCount, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AuxiliaryInfoEntryBudget_001
+ * @tc.desc: Verify auxiliary info materialisation rejects a forged count and keeps a valid fragment working
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AuxiliaryInfoEntryBudget_001, TestSize.Level1)
+{
+    auto runAux = [](uint32_t sampleCount, Status& result, size_t& entryCount) {
+        Plugins::MPEG4::MPEG4AtomParser parser;
+        result = parser.InitCurrentTrackForTrak();
+        if (result != Status::OK) {
+            return;
+        }
+        parser.dataReader_ = CreateReaderForBytes(std::vector<uint8_t>(16, 0));
+        auto track = parser.lastTrack_;
+        track->drmInfo.auxiliaryOffsetsCount = 1;
+        track->drmInfo.auxiliaryOffsets = {0};
+        track->drmInfo.auxiliaryInfoSampleCount = sampleCount;
+        track->drmInfo.auxiliaryInfoDefaultSize = 8;
+        track->drmInfo.perSampleIvSize = 0;
+        result = parser.ParseAuxiliaryInfo(track);
+        entryCount = track->drmInfo.sampleEncryptionEntries.size();
+    };
+
+    Status result = Status::OK;
+    size_t entryCount = 1;
+    runAux(0xFFFFFFFF, result, entryCount);
+    EXPECT_EQ(result, Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(entryCount, 0U);
+
+    runAux(2, result, entryCount);
+    EXPECT_EQ(result, Status::OK);
+    EXPECT_EQ(entryCount, 2U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CacheQuerySelectionLocked_001
+ * @tc.desc: Verify cache size and frame count queries read the selection safely and reject unknown tracks
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CacheQuerySelectionLocked_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ASSERT_NE(PrepareMpegAudioTestTrack(plugin, {MPEG_AUDIO_TEST_FRAME_SIZE}), nullptr);
+
+    uint32_t cacheSize = 0;
+    EXPECT_EQ(plugin.GetCurrentCacheSize(MPEG_AUDIO_TEST_TRACK_ID, cacheSize), Status::OK);
+    uint32_t frameCount = 0;
+    EXPECT_EQ(plugin.GetCurrentCacheFrameCount(MPEG_AUDIO_TEST_TRACK_ID, frameCount), Status::OK);
+
+    constexpr uint32_t unselectedTrackId = MPEG_AUDIO_TEST_TRACK_ID + 7;
+    EXPECT_EQ(plugin.GetCurrentCacheSize(unselectedTrackId, cacheSize), Status::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(plugin.GetCurrentCacheFrameCount(unselectedTrackId, frameCount),
+        Status::ERROR_INVALID_PARAMETER);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekToStartLockScope_001
+ * @tc.desc: Verify SeekToStart builds the dense index inside its exclusive scope without dead locking
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToStartLockScope_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ASSERT_NE(PrepareMpegAudioTestTrack(plugin, {MPEG_AUDIO_TEST_FRAME_SIZE}), nullptr);
+    plugin.readToEnd_ = true;
+    plugin.readLoopStatus_.store(Status::END_OF_STREAM, std::memory_order_release);
+
+    {
+        // SeekToStartInternal requires the caller's exclusive lock; SeekToStart is the locking entry.
+        std::lock_guard<std::shared_mutex> lock(plugin.sharedMutex_);
+        EXPECT_EQ(plugin.SeekToStartInternal(), Status::OK);
+    }
+    EXPECT_FALSE(plugin.readToEnd_);
+    EXPECT_EQ(plugin.readLoopStatus_.load(std::memory_order_acquire), Status::OK);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekToStartDenseScope_001
+ * @tc.desc: Verify SeekToStart builds the dense index inside its exclusive scope for a parsed resource
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToStartDenseScope_001, TestSize.Level1)
+{
+    // The instance is created here instead of through PluginManagerV2, so this runs the plugin code
+    // built from this tree rather than the prebuilt plugin library shipped on the device.
+    auto plugin = std::make_shared<Plugins::MPEG4::MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    ASSERT_NE(plugin, nullptr);
+    int pluginFd = -1;
+    MediaInfo mediaInfo;
+    InitPlugin(TEST_MP4_PATH_H264_B, plugin, pluginFd, mediaInfo);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    ASSERT_FALSE(selectedTrackIds.empty());
+    plugin->readToEnd_ = true;
+
+    EXPECT_EQ(plugin->SeekToStart(), Status::OK);
+    EXPECT_FALSE(plugin->readToEnd_);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekToStartFallbackNoDeadlock_001
+ * @tc.desc: Verify SeekToStart releases its exclusive scope before falling back to SeekTo
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToStartFallbackNoDeadlock_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    // An uninitialized plugin makes the internal reset fail, so the fallback runs; SeekTo takes
+    // sharedMutex_ itself and must not be entered while SeekToStart still holds it.
+    EXPECT_NE(plugin.SeekToStart(), Status::OK);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CachePressureCallbackOutsideLock_001
+ * @tc.desc: Verify the cache pressure callback may call back into the plugin without self dead locking
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CachePressureCallbackOutsideLock_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ASSERT_NE(PrepareMpegAudioTestTrack(plugin, {MPEG_AUDIO_TEST_FRAME_SIZE}), nullptr);
+
+    std::atomic<int32_t> callbackCount {0};
+    std::atomic<int32_t> reentryStatus {static_cast<int32_t>(Status::ERROR_UNKNOWN)};
+    ASSERT_EQ(plugin.SetCachePressureCallback(
+        [&plugin, &callbackCount, &reentryStatus](uint32_t callbackTrackId, uint32_t cachedBytes) {
+            (void)cachedBytes;
+            ++callbackCount;
+            // Clearing the limit takes the plugin lock again; it must not be held across the callback.
+            reentryStatus.store(static_cast<int32_t>(plugin.SetTrackCacheLimit(callbackTrackId, 0)));
+        }), Status::OK);
+    ASSERT_EQ(plugin.SetTrackCacheLimit(MPEG_AUDIO_TEST_TRACK_ID, 1, 1), Status::OK);
+
+    plugin.MaybeNotifyCachePressure(MPEG_AUDIO_TEST_TRACK_ID, 1024);
+    EXPECT_GT(callbackCount.load(), 0);
+    EXPECT_EQ(reentryStatus.load(), static_cast<int32_t>(Status::OK));
+
+    // The callback already removed the limit, so a second sample must not notify again.
+    const int32_t notifiedCount = callbackCount.load();
+    plugin.MaybeNotifyCachePressure(MPEG_AUDIO_TEST_TRACK_ID, 1024);
+    EXPECT_EQ(callbackCount.load(), notifiedCount);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_PrefetchTimeoutScopeRestore_001
+ * @tc.desc: Verify the scoped prefetch restores the configured timeout and never revives a stale start time
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_PrefetchTimeoutScopeRestore_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    auto track = PrepareMpegAudioTestTrack(plugin, {MPEG_AUDIO_TEST_FRAME_SIZE});
+    ASSERT_NE(track, nullptr);
+    plugin.readTimeoutMs_.store(-1, std::memory_order_release);
+    // A start time left behind by an earlier failed read must not survive the scoped prefetch.
+    plugin.readStartTimeMs_.store(1234, std::memory_order_release);
+
+    (void)plugin.PrefetchSeekSampleWithTimeout(track, 0, plugin.NowMs(), 100);
+    EXPECT_EQ(plugin.readTimeoutMs_.load(std::memory_order_acquire), -1);
+    EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), 0);
+
+    // timeoutMs 0 means no timeout, so the scoped transaction is not entered at all.
+    plugin.readStartTimeMs_.store(4321, std::memory_order_release);
+    (void)plugin.PrefetchSeekSampleWithTimeout(track, 0, plugin.NowMs(), 0);
+    EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), 4321);
 }
 
 } // namespace OHOS

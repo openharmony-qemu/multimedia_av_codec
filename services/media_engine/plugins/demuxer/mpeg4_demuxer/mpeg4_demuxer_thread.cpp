@@ -153,7 +153,8 @@ Status MPEG4DemuxerPlugin::SeekToFrameByDts(int32_t trackId, int64_t seekTime,
 
 Status MPEG4DemuxerPlugin::SeekToStartInternal()
 {
-    std::lock_guard<std::shared_mutex> lock(sharedMutex_);
+    // Caller must hold sharedMutex_ exclusively; SeekToStart does, so the reader stays joined for the
+    // whole reset instead of racing the track state changes below.
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
     FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
 
@@ -226,6 +227,33 @@ Status MPEG4DemuxerPlugin::SyncSelectedTracksByDts(int32_t baseTrackId, int64_t 
     return Status::OK;
 }
 
+namespace {
+class ReadTimeoutScope {
+public:
+    ReadTimeoutScope(std::atomic<int64_t>& timeoutMs, std::atomic<int64_t>& startTimeMs, int64_t scopedTimeoutMs)
+        : timeoutMs_(timeoutMs), startTimeMs_(startTimeMs),
+          savedTimeoutMs_(timeoutMs.load(std::memory_order_acquire))
+    {
+        timeoutMs_.store(scopedTimeoutMs, std::memory_order_release);
+        startTimeMs_.store(0, std::memory_order_release);
+    }
+
+    ~ReadTimeoutScope()
+    {
+        timeoutMs_.store(savedTimeoutMs_, std::memory_order_release);
+        startTimeMs_.store(0, std::memory_order_release);
+    }
+
+    ReadTimeoutScope(const ReadTimeoutScope&) = delete;
+    ReadTimeoutScope& operator=(const ReadTimeoutScope&) = delete;
+
+private:
+    std::atomic<int64_t>& timeoutMs_;
+    std::atomic<int64_t>& startTimeMs_;
+    int64_t savedTimeoutMs_;
+};
+} // namespace
+
 Status MPEG4DemuxerPlugin::PrefetchSeekSampleWithTimeout(
     const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t sampleIndex, int64_t startMs, uint32_t timeoutMs)
 {
@@ -236,14 +264,12 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSampleWithTimeout(
     if (elapsedMs >= static_cast<int64_t>(timeoutMs)) {
         return Status::ERROR_WAIT_TIMEOUT;
     }
-    int64_t savedTimeoutMs = readTimeoutMs_.load(std::memory_order_acquire);
-    int64_t savedStartTimeMs = readStartTimeMs_.load(std::memory_order_acquire);
-    readTimeoutMs_.store(static_cast<int64_t>(timeoutMs) - elapsedMs, std::memory_order_release);
-    readStartTimeMs_.store(0, std::memory_order_release);
-    Status ret = PrefetchSeekSample(track, sampleIndex);
-    readTimeoutMs_.store(savedTimeoutMs, std::memory_order_release);
-    readStartTimeMs_.store(savedStartTimeMs, std::memory_order_release);
-    return ret;
+    // The scoped timeout is a transaction over two atomics: the guard restores the configured value
+    // on every return path and never restores the previous start time, because an expired window
+    // left by an earlier read would make the next ERROR_AGAIN time out immediately.
+    ReadTimeoutScope timeoutScope(readTimeoutMs_, readStartTimeMs_,
+        static_cast<int64_t>(timeoutMs) - elapsedMs);
+    return PrefetchSeekSample(track, sampleIndex);
 }
 
 Status MPEG4DemuxerPlugin::PrefetchSeekSample(
@@ -543,26 +569,34 @@ int64_t MPEG4DemuxerPlugin::NowMs() const
 
 void MPEG4DemuxerPlugin::MaybeNotifyCachePressure(uint32_t trackId, uint32_t cacheBytes)
 {
-    std::lock_guard<std::mutex> lock(cachePressureMutex_);
-    if (!cachePressureCb_) {
-        return;
+    CachePressureCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(cachePressureMutex_);
+        if (!cachePressureCb_) {
+            return;
+        }
+        auto limitIt = trackCacheLimitMap_.find(trackId);
+        if (limitIt == trackCacheLimitMap_.end() || limitIt->second == 0 || cacheBytes < limitIt->second) {
+            return;
+        }
+        uint32_t windowMs = DEFAULT_CACHE_PRESSURE_WINDOW_MS;
+        auto windowIt = trackThrottleWindowMs_.find(trackId);
+        if (windowIt != trackThrottleWindowMs_.end() && windowIt->second > 0) {
+            windowMs = windowIt->second;
+        }
+        int64_t now = NowMs();
+        auto lastIt = trackLastNotifyMs_.find(trackId);
+        if (lastIt != trackLastNotifyMs_.end() && now - lastIt->second < static_cast<int64_t>(windowMs)) {
+            return;
+        }
+        // The timestamp must be stamped under the lock, otherwise a second read thread would notify
+        // the same track again for the same window.
+        trackLastNotifyMs_[trackId] = now;
+        callback = cachePressureCb_;
     }
-    auto limitIt = trackCacheLimitMap_.find(trackId);
-    if (limitIt == trackCacheLimitMap_.end() || limitIt->second == 0 || cacheBytes < limitIt->second) {
-        return;
-    }
-    uint32_t windowMs = DEFAULT_CACHE_PRESSURE_WINDOW_MS;
-    auto windowIt = trackThrottleWindowMs_.find(trackId);
-    if (windowIt != trackThrottleWindowMs_.end() && windowIt->second > 0) {
-        windowMs = windowIt->second;
-    }
-    int64_t now = NowMs();
-    auto lastIt = trackLastNotifyMs_.find(trackId);
-    if (lastIt != trackLastNotifyMs_.end() && now - lastIt->second < static_cast<int64_t>(windowMs)) {
-        return;
-    }
-    trackLastNotifyMs_[trackId] = now;
-    cachePressureCb_(trackId, cacheBytes);
+    // The callback runs on the read thread and executes plugin code, so it is invoked outside the
+    // lock; cancelling a callback does not recall a notification already handed out here.
+    callback(trackId, cacheBytes);
 }
 
 Status MPEG4DemuxerPlugin::SetEosSample(std::shared_ptr<AVBuffer> outBuffer, bool replaceMemory)
