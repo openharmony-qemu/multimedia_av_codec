@@ -84,8 +84,12 @@ private:
     std::shared_ptr<VideoDecSample> decSample_;
     std::shared_ptr<FormatMock> format_;
 
-    std::atomic<bool> isReclaimed_{false};
-    std::function<void()> reclaimCallback_;
+    struct ReclaimCallbackState {
+        std::atomic<bool> reclaimed{false};
+        std::mutex mutex;
+        std::function<void()> callback;
+    };
+    std::shared_ptr<ReclaimCallbackState> reclaimState_ = std::make_shared<ReclaimCallbackState>();
 
     int32_t width_ = DEFAULT_WIDTH;
     int32_t height_ = DEFAULT_HEIGHT;

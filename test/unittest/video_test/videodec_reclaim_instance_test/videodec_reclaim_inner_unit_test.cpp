@@ -187,7 +187,8 @@ HWTEST_F(VideoDecReclaimInnerTest, VideoDecReclaim_SecureDecoderLimit_012, TestS
     EXPECT_FALSE(overflow->CreateByName(secureCodecName));
 
     for (auto &item : instances) {
-        EXPECT_TRUE(item->IsValid());
+        EXPECT_EQ(AV_ERR_OK, item->RegisterReclaimCallback([]() {}));
+        EXPECT_FALSE(item->IsReclaimed());
     }
     for (auto &item : instances) {
         EXPECT_EQ(AV_ERR_OK, item->Release());

@@ -122,7 +122,6 @@ ohos_unittest("videodec_reclaim_capi_async_unit_test") {
   cflags = vcodec_unittest_cflags
 
   sources = [
-    "./common/reclaim_common.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock_factory.cpp",
     "$vcodec_framework_dir/common/data_producer/avcc_reader/avcc_reader.cpp",
@@ -130,6 +129,7 @@ ohos_unittest("videodec_reclaim_capi_async_unit_test") {
     "$vcodec_framework_dir/func_sample/mock/capi/vcodec_capi_mock_factory.cpp",
     "$vcodec_framework_dir/func_sample/mock/capi/videodec_capi_mock.cpp",
     "$vcodec_framework_dir/func_sample/sample/decoder/vdec_async_sample.cpp",
+    "./common/reclaim_common.cpp",
     "./sample/videodec_reclaim_sample.cpp",
     "./videodec_reclaim_capi_unit_test.cpp",
   ]
@@ -190,7 +190,6 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
   cflags = vcodec_unittest_cflags
 
   sources = [
-    "./common/reclaim_common.cpp",
     "$av_codec_root_dir/frameworks/native/common/avcodec_errors.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/inner/codeclist_inner_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/inner/codeclist_inner_mock_factory.cpp",
@@ -199,6 +198,7 @@ ohos_unittest("videodec_reclaim_inner_async_unit_test") {
     "$vcodec_framework_dir/func_sample/mock/inner/vcodec_inner_mock_factory.cpp",
     "$vcodec_framework_dir/func_sample/mock/inner/videodec_inner_mock.cpp",
     "$vcodec_framework_dir/func_sample/sample/decoder/vdec_async_sample.cpp",
+    "./common/reclaim_common.cpp",
     "./sample/videodec_reclaim_sample.cpp",
     "./videodec_reclaim_inner_unit_test.cpp",
   ]
@@ -267,9 +267,7 @@ ohos_unittest("videodec_reclaim_coverage_unit_test") {
   module_out_path = module_output_path
   cflags = vcodec_unittest_cflags
   cflags_cc = cflags
-  include_dirs = videodec_reclaim_include_dirs + [
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/ability",
-  ]
+  include_dirs = videodec_reclaim_include_dirs + [ "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/ability" ]
   defines = av_codec_defines
   if (av_codec_enable_special_codec) {
     defines += [ "AV_CODEC_AUDIO_SPECIAL_CAPACITY" ]
@@ -280,33 +278,35 @@ ohos_unittest("videodec_reclaim_coverage_unit_test") {
 
   sources = [
     "$av_codec_root_dir/frameworks/native/avcodec/avcodec_video_decoder_impl.cpp",
-    "./mock/reclaim_detached_task_mock.cpp",
     "$av_codec_root_dir/frameworks/native/common/avcodec_errors.cpp",
     "$av_codec_root_dir/services/dfx/avcodec_dfx_component.cpp",
+    "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
     "$av_codec_root_dir/services/services/codec/ipc/codec_listener_proxy.cpp",
     "$av_codec_root_dir/services/services/codec/ipc/codec_service_stub.cpp",
+    "$av_codec_root_dir/services/services/codec/server/video/codec_base_callback.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_factory.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_param_checker.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_server.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_server_decoded_buffer.cpp",
+    "$av_codec_root_dir/services/services/codec/server/video/codec_server_post_processing.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_controller.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_interface.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/state_machine.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/temporal_scalability.cpp",
-    "$av_codec_root_dir/services/services/common/reclaim_manager/reclaim_manager.cpp",
     "$av_codec_root_dir/services/services/codeclist/ipc/codeclist_service_stub.cpp",
     "$av_codec_root_dir/services/services/codeclist/server/codeclist_server.cpp",
+    "$av_codec_root_dir/services/services/common/reclaim_manager/reclaim_manager.cpp",
     "$av_codec_root_dir/services/services/sa_avcodec/ipc/codeclist_parcel.cpp",
-    "$event_handler_dir/background_event_handler/background_event_handler.cpp",
-    "./mock/mem_mgr_priority_stub.cpp",
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/ability_manager_client_mock.cpp",
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codecbase_mock.cpp",
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_ability_singleton_mock.cpp",
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_drm_decrypt_mock.cpp",
-    "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock_factory.cpp",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/ability_manager_client_mock.cpp",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_ability_singleton_mock.cpp",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_drm_decrypt_mock.cpp",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codecbase_mock.cpp",
+    "$event_handler_dir/background_event_handler/background_event_handler.cpp",
     "$vcodec_framework_dir/common/utils/unittest_utils.cpp",
+    "./mock/mem_mgr_priority_stub.cpp",
+    "./mock/reclaim_detached_task_mock.cpp",
     "./videodec_reclaim_coverage_test.cpp",
   ]
 
@@ -335,9 +335,9 @@ ohos_unittest("videodec_reclaim_coverage_unit_test") {
     "graphic_surface:sync_fence",
     "hilog:libhilog",
     "hisysevent:libhisysevent",
+    "hitrace:hitrace_meter",
     "hiview:libucollection_client",
     "hiview:xperfservice_client",
-    "hitrace:hitrace_meter",
     "init:libbegetutil",
     "ipc:ipc_single",
     "json:nlohmann_json_static",
@@ -371,7 +371,6 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   include_dirs = videodec_reclaim_include_dirs
 
   defines = av_codec_defines
-  defines += [ "SUPPORT_PRIORITY" ]
   if (av_codec_enable_special_codec) {
     defines += [ "AV_CODEC_AUDIO_SPECIAL_CAPACITY" ]
   }
@@ -380,42 +379,44 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
   }
 
   sources = [
-    "./mock/mem_mgr_priority_stub.cpp",
     "$av_codec_root_dir/frameworks/native/common/avcodec_errors.cpp",
     "$av_codec_root_dir/services/dfx/avcodec_dfx_component.cpp",
+    "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
     "$av_codec_root_dir/services/services/codec/ipc/codec_listener_proxy.cpp",
     "$av_codec_root_dir/services/services/codec/ipc/codec_service_stub.cpp",
+    "$av_codec_root_dir/services/services/codec/server/video/codec_base_callback.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_factory.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_param_checker.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_server.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/codec_server_decoded_buffer.cpp",
+    "$av_codec_root_dir/services/services/codec/server/video/codec_server_post_processing.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_controller.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/dynamic_interface.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/post_processing/state_machine.cpp",
     "$av_codec_root_dir/services/services/codec/server/video/temporal_scalability.cpp",
-    "$av_codec_root_dir/services/services/common/reclaim_manager/reclaim_manager.cpp",
     "$av_codec_root_dir/services/services/codeclist/ipc/codeclist_service_stub.cpp",
     "$av_codec_root_dir/services/services/codeclist/server/codeclist_server.cpp",
+    "$av_codec_root_dir/services/services/common/reclaim_manager/reclaim_manager.cpp",
     "$av_codec_root_dir/services/services/sa_avcodec/ipc/codeclist_parcel.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/codeclist_test/capi/codeclist_capi_mock_factory.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_framework_test/common/utils/unittest_utils.cpp",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_ability_singleton_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_drm_decrypt_mock.cpp",
     "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codecbase_mock.cpp",
-    "$av_codec_root_dir/services/engine/codeclist/codeclist_core.cpp",
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test/mock/codec_ability_singleton_mock.cpp",
     "$event_handler_dir/background_event_handler/background_event_handler.cpp",
+    "./mock/mem_mgr_priority_stub.cpp",
     "./videodec_reclaim_server_unit_test.cpp",
   ]
 
   deps = [
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:av_codec_engine_codeclist_server_mock",
-    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:poc_consumer_listener",
     "$av_codec_root_dir/interfaces/kits/c:capi_packages",
     "$av_codec_root_dir/services/dfx:av_codec_service_dfx",
     "$av_codec_root_dir/services/services/codec/server/video/features/smart_fluency_decoding:smart_fluency_decoding",
     "$av_codec_root_dir/services/services/common/adaptive_framerate_controller:adaptive_framerate_controller",
     "$av_codec_root_dir/services/utils:av_codec_service_utils",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:av_codec_engine_codeclist_server_mock",
+    "$av_codec_root_dir/test/unittest/video_test/vcodec_server_test:poc_consumer_listener",
   ]
 
   external_deps = [
@@ -434,6 +435,7 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
     "hilog:libhilog",
     "hisysevent:libhisysevent",
     "hiview:libucollection_client",
+    "hiview:xperfservice_client",
     "init:libbegetutil",
     "ipc:ipc_single",
     "json:nlohmann_json_static",
@@ -441,7 +443,6 @@ ohos_unittest("videodec_reclaim_server_unit_test") {
     "resource_schedule_service:ressched_client",
     "samgr:samgr_proxy",
     "window_manager:libwm",
-    "hiview:xperfservice_client",
   ]
 
   if (av_codec_support_drm) {

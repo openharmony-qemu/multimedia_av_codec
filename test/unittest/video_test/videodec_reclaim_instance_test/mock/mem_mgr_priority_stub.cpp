@@ -40,8 +40,8 @@ namespace OHOS {
 namespace Memory {
 MemMgrClient &MemMgrClient::GetInstance()
 {
-    alignas(MemMgrClient) static char storage[sizeof(MemMgrClient)] = { 0 };
-    return *reinterpret_cast<MemMgrClient *>(storage);
+    static MemMgrClient instance;
+    return instance;
 }
 
 MemMgrClient::MemMgrClient() = default;

@@ -426,10 +426,17 @@ HWTEST_F(ReclaimStartErrorTest, ReclaimStart_FullFunctionAfterRetry_018, TestSiz
 
 class ReclaimStartDmaTest : public ReclaimStartErrorTest {
 public:
+    void SetUp(void) override
+    {
+        CodecAbilitySingleton::ClearTestCapabilityArray();
+        ReclaimStartErrorTest::SetUp();
+    }
+
     void TearDown(void) override
     {
         ReclaimManager::GetInstance().ClearVictimReservation(START_ERROR_TEST_INSTANCE_ID);
         RemoveVictimInstances();
+        CodecAbilitySingleton::ClearTestCapabilityArray();
         ReclaimStartErrorTest::TearDown();
     }
 
@@ -1182,8 +1189,10 @@ HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateFallback_025, T
  */
 HWTEST_F(ReclaimCandidateScopeTest, ReclaimManager_EmptyCandidateEmptyMap_025, TestSize.Level1)
 {
+    CodecAbilitySingleton::SetTestCapabilityArray({MakeHwCapability(2)});
     ASSERT_EQ(0u, AVCodecServerManager::GetInstance().CountTotalHwDec());
-    EXPECT_FALSE(EvaluateCreateOverLimit(SCOPE_TRIGGER_PID));
+    EXPECT_TRUE(AVCodecServerManager::GetInstance().SortReclaimCandidates(SCOPE_TRIGGER_PID).empty());
+    EXPECT_TRUE(AVCodecServerManager::GetInstance().SortReclaimCandidates(SCOPE_TRIGGER_PID, true).empty());
 }
 
 /**

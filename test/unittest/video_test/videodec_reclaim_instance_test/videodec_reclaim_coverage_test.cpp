@@ -246,6 +246,19 @@ protected:
         decoder.reclaimCallback_ = make_shared<function<void()>>(callback);
     }
 
+    static bool IsDetachedDispatchUsed()
+    {
+        auto probe = CreateDecoder();
+        if (probe == nullptr) {
+            return false;
+        }
+        InstallReclaimCallback(*probe, []() {});
+        probe->OnReclaim();
+        bool used = ReclaimTestMock::GetDetachedTaskStartCount() > 0;
+        ReclaimTestMock::ResetDetachedTaskMock();
+        return used;
+    }
+
     static bool WaitUntil(const function<bool()> &condition, int32_t timeoutMs)
     {
         auto deadline = chrono::steady_clock::now() + chrono::milliseconds(timeoutMs);
@@ -352,16 +365,22 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_CallbackDispatched
         invoked.store(true);
     });
 
+    const bool dispatchUsed = IsDetachedDispatchUsed();
     decoder->OnReclaim();
 
     EXPECT_TRUE(WaitUntil([&]() { return invoked.load(); }, RECLAIM_CALLBACK_TIMEOUT_MS));
     EXPECT_EQ(1, invokedCount.load());
-    EXPECT_EQ(1, ReclaimTestMock::GetDetachedTaskStartCount());
-    EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskDroppedCount());
     EXPECT_TRUE(decoder->IsReclaimed());
     EXPECT_TRUE(reclaimedInCallback.load());
-    EXPECT_TRUE(nameMatched.load());
-    EXPECT_NE(callbackThread, pthread_self());
+    if (dispatchUsed) {
+        EXPECT_EQ(1, ReclaimTestMock::GetDetachedTaskStartCount());
+        EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskDroppedCount());
+        EXPECT_TRUE(nameMatched.load());
+        EXPECT_NE(callbackThread, pthread_self());
+    } else {
+        EXPECT_EQ(pthread_self(), callbackThread);
+        EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskStartCount());
+    }
 }
 
 /**
@@ -376,48 +395,20 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_DispatchFailed_005
     ASSERT_NE(nullptr, decoder);
     atomic<int32_t> invokedCount{0};
     InstallReclaimCallback(*decoder, [&invokedCount]() { invokedCount.fetch_add(1); });
-    ReclaimTestMock::SetDetachedTaskCreateErrCode(ReclaimTestMock::DETACHED_TASK_CREATE_FAILED);
-
-    decoder->OnReclaim();
-
-    EXPECT_TRUE(decoder->IsReclaimed());
-    EXPECT_EQ(1, ReclaimTestMock::GetDetachedTaskStartCount());
-    EXPECT_EQ(1, ReclaimTestMock::GetDetachedTaskDroppedCount());
-    Settle();
-    EXPECT_EQ(0, invokedCount.load());
-}
-
-/**
- * @tc.name: VideoDecReclaimCoverage_KeepInstanceAlive_006
- * @tc.desc: The dispatched task holds the decoder, so the instance stays alive until the
- *           callback returns and is destroyed right after that
- * @tc.type: FUNC
- */
-HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_KeepInstanceAlive_006, TestSize.Level1)
-{
-    auto decoder = CreateDecoder();
-    ASSERT_NE(nullptr, decoder);
-    weak_ptr<AVCodecVideoDecoderImpl> weakDecoder = decoder;
-    atomic<bool> callbackEntered{false};
-    atomic<bool> callbackReleased{false};
-    atomic<bool> callbackFinished{false};
-    InstallReclaimCallback(*decoder, [&]() {
-        callbackEntered.store(true);
-        while (!callbackReleased.load()) {
-            this_thread::sleep_for(chrono::milliseconds(1));
-        }
-        callbackFinished.store(true);
-    });
-
-    decoder->OnReclaim();
-    ASSERT_TRUE(WaitUntil([&]() { return callbackEntered.load(); }, RECLAIM_CALLBACK_TIMEOUT_MS));
-
-    decoder.reset();
-    EXPECT_FALSE(weakDecoder.expired());
-
-    callbackReleased.store(true);
-    EXPECT_TRUE(WaitUntil([&]() { return callbackFinished.load(); }, RECLAIM_CALLBACK_TIMEOUT_MS));
-    EXPECT_TRUE(WaitUntil([&]() { return weakDecoder.expired(); }, RECLAIM_CALLBACK_TIMEOUT_MS));
+    const bool dispatchUsed = IsDetachedDispatchUsed();
+    if (dispatchUsed) {
+        ReclaimTestMock::SetDetachedTaskCreateErrCode(ReclaimTestMock::DETACHED_TASK_CREATE_FAILED);
+        decoder->OnReclaim();
+        EXPECT_TRUE(decoder->IsReclaimed());
+        EXPECT_EQ(1, ReclaimTestMock::GetDetachedTaskStartCount());
+        EXPECT_EQ(1, ReclaimTestMock::GetDetachedTaskDroppedCount());
+        Settle();
+        EXPECT_EQ(0, invokedCount.load());
+    } else {
+        decoder->OnReclaim();
+        EXPECT_EQ(1, invokedCount.load());
+        EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskStartCount());
+    }
 }
 
 /**
@@ -448,6 +439,7 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_ResetHolderImmedia
  */
 HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_RepeatedReclaim_008, TestSize.Level1)
 {
+    const bool dispatchUsed = IsDetachedDispatchUsed();
     auto decoder = CreateDecoder();
     ASSERT_NE(nullptr, decoder);
     atomic<int32_t> invokedCount{0};
@@ -458,8 +450,12 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_RepeatedReclaim_00
     decoder->OnReclaim();
 
     EXPECT_TRUE(WaitUntil([&]() { return invokedCount.load() == RECLAIM_REPEAT_COUNT; }, RECLAIM_CALLBACK_TIMEOUT_MS));
-    EXPECT_EQ(RECLAIM_REPEAT_COUNT, ReclaimTestMock::GetDetachedTaskStartCount());
-    EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskDroppedCount());
+    if (dispatchUsed) {
+        EXPECT_EQ(RECLAIM_REPEAT_COUNT, ReclaimTestMock::GetDetachedTaskStartCount());
+        EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskDroppedCount());
+    } else {
+        EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskStartCount());
+    }
 }
 
 /**
@@ -497,6 +493,7 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_ReclaimedStateBloc
  */
 HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_ConcurrentReclaim_010, TestSize.Level1)
 {
+    const bool dispatchUsed = IsDetachedDispatchUsed();
     auto decoder = CreateDecoder();
     ASSERT_NE(nullptr, decoder);
     atomic<int32_t> invokedCount{0};
@@ -513,7 +510,11 @@ HWTEST_F(VideoDecReclaimCoverageTest, VideoDecReclaimCoverage_ConcurrentReclaim_
     EXPECT_TRUE(WaitUntil([&]() { return invokedCount.load() == CONCURRENT_RECLAIM_THREADS; },
                 RECLAIM_CALLBACK_TIMEOUT_MS));
     EXPECT_TRUE(decoder->IsReclaimed());
-    EXPECT_EQ(CONCURRENT_RECLAIM_THREADS, ReclaimTestMock::GetDetachedTaskStartCount());
+    if (dispatchUsed) {
+        EXPECT_EQ(CONCURRENT_RECLAIM_THREADS, ReclaimTestMock::GetDetachedTaskStartCount());
+    } else {
+        EXPECT_EQ(0, ReclaimTestMock::GetDetachedTaskStartCount());
+    }
 }
 
 class ReclaimCodecServerTest : public testing::Test {

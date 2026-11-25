@@ -176,24 +176,35 @@ int32_t VideoDecReclaimSample::RegisterReclaimCallback(const std::function<void(
     if (decSample_ == nullptr) {
         return AV_ERR_UNKNOWN;
     }
-    reclaimCallback_ = callback;
-    return decSample_->RegisterReclaimCallback([this]() {
-        isReclaimed_.store(true);
-        if (reclaimCallback_ != nullptr) {
-            reclaimCallback_();
+    auto state = reclaimState_;
+    int32_t ret = decSample_->RegisterReclaimCallback([state]() {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->reclaimed.store(true);
+            cb = state->callback;
+        }
+        if (cb != nullptr) {
+            cb();
         }
     });
+    if (ret != AV_ERR_OK) {
+        return ret;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->callback = callback;
+    return AV_ERR_OK;
 }
 
 bool VideoDecReclaimSample::IsReclaimed() const
 {
-    return isReclaimed_.load();
+    return reclaimState_->reclaimed.load();
 }
 
 bool VideoDecReclaimSample::WaitForReclaim(int32_t timeoutMs)
 {
     auto start = std::chrono::steady_clock::now();
-    while (!isReclaimed_.load()) {
+    while (!reclaimState_->reclaimed.load()) {
         auto now = std::chrono::steady_clock::now();
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
         if (elapsed >= timeoutMs) {
@@ -201,7 +212,7 @@ bool VideoDecReclaimSample::WaitForReclaim(int32_t timeoutMs)
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(RECLAIM_WAIT_POLL_MS));
     }
-    return isReclaimed_.load();
+    return reclaimState_->reclaimed.load();
 }
 
 int32_t VideoDecReclaimSample::GetLastError() const
