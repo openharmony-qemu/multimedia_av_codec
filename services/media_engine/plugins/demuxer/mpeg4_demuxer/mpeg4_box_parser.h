@@ -349,7 +349,7 @@ private:
     bool ParseAACConfig(const uint8_t* data, uint32_t size, uint32_t& sampleRate, uint32_t& channels,
         AudioChannelLayout &layout);
     bool ParseAACSpecificConfig(const uint8_t* data, uint32_t size);
-    void SetAmrAudioAttribute(std::string mime);
+    void SetAmrAudioAttribute(const std::string& mime);
     void SetMpegAudioAttribute();
     bool ParseJpegDimensions(const uint8_t* data, uint64_t size, int32_t& width, int32_t& height);
     struct AudioVersionInfoContext {

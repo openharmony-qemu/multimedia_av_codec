@@ -3442,14 +3442,24 @@ Status MPEG4AtomParser::ParseAudioAttributes(MPEG4Atom currentAtom, ParseContext
     return ret;
 }
 
-void MPEG4AtomParser::SetAmrAudioAttribute(std::string mime)
+void MPEG4AtomParser::SetAmrAudioAttribute(const std::string& mime)
 {
     constexpr int32_t amrNbSampleRate = 8000;
     constexpr int32_t amrWbSampleRate = 16000;
     constexpr int32_t amrChannelCount = 1;
     // FFmpeg mov_finalize_stsd_codec forces AMR to mono and the codec-native sample rate.
     // AMR TOC carries no channel information, so the stsd values must not override them.
-    const int32_t sampleRate = mime == MimeType::AUDIO_AMR_NB ? amrNbSampleRate : amrWbSampleRate;
+    // It only does this for AV_CODEC_ID_AMR_NB / AV_CODEC_ID_AMR_WB, so never treat another
+    // mime as AMR-WB.
+    int32_t sampleRate = 0;
+    if (mime == MimeType::AUDIO_AMR_NB) {
+        sampleRate = amrNbSampleRate;
+    } else if (mime == MimeType::AUDIO_AMR_WB) {
+        sampleRate = amrWbSampleRate;
+    } else {
+        MEDIA_LOG_W("Skip AMR attributes for unsupported mime: " PUBLIC_LOG_S, mime.c_str());
+        return;
+    }
     auto& trackMeta = mediaInfo_.tracks[lastTrack_->trackIndex];
     trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(sampleRate);
     trackMeta.Set<Tag::AUDIO_CHANNEL_COUNT>(amrChannelCount);
@@ -3634,7 +3644,7 @@ Status MPEG4AtomParser::ParseDecoderConfigDescriptor(const uint8_t* data, uint64
 // Aligned with FFmpeg libavformat/isom.c mp4_audio_types: after an OTI 0x40 track is
 // mapped to AAC, the ASC audioObjectType re-classifies ALS / MP3-on-MP4 to codecs the
 // MPEG4 demuxer reports as invalid instead of exposing them as AAC.
-bool GetUnsupportedAudioObjectTypeName(uint8_t audioObjectType, std::string& codecName)
+static bool GetUnsupportedAudioObjectTypeName(uint8_t audioObjectType, std::string& codecName)
 {
     switch (audioObjectType) {
         case AOT_ALS:

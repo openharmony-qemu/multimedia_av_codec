@@ -7863,7 +7863,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacExplicitChannelConfig
 /**
  * @tc.name: Mpeg4DemuxerPlugin_AmrAudioAttributes_001
  * @tc.desc: Verify AMR ignores the stsd channel count and uses the codec-native mono layout
- *           and sample rate, matching FFmpeg mov_finalize_stsd_codec.
+ *           and sample rate, matching FFmpeg mov_finalize_stsd_codec; a non-AMR mime must
+ *           not be treated as AMR-WB.
  * @tc.type: FUNC
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AmrAudioAttributes_001, TestSize.Level1)
@@ -7906,6 +7907,11 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AmrAudioAttributes_001, 
     parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AMR_WB));
     ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
     EXPECT_EQ(sampleRate, amrWbSampleRate);
+
+    trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(invalidStsdSampleRate);
+    parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AAC));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, invalidStsdSampleRate);
 }
 
 /**
