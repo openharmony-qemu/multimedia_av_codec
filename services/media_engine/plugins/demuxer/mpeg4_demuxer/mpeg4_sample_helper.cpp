@@ -853,8 +853,8 @@ Status MPEG4SampleHelper::SetSyncSampleParams(int64_t dataOffset, size_t dataSiz
     uint8_t header[8];
     auto ret = dataReader_->ReadUintData(currentOffset, header, sizeof(header));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read header failed");
-    FALSE_RETURN_V_NOLOG(!GetU32Value(header, sizeof(header)), Status::ERROR_INVALID_DATA);
-
+    // FFmpeg mov_read_stss reads and ignores version/flags; sync sample entries
+    // do not depend on them, so tolerate non-zero version/flags.
     uint32_t numSyncs = GetU32Value(&header[4]);
     FALSE_RETURN_V_MSG_E(numSyncs <= MAX_SAMPLE_TABLE_ENTRY_COUNT, Status::ERROR_INVALID_DATA,
         "Invalid sync sample count");
@@ -975,7 +975,8 @@ Status MPEG4SampleHelper::SetSampleSizeParams(uint32_t atomType, int64_t dataOff
     uint8_t header[4];
     auto ret = dataReader_->ReadUintData(currentOffset, header, sizeof(header));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read header failed");
-    FALSE_RETURN_V_NOLOG(!GetU32Value(header, sizeof(header)), Status::ERROR_INVALID_DATA);
+    // FFmpeg mov_read_stsz reads and ignores version/flags; sample size entries
+    // do not depend on them, so tolerate non-zero version/flags.
     currentOffset += sizeof(uint32_t);
 
     uint32_t fieldSize;
@@ -1823,13 +1824,12 @@ Status MPEG4SampleHelper::ValidateAndRepairStsc(uint32_t& sttsSampleCount)
 Status MPEG4SampleHelper::PreBuildProcessAndCheck()
 {
     FALSE_RETURN_V_NOLOG(!isFragmented_, Status::OK);
-    if (sttsEntry_.empty() && sampleSizeCount_ == 0 && sampleSizes_.empty() && chunkOffsets_.empty() &&
-        stscEntry_.empty()) {
-        // FFmpeg accepts an otherwise valid track that carries no samples. Keep it as a non-playable track
-        // instead of rejecting the whole container.
+    if (sttsEntry_.empty()) {
+        // FFmpeg opens a track without timing (missing stts) as a non-playable track with zero
+        // frames instead of rejecting the container (mov_read_trak -> mov_build_index). Keep the
+        // same tolerance so malformed sample tables fall back to FFmpeg gracefully.
         return Status::OK;
     }
-    FALSE_RETURN_V_MSG_E(!sttsEntry_.empty(), Status::ERROR_INVALID_DATA, "stts corrupted");
     FALSE_RETURN_V_MSG_E(!sampleSizes_.empty(), Status::ERROR_INVALID_DATA, "stsz corrupted");
     FALSE_RETURN_V_MSG_E(!chunkOffsets_.empty(), Status::ERROR_INVALID_DATA, "stco corrupted");
     FALSE_RETURN_V_MSG_E(!stscEntry_.empty(), Status::ERROR_INVALID_DATA, "stsc corrupted");
@@ -2227,6 +2227,16 @@ uint32_t MPEG4SampleHelper::CalculateSampleCount()
     }
     MEDIA_LOG_I("sampleCount is " PUBLIC_LOG_U32, sampleCount);
     return sampleCount;
+}
+
+bool MPEG4SampleHelper::IsBrokenSampleTable() const
+{
+    // 与 FFmpeg mov.c sanity_checks 保持一致：stsz 声明了样本数但 chunk/stts/stsc 缺失
+    bool hasChunks = !chunkOffsets_.empty();
+    bool hasStts = !sttsEntry_.empty();
+    bool hasStsc = !stscEntry_.empty();
+    bool hasSampleSizes = hasDefaultStszSize_ || sampleSizeCount_ > 0 || !sampleSizes_.empty();
+    return (hasChunks && (!hasStts || !hasStsc || !hasSampleSizes)) || (!hasChunks && hasSampleSizes);
 }
 
 } // namespace MPEG4

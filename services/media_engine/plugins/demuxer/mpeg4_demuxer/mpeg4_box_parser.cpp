@@ -83,6 +83,10 @@ constexpr uint32_t PROBE_STTS_TRAILING_SAMPLE_ENTRY_COUNT = 2;
 // FFmpeg demux.c: when both duration terms are zero, the probe falls back to the
 // span between the first and last seen dts once this many frames were read.
 constexpr uint32_t FFMPEG_FPS_DTS_FALLBACK_FRAMES = 30;
+// FFmpeg avformat_new_stream (options.c) defaults every stream pts time base to
+// 1/90000; a broken-header track keeps that time base, so r_frame_rate falls back
+// to 90000 for tracks with no valid mdhd time scale.
+constexpr double FFMPEG_DEFAULT_AVSTREAM_TIMEBASE = 90000.0;
 constexpr uint16_t DISPLAY_MATRIX_ROWS = 3;
 constexpr uint16_t DISPLAY_MATRIX_COLS = 3;
 constexpr uint32_t DISPLAY_MATRIX_SIZE = 36;
@@ -407,6 +411,10 @@ static const uint32_t AAC_SAMPLE_RATE_TABLE[] = {
 
 constexpr uint64_t AV3A_DCA3_BOX_MIN_SIZE = 5;
 constexpr uint64_t AV3A_DCA3_BOX_MAX_SIZE = 7;
+// btrt box payload layout: bufferSizeDB(4), maxBitrate(4), avgBitrate(4).
+constexpr uint32_t AV3A_BTRT_FIELD_SIZE = 4;
+constexpr uint32_t AV3A_BTRT_MAX_AND_AVG_BITRATE_SIZE = 8;
+constexpr uint32_t AV3A_BTRT_MIN_DATA_SIZE = 12;
 constexpr int32_t AV3A_AUDIO_FRAME_SIZE = 1024;
 constexpr uint8_t AV3A_LOSSY_CODEC_ID = 2;
 constexpr uint8_t AV3A_BASELINE_NN_TYPE = 0;
@@ -1336,7 +1344,9 @@ Status MPEG4AtomParser::ParseContainerAtom(const MPEG4Atom& containerAtom, int32
     // 设置解析起始位置为容器的数据开始位置
     ctx->offset = ctx->dataOffset;
     const bool allowTruncatedTail = depth == MPEG4_ROOT_DEPTH &&
-        containerAtom.effectiveSize < containerAtom.size;
+        containerAtom.effectiveSize < containerAtom.declaredSize;
+    const int64_t savedContainerEndOffset = ctx->containerEndOffset;
+    ctx->containerEndOffset = endOffset;
     while (ctx->offset < endOffset) {
         bool isPadding = false;
         Status ret = PrepareChildAtomInContainer(endOffset, ctx, isPadding);
@@ -1346,6 +1356,7 @@ Status MPEG4AtomParser::ParseContainerAtom(const MPEG4Atom& containerAtom, int32
                 ctx->offset = endOffset;
                 break;
             }
+            ctx->containerEndOffset = savedContainerEndOffset;
             return ret;
         }
         if (isPadding) {
@@ -1353,10 +1364,19 @@ Status MPEG4AtomParser::ParseContainerAtom(const MPEG4Atom& containerAtom, int32
         }
         int64_t childOffset = ctx->offset;
         ret = MPEG4ParseAtom(depth + 1, ctx);
+        if (ret != Status::OK) {
+            ctx->containerEndOffset = savedContainerEndOffset;
+        }
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Failed to parse atom at offset " PUBLIC_LOG_D64, ctx->offset);
+        if (ctx->offset > endOffset) {
+            MEDIA_LOG_W("Clamp child atom overrun at offset " PUBLIC_LOG_D64 " to container end " PUBLIC_LOG_D64,
+                ctx->offset, endOffset);
+            ctx->offset = endOffset;
+        }
         FALSE_RETURN_V_MSG_E(ctx->offset > childOffset, Status::ERROR_INVALID_DATA,
             "Child atom did not advance container offset");
     }
+    ctx->containerEndOffset = savedContainerEndOffset;
     FALSE_RETURN_V_MSG_E(ctx->offset == endOffset, Status::ERROR_INVALID_DATA,
         "Finished parsing container atom at offset " PUBLIC_LOG_D64 ", expected end at " PUBLIC_LOG_D64,
         ctx->offset, endOffset);
@@ -1424,11 +1444,58 @@ Status MPEG4AtomParser::ValidateChildAtomSize(uint32_t childSize32, int64_t endO
             // source range and advance ctx->offset after parsing its metadata.
             return Status::OK;
         }
+        if (IsUnknownChildAtom(ctx)) {
+            MEDIA_LOG_W("Unknown child atom exceeds container at offset " PUBLIC_LOG_D64 ", end " PUBLIC_LOG_D64
+                ", container end " PUBLIC_LOG_D64, ctx->offset, childEndOffset, endOffset);
+            // Unknown child atoms carry no payload consumers: clamp them to the
+            // container in SkipUnknownAtom and skip, like FFmpeg mov_read_default.
+            return Status::OK;
+        }
+        // Known child atoms are parsed with size-dependent logic, so a size overrunning the
+        // container is rejected here instead of clamped: FFmpeg mov_read_default clamps every
+        // child box, but trimming a known atom risks mis-parsing its payload. Only the
+        // truncated-moov path (allowTruncatedMoovChildren_) and unknown atoms follow the
+        // FFmpeg clamp behavior.
         MEDIA_LOG_E("Child atom exceeds container: end " PUBLIC_LOG_D64 ", container end " PUBLIC_LOG_D64,
             childEndOffset, endOffset);
         return Status::ERROR_INVALID_DATA;
     }
     return Status::OK;
+}
+
+bool MPEG4AtomParser::IsUnknownChildAtom(ParseContext* ctx)
+{
+    uint8_t typeData[sizeof(uint32_t)] = {0};
+    if (dataReader_->ReadUintData(ctx->offset + ATOM_TYPE_OFFSET, typeData, sizeof(typeData)) != Status::OK) {
+        return false;
+    }
+    MPEG4Atom probe;
+    probe.type = static_cast<int32_t>(GetU32Value(typeData, sizeof(typeData)));
+    return FindAtomParser(probe, ctx) == nullptr;
+}
+
+Status MPEG4AtomParser::HandleUnknownChildAtomExceedingSource(MPEG4Atom& atom, const std::string& typeStr,
+    int32_t depth, ParseContext* ctx, uint64_t remainingSize)
+{
+    // ParseAtomHeader has already read the header and set ctx->dataOffset >= ctx->offset.
+    const uint64_t atomInfoSize = static_cast<uint64_t>(ctx->dataOffset) - static_cast<uint64_t>(ctx->offset);
+    if (depth > MPEG4_ROOT_DEPTH && FindAtomParser(atom, ctx) == nullptr) {
+        FALSE_RETURN_V_MSG_E(remainingSize >= atomInfoSize, Status::ERROR_INVALID_DATA,
+            "Invalid unknown child atom header exceeding source");
+        atom.effectiveSize = remainingSize;
+        MEDIA_LOG_W("Trim unknown child atom exceeding source: offset " PUBLIC_LOG_D64 ", type " PUBLIC_LOG_S
+            ", effective size " PUBLIC_LOG_U64, ctx->offset, typeStr.c_str(), atom.effectiveSize);
+        return Status::OK;
+    }
+    uint64_t dataSourceSize = 0;
+    if (dataSource_ != nullptr && dataSource_->GetSize(dataSourceSize) == Status::OK) {
+        MEDIA_LOG_E("Atom exceeds data source: offset " PUBLIC_LOG_D64 ", size " PUBLIC_LOG_U64
+            ", data source size " PUBLIC_LOG_U64, ctx->offset, atom.size, dataSourceSize);
+    } else {
+        MEDIA_LOG_E("Atom exceeds data source: offset " PUBLIC_LOG_D64 ", size " PUBLIC_LOG_U64,
+            ctx->offset, atom.size);
+    }
+    return Status::ERROR_INVALID_DATA;
 }
 
 Status MPEG4AtomParser::ReadExtendedChildAtomSize(int64_t childHeaderEndOffset, int64_t endOffset, ParseContext* ctx,
@@ -1506,7 +1573,7 @@ Status MPEG4AtomParser::ParseMoov(MPEG4Atom currentAtom, int32_t depth, ParseCon
     }
 
     bool oldAllowTruncated = allowTruncatedMoovChildren_;
-    allowTruncatedMoovChildren_ = currentAtom.effectiveSize < currentAtom.size;
+    allowTruncatedMoovChildren_ = currentAtom.effectiveSize < currentAtom.declaredSize;
     Status ret = ParseContainerAtom(currentAtom, depth, ctx);
     allowTruncatedMoovChildren_ = oldAllowTruncated;
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Parse moov atom failed");
@@ -1875,10 +1942,30 @@ void MPEG4AtomParser::CalculateVideoFrameRate(std::shared_ptr<Track> track)
         track->sampleHelper->GetRawTotalDuration() : GetTrackDuration(track);
     int64_t totalSamples = GetEffectiveSampleCount(track->sampleHelper);
     if (totalSamples <= 0) {
-        MEDIA_LOG_W("Track " PUBLIC_LOG_U32 " has invalid sample count", track->trackIndex);
-        if (timeScale > 0) {
-            mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_FRAME_RATE>(static_cast<double>(timeScale));
+        // 与 FFmpeg 对齐（实测 ffprobe）：无 sample 的视频轨 avg_frame_rate 保持 0/0，
+        // avformat_find_stream_info 兜底 r_frame_rate = 1/time_base。sanity_checks
+        // （mov.c）失败（broken header）时 mov_build_index 提前返回，time_base 保持
+        // AVStream 默认 1/90000（options.c avpriv_set_pts_info(33,1,90000)）；sanity 通过
+        // 时 fix_timescale 将未设置的 track timescale 用 mvhd.timescale 兜底（仍 <=0 则置 1），
+        // 再 avpriv_set_pts_info(1, time_scale)，time_scale=mdhd 有效 ? mdhd.timescale : mvhd.timescale。
+        // ffmpeg_demuxer 后续处理（ffmpeg_format_helper.cpp ParseFrameRate）：avg_frame_rate
+        // 为 0/0 时取 r_frame_rate，且仅在 >0 时写 VIDEO_FRAME_RATE；上述兜底值恒 >0，
+        // 与 ffmpeg_demuxer 输出一致。
+        double defaultRate = FFMPEG_DEFAULT_AVSTREAM_TIMEBASE;
+        if (!track->sampleHelper->IsBrokenSampleTable()) {
+            if (track->hasValidMdhd && timeScale > 0) {
+                defaultRate = static_cast<double>(timeScale);
+            } else {
+                // FFmpeg mov_read_trak: sanity 通过后 fix_timescale 用 mvhd.timescale
+                // 兜底（仍 <=0 则置 1），再 avpriv_set_pts_info(1, time_scale)，兜底
+                // r_frame_rate = time_scale（而非 AVStream 默认 90000）。
+                int32_t fallbackTimeScale = movieTimeScale_ > 0 ? movieTimeScale_ : 1;
+                defaultRate = static_cast<double>(fallbackTimeScale);
+            }
         }
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::VIDEO_FRAME_RATE>(defaultRate);
+        MEDIA_LOG_D("Track " PUBLIC_LOG_U32 " has no samples, frame rate falls back to "
+            PUBLIC_LOG_F " fps", track->trackIndex, defaultRate);
         return;
     }
     // 计算原始帧率
@@ -2267,6 +2354,10 @@ void MPEG4AtomParser::CalculateSARFromTrackInfo(std::shared_ptr<Track> track)
 {
     FALSE_RETURN_MSG(track != nullptr, "CalculateSARFromTrackInfo: track is null");
     FALSE_RETURN_MSG(IsValidTrackIndex(mediaInfo_, track->trackIndex), "Invalid track index");
+    // 与 FFmpeg 对齐：sample_aspect_ratio 仅在 mov_build_index sanity_checks 通过后从
+    // pasp/stsd-tkhd 设置；broken header时 FF 不输出 SAR（即使文件内有 pasp 1:1）。
+    FALSE_RETURN_MSG(track->sampleHelper != nullptr && !track->sampleHelper->IsBrokenSampleTable(),
+        "Track has broken sample table, skip container SAR");
 
     double sar = 0.0;
 
@@ -2535,7 +2626,8 @@ Status MPEG4AtomParser::ParseTref(MPEG4Atom currentAtom, int32_t depth, ParseCon
     FALSE_RETURN_V_MSG_E(depth == MPEG4_DEPTH_TWO, Status::ERROR_INVALID_DATA, "Invalid tref depth");
     constexpr uint32_t typeOffset = 4;
     constexpr uint32_t minAtomSize = 8;
-    uint8_t subAtomData[8];
+    constexpr uint32_t idEntrySize = sizeof(uint32_t);
+    uint8_t subAtomData[minAtomSize];
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, subAtomData, sizeof(subAtomData));
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tref data failed");
     uint32_t subAtomSize = GetU32Value(&subAtomData[0]);
@@ -2546,18 +2638,35 @@ Status MPEG4AtomParser::ParseTref(MPEG4Atom currentAtom, int32_t depth, ParseCon
     MEDIA_LOG_D("ParseTref subAtomSize: " PUBLIC_LOG_U32 " subAtomType: " PUBLIC_LOG_U32 ", type: " PUBLIC_LOG_S,
         subAtomSize, subAtomType, FourccToString(subAtomType).c_str());
 
-    uint32_t idCount = (subAtomSize - 8) / 4;
-    FALSE_RETURN_V_MSG_E(idCount > 0 && idCount <= MAX_TRACK_REFERENCE_COUNT, Status::ERROR_INVALID_DATA,
-        "Invalid id count in tref atom");
+    uint32_t idCount = (subAtomSize - minAtomSize) / idEntrySize;
+    if (idCount == 0) {
+        // FFmpeg mov_read_tref returns immediately for an empty reference atom.
+        MEDIA_LOG_W("Empty tref reference, skip tref atom");
+        FALSE_RETURN_V_MSG_E(currentAtom.effectiveSize <= static_cast<uint64_t>(INT64_MAX) &&
+            static_cast<uint64_t>(ctx->offset) <= static_cast<uint64_t>(INT64_MAX) - currentAtom.effectiveSize,
+            Status::ERROR_INVALID_DATA, "Invalid tref atom size");
+        ctx->offset += static_cast<int64_t>(currentAtom.effectiveSize);
+        return Status::OK;
+    }
+    return ParseTrefTrackIds(idCount, subAtomType, currentAtom, ctx);
+}
 
-    auto idData = std::make_unique<uint8_t[]>(idCount * sizeof(uint32_t));
-    ret = dataReader_->ReadUintData(ctx->dataOffset + sizeof(subAtomData), idData.get(), idCount * sizeof(uint32_t));
+Status MPEG4AtomParser::ParseTrefTrackIds(uint32_t idCount, uint32_t subAtomType,
+    MPEG4Atom currentAtom, ParseContext* ctx)
+{
+    FALSE_RETURN_V_MSG_E(idCount <= MAX_TRACK_REFERENCE_COUNT, Status::ERROR_INVALID_DATA,
+        "Invalid id count in tref atom");
+    constexpr uint32_t idEntrySize = sizeof(uint32_t);
+    constexpr uint32_t trefSubAtomHeaderSize = idEntrySize * 2;
+    auto idData = std::make_unique<uint8_t[]>(idCount * idEntrySize);
+    Status ret = dataReader_->ReadUintData(ctx->dataOffset + trefSubAtomHeaderSize, idData.get(),
+        idCount * idEntrySize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tref atom id data failed");
 
     std::vector<int32_t> referencedTrackIds;
     std::ostringstream referencedIdsStr;
     for (uint32_t i = 0; i < idCount; ++i) {
-        int32_t trackId = static_cast<int32_t>(GetU32Value(&idData[i * sizeof(uint32_t)]));
+        int32_t trackId = static_cast<int32_t>(GetU32Value(&idData[i * idEntrySize]));
         if (trackId > 0) {
             int32_t adjustedTrackId = trackId - 1;
             referencedTrackIds.emplace_back(adjustedTrackId);
@@ -2660,6 +2769,7 @@ Status MPEG4AtomParser::ParseMdhd(MPEG4Atom currentAtom, int32_t depth, ParseCon
     }
     lastTrack_->duration = GetMdhdDuration(headerInfo.data(), version);
     lastTrack_->timeScale = static_cast<int32_t>(timeScale);
+    lastTrack_->hasValidMdhd = true;
     std::string langString = ConvertLanguageCode(GetMdhdLanguageValue(headerInfo.data(), version));
     if (langString.size() > 0) {
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::MEDIA_LANGUAGE>(langString);
@@ -2920,7 +3030,9 @@ Status MPEG4AtomParser::ParseStsd(MPEG4Atom currentAtom, int32_t depth, ParseCon
         ret = CacheCurrentStsdCodecConfig();
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Cache stsd codec config failed");
     }
-    FALSE_RETURN_V_MSG_E(ctx->offset == endOffset, Status::ERROR_INVALID_DATA, "Invalid stsd size");
+    // FFmpeg ff_mov_read_stsd_entries ignores trailing padding; tolerate it but reject overrun.
+    Status trimRet = TrimStsdTrailingPadding(ctx, endOffset);
+    FALSE_RETURN_V_MSG_E(trimRet == Status::OK, trimRet, "Invalid stsd trailing data");
     // FFmpeg retains one extradata slot for every stsd entry and switches it by stsc.id.
     lastTrack_->hasMultipleCodecConfigs = entryCount > 1;
     if (!lastTrack_->codecConfigs.empty() && !lastTrack_->codecConfigs.front().empty()) {
@@ -2938,6 +3050,34 @@ Status MPEG4AtomParser::ParseStsd(MPEG4Atom currentAtom, int32_t depth, ParseCon
         ret = SetAudioAttribute();
     }
     return ret;
+}
+
+Status MPEG4AtomParser::TrimStsdTrailingPadding(ParseContext* ctx, int64_t endOffset)
+{
+    if (ctx->offset == endOffset) {
+        return Status::OK;
+    }
+    if (ctx->offset > endOffset) {
+        MEDIA_LOG_E("Invalid stsd size");
+        return Status::ERROR_INVALID_DATA;
+    }
+    // 校验跳过区前部是否确为填充字节（全 0），畸形 entry 少解析导致结构错位时便于定位。
+    constexpr int64_t maxPaddingProbeSize = sizeof(uint32_t) * 2;
+    int64_t remaining = endOffset - ctx->offset;
+    int64_t probeSize = std::min(remaining, maxPaddingProbeSize);
+    uint8_t paddingProbe[maxPaddingProbeSize];
+    if (probeSize > 0 && dataReader_->ReadUintData(ctx->offset, paddingProbe, probeSize) == Status::OK) {
+        bool allZero = true;
+        for (int64_t i = 0; i < probeSize; ++i) {
+            allZero = allZero && (paddingProbe[i] == 0);
+        }
+        if (!allZero) {
+            MEDIA_LOG_W("Non-zero stsd trailing padding, skip " PUBLIC_LOG_D64 " bytes", remaining);
+        }
+    }
+    MEDIA_LOG_D("Trim stsd trailing padding, skip " PUBLIC_LOG_D64 " bytes", remaining);
+    ctx->offset = endOffset;
+    return Status::OK;
 }
 
 void MPEG4AtomParser::SetMime(std::string mimeType)
@@ -2980,10 +3120,21 @@ Status MPEG4AtomParser::ParseVideoSampleEntry(MPEG4Atom currentAtom, int32_t dep
         return Status::ERROR_INVALID_DATA;
     }
     ctx->offset = ctx->dataOffset + sizeof(sampleEntryInfo);
+    const int64_t savedContainerEndOffset = ctx->containerEndOffset;
+    ctx->containerEndOffset = endOffset;
     while (ctx->offset < endOffset) {
         ret = MPEG4ParseAtom(depth + 1, ctx);
+        if (ret != Status::OK) {
+            ctx->containerEndOffset = savedContainerEndOffset;
+        }
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Parse Video Sample Entry failed");
+        if (ctx->offset > endOffset) {
+            MEDIA_LOG_W("Clamp video sample entry child overrun at offset " PUBLIC_LOG_D64
+                " to entry end " PUBLIC_LOG_D64, ctx->offset, endOffset);
+            ctx->offset = endOffset;
+        }
     }
+    ctx->containerEndOffset = savedContainerEndOffset;
 
     FALSE_RETURN_V_MSG_E(ctx->offset == endOffset, Status::ERROR_INVALID_DATA, "Invalid Video Sample Entry size");
     return ret;
@@ -3202,11 +3353,23 @@ Status MPEG4AtomParser::ParseAudioSampleEntry(MPEG4Atom currentAtom, int32_t dep
         ctx->offset = endOffset;
     }
 
-    // 递归解析子atom
+    // 递归解析子atom；子原子按entry末尾裁剪，与ParseVideoSampleEntry保持一致，
+    // 避免异常声明的子原子大小让解析跳出当前sample entry。
+    const int64_t savedContainerEndOffset = ctx->containerEndOffset;
+    ctx->containerEndOffset = endOffset;
     while (ctx->offset < endOffset) {
         ret = MPEG4ParseAtom(depth + 1, ctx);
+        if (ret != Status::OK) {
+            ctx->containerEndOffset = savedContainerEndOffset;
+        }
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Parse Audio Sample Entry child failed");
+        if (ctx->offset > endOffset) {
+            MEDIA_LOG_W("Clamp audio sample entry child overrun at offset " PUBLIC_LOG_D64
+                " to entry end " PUBLIC_LOG_D64, ctx->offset, endOffset);
+            ctx->offset = endOffset;
+        }
     }
+    ctx->containerEndOffset = savedContainerEndOffset;
     FALSE_RETURN_V_MSG_E(ctx->offset == endOffset, Status::ERROR_INVALID_DATA, "Invalid Audio Sample Entry size");
 
     return ret;
@@ -3611,26 +3774,12 @@ Status MPEG4AtomParser::ReadDca3Payload(MPEG4Atom currentAtom, ParseContext* ctx
             Status::ERROR_INVALID_DATA, "av3a atom size overflow");
         FALSE_RETURN_V_MSG_E(ctx->offset >= ctx->dataOffset && ctx->offset <= dataEndOffset,
             Status::ERROR_INVALID_DATA, "Invalid av3a data offset");
-        if (ctx->offset == dataEndOffset) {
+        bool foundDca3 = false;
+        Status ret = ScanAv3aChildAtoms(ctx->offset, dataEndOffset, dataOffset, dataSize, foundDca3);
+        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Scan av3a child atoms failed");
+        if (!foundDca3) {
             dataSize = 0;
-            return Status::OK;
         }
-        uint8_t atomHeader[8];
-        Status ret = dataReader_->ReadUintData(ctx->offset, atomHeader, sizeof(atomHeader));
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read dca3 header failed");
-        MPEG4Atom dca3Atom;
-        dca3Atom.size = GetU32Value(&atomHeader[0]);
-        dca3Atom.type = static_cast<int32_t>(GetU32Value(&atomHeader[UINT32_SIZE]));
-        FALSE_RETURN_V_MSG_E(dca3Atom.type == FourccType("dca3"), Status::ERROR_INVALID_DATA,
-            "Invalid av3a child atom");
-        int64_t dca3EndOffset = 0;
-        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(ctx->offset, dca3Atom.size, &dca3EndOffset),
-            Status::ERROR_INVALID_DATA, "dca3 atom size overflow");
-        FALSE_RETURN_V_MSG_E(dca3Atom.size >= sizeof(atomHeader) && dca3EndOffset <= dataEndOffset,
-            Status::ERROR_INVALID_DATA, "Invalid dca3 atom size");
-        dca3Atom.dataSize = dca3Atom.size - sizeof(atomHeader);
-        dataOffset = ctx->offset + sizeof(atomHeader);
-        dataSize = dca3Atom.dataSize;
         ctx->offset = dataEndOffset;
     } else if (currentAtom.type == FourccType("dca3")) {
         int64_t dataEndOffset = 0;
@@ -3645,6 +3794,69 @@ Status MPEG4AtomParser::ReadDca3Payload(MPEG4Atom currentAtom, ParseContext* ctx
         ctx->offset += static_cast<int64_t>(currentAtom.size);
     }
     return ReadDca3ConfigData(dataReader_, dataOffset, dca3Data, dataSize);
+}
+
+Status MPEG4AtomParser::ScanAv3aChildAtoms(int64_t childOffset, int64_t dataEndOffset,
+    int64_t& dataOffset, uint64_t& dataSize, bool& foundDca3)
+{
+    // FFmpeg treats dca3 as an optional child of the av3a sample entry and walks
+    // the remaining boxes (e.g. btrt) without requiring it. Scan the entry's
+    // child atoms completely; keep the first valid dca3 box when present so a
+    // btrt placed after dca3 is still applied. The child count is capped so a
+    // crafted oversized entry cannot turn this into a long scan.
+    constexpr uint32_t maxAv3aChildAtoms = 8;
+    uint32_t childCount = 0;
+    while (childOffset <= dataEndOffset - DEFAULT_HEAD_SIZE &&
+        childCount < maxAv3aChildAtoms) {
+        uint8_t atomHeader[DEFAULT_HEAD_SIZE];
+        Status ret = dataReader_->ReadUintData(childOffset, atomHeader, sizeof(atomHeader));
+        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read dca3 header failed");
+        MPEG4Atom childAtom;
+        childAtom.size = GetU32Value(&atomHeader[0]);
+        childAtom.type = static_cast<int32_t>(GetU32Value(&atomHeader[UINT32_SIZE]));
+        int64_t childEndOffset = 0;
+        if (__builtin_add_overflow(childOffset, static_cast<int64_t>(childAtom.size), &childEndOffset) ||
+            childAtom.size < sizeof(atomHeader) || childEndOffset > dataEndOffset) {
+            // 非法子原子停止扫描：继续推进会把 payload 字节当作 box 头解析，可能把随机 4CC
+            // 误判为 dca3 写入错误参数；未找到 dca3 时按默认 AVS3DA 参数处理。
+            MEDIA_LOG_W("Invalid av3a child atom, stop scan at offset " PUBLIC_LOG_D64 ", size "
+                PUBLIC_LOG_U64, childOffset, childAtom.size);
+            break;
+        }
+        childAtom.dataSize = childAtom.size - sizeof(atomHeader);
+        if (childAtom.type == FourccType("dca3") && !foundDca3) {
+            dataOffset = childOffset + static_cast<int64_t>(sizeof(atomHeader));
+            dataSize = childAtom.dataSize;
+            foundDca3 = true;
+        }
+        if (childAtom.type == FourccType("btrt") && childAtom.dataSize >= AV3A_BTRT_MIN_DATA_SIZE) {
+            uint8_t btrtInfo[AV3A_BTRT_MAX_AND_AVG_BITRATE_SIZE];
+            if (lastTrack_ != nullptr && IsValidTrackIndex(mediaInfo_, lastTrack_->trackIndex) &&
+                dataReader_->ReadUintData(childOffset +
+                    static_cast<int64_t>(sizeof(atomHeader) + AV3A_BTRT_FIELD_SIZE),
+                    btrtInfo, sizeof(btrtInfo)) == Status::OK) {
+                ApplyAv3aBtrtBitrate(btrtInfo);
+            }
+        }
+        childOffset = childEndOffset;
+        ++childCount;
+    }
+    return Status::OK;
+}
+
+void MPEG4AtomParser::ApplyAv3aBtrtBitrate(const uint8_t* btrtInfo)
+{
+    // FFmpeg's upstream mov_read_btrt writes maxBitrate to codecpar->bit_rate, but the
+    // FFmpeg used here has no btrt reader and derives bit_rate from the sample data (an
+    // average). btrt avgBitrate matches that average semantics, so keep avgBitrate for
+    // consistency with ffmpeg_demuxer output; skip 0 so an empty btrt does not clear a
+    // bitrate derived from esds/stsd.
+    uint32_t avgBitrate = GetU32Value(&btrtInfo[AV3A_BTRT_FIELD_SIZE]);
+    if (avgBitrate > 0 && lastTrack_ != nullptr &&
+        IsValidTrackIndex(mediaInfo_, lastTrack_->trackIndex)) {
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::MEDIA_BITRATE>(
+            static_cast<int64_t>(avgBitrate));
+    }
 }
 
 Status MPEG4AtomParser::ParseDca3ContentType(DemuxerBitReader& bitReader, uint8_t contentType,
@@ -6149,6 +6361,7 @@ Status MPEG4AtomParser::ParseAtomHeader(MPEG4Atom& atom, std::string& typeStr, i
     FALSE_RETURN_V_MSG_E(ctx->dataOffset >= ctx->offset, Status::ERROR_INVALID_DATA,
         "Invalid atom header offset");
     atom.effectiveSize = atom.size;
+    atom.declaredSize = atom.size;
     uint64_t headerSize = static_cast<uint64_t>(ctx->dataOffset - ctx->offset);
     return ValidateAtomSourceRange(atom, typeStr, depth, ctx, headerSize);
 }
@@ -6240,13 +6453,10 @@ Status MPEG4AtomParser::HandleAtomSourceRange(MPEG4Atom& atom, const std::string
             FALSE_RETURN_V_MSG_E(remainingSize >= atomInfoSize, Status::ERROR_INVALID_DATA,
                 "Invalid trailing unknown atom size");
             atom.effectiveSize = remainingSize;
-            atom.trailingTrimmed = true;
             MEDIA_LOG_W("Trim trailing unknown atom: offset " PUBLIC_LOG_D64 ", type " PUBLIC_LOG_S
                 ", source size " PUBLIC_LOG_U64, ctx->offset, typeStr.c_str(), dataSourceSize);
         } else if (atomExceedsSource) {
-            MEDIA_LOG_E("Atom exceeds data source: offset " PUBLIC_LOG_D64 ", size " PUBLIC_LOG_U64
-                ", source size " PUBLIC_LOG_U64, ctx->offset, atom.size, dataSourceSize);
-            return Status::ERROR_INVALID_DATA;
+            return HandleUnknownChildAtomExceedingSource(atom, typeStr, depth, ctx, remainingSize);
         }
     }
     return Status::OK;
@@ -6317,20 +6527,19 @@ Status MPEG4AtomParser::MPEG4ParseAtom(int32_t depth, ParseContext* ctx)
         "Invalid atom effective size");
     FALSE_RETURN_V_MSG_E(atom.effectiveSize >= static_cast<uint64_t>(ctx->dataOffset - ctx->offset),
         Status::ERROR_INVALID_DATA, "Invalid atom effective size");
+    ret = ClampAtomToContainer(atom, atomTypeStr, ctx);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Clamp atom to container failed");
     atom.dataSize = atom.effectiveSize - static_cast<uint64_t>(ctx->dataOffset - ctx->offset);
-    // A trailing unknown atom trimmed to the source end is skipped by length without reading
-    // its payload, so the non-mdat payload limit does not apply to it.
-    if (!atom.trailingTrimmed && atom.type != MDAT_ATOM_TYPE &&
-        atom.dataSize > MAX_NON_MDAT_ATOM_PAYLOAD_SIZE) {
-        MEDIA_LOG_E("Non-mdat atom payload too large: type " PUBLIC_LOG_S ", payload " PUBLIC_LOG_U64
-            ", max " PUBLIC_LOG_U64, atomTypeStr.c_str(), atom.dataSize, MAX_NON_MDAT_ATOM_PAYLOAD_SIZE);
-        return Status::ERROR_INVALID_DATA;
-    }
     FALSE_RETURN_V_MSG_W(!IsUnsupportedFmp4Atom(atom.type),
         Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT, "Unsupported file: fmp4");
     // 使用函数指针查找和调用解析函数
     ParseFunction parseFunc = FindAtomParser(atom, ctx);
     if (parseFunc) {
+        if (atom.type != MDAT_ATOM_TYPE && atom.dataSize > MAX_NON_MDAT_ATOM_PAYLOAD_SIZE) {
+            MEDIA_LOG_E("Non-mdat atom payload too large: type " PUBLIC_LOG_S ", payload " PUBLIC_LOG_U64
+                ", max " PUBLIC_LOG_U64, atomTypeStr.c_str(), atom.dataSize, MAX_NON_MDAT_ATOM_PAYLOAD_SIZE);
+            return Status::ERROR_INVALID_DATA;
+        }
         if (atom.dataSize == 0 && IsToleratedEmptyAtom(atom.type)) {
             MEDIA_LOG_W("Ignore empty atom: " PUBLIC_LOG_S, atomTypeStr.c_str());
             ctx->offset += static_cast<int64_t>(atom.effectiveSize);
@@ -6339,14 +6548,65 @@ Status MPEG4AtomParser::MPEG4ParseAtom(int32_t depth, ParseContext* ctx)
         ret = (this->*parseFunc)(atom, depth, ctx);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Parse atom failed for type: " PUBLIC_LOG_S, atomTypeStr.c_str());
     } else {
-        // 无法识别的atom类型，跳过
-        SetHdrTypeInfo(atom);
-        FALSE_RETURN_V_MSG_E(atom.effectiveSize <= static_cast<uint64_t>(INT64_MAX) &&
-            static_cast<uint64_t>(ctx->offset) <= static_cast<uint64_t>(INT64_MAX) - atom.effectiveSize,
-            Status::ERROR_INVALID_DATA, "Invalid atom effective size");
-        ctx->offset += static_cast<int64_t>(atom.effectiveSize);
+        // 无法识别的 atom 类型，仅按长度跳过（SkipUnknownAtom 不读取 payload），超大未知
+        // 原子不会把数据读入内存，故豁免 MAX_NON_MDAT_ATOM_PAYLOAD_SIZE 上限；若未来在
+        // 该路径增加读取逻辑，需恢复上限校验。
+        return SkipUnknownAtom(atom, atomTypeStr, ctx);
     }
     return ret;
+}
+
+Status MPEG4AtomParser::ClampAtomToContainer(MPEG4Atom& atom, const std::string& typeStr, ParseContext* ctx)
+{
+    // FFmpeg mov_read_default clamps every child box to the remaining parent size
+    // (a.size = FFMIN(a.size, atom.size - total_size)) before dispatch, so a corrupted
+    // child size cannot make parsers jump past the container or read outside it.
+    // Mirror that here using the container end recorded by the caller.
+    if (ctx->containerEndOffset > ctx->offset) {
+        uint64_t containerRemaining = static_cast<uint64_t>(ctx->containerEndOffset - ctx->offset);
+        if (atom.effectiveSize > containerRemaining) {
+            FALSE_RETURN_V_MSG_E(containerRemaining >=
+                static_cast<uint64_t>(ctx->dataOffset - ctx->offset), Status::ERROR_INVALID_DATA,
+                "Invalid atom header exceeding container");
+            MEDIA_LOG_W("Clamp atom to container end: offset " PUBLIC_LOG_D64 ", type " PUBLIC_LOG_S
+                ", effective size " PUBLIC_LOG_U64, ctx->offset, typeStr.c_str(), containerRemaining);
+            atom.effectiveSize = containerRemaining;
+        }
+    }
+    // Propagate the trimmed/clamped size so parsers advancing by atom.size never jump
+    // past the available data, matching FFmpeg where parsers receive the clamped size.
+    if (atom.effectiveSize < atom.size) {
+        atom.size = atom.effectiveSize;
+    }
+    return Status::OK;
+}
+
+Status MPEG4AtomParser::SkipUnknownAtom(MPEG4Atom& atom, const std::string& typeStr, ParseContext* ctx)
+{
+    SetHdrTypeInfo(atom);
+    uint64_t dataSourceSize = 0;
+    bool sourceSizeKnown = dataSource_ != nullptr && dataSource_->GetSize(dataSourceSize) == Status::OK;
+    if (!sourceSizeKnown && atom.type != MDAT_ATOM_TYPE &&
+        atom.dataSize > MAX_NON_MDAT_ATOM_PAYLOAD_SIZE) {
+        MEDIA_LOG_E("Unknown atom payload too large without source size: type " PUBLIC_LOG_S
+            ", payload " PUBLIC_LOG_U64 ", max " PUBLIC_LOG_U64, typeStr.c_str(), atom.dataSize,
+            MAX_NON_MDAT_ATOM_PAYLOAD_SIZE);
+        return Status::ERROR_INVALID_DATA;
+    }
+    uint64_t skipSize = atom.effectiveSize;
+    if (ctx->containerEndOffset > ctx->offset) {
+        uint64_t containerRemaining = static_cast<uint64_t>(ctx->containerEndOffset - ctx->offset);
+        if (skipSize > containerRemaining) {
+            MEDIA_LOG_W("Clamp unknown atom to container end: offset " PUBLIC_LOG_D64 ", type " PUBLIC_LOG_S
+                ", skip size " PUBLIC_LOG_U64, ctx->offset, typeStr.c_str(), containerRemaining);
+            skipSize = containerRemaining;
+        }
+    }
+    FALSE_RETURN_V_MSG_E(skipSize <= static_cast<uint64_t>(INT64_MAX) &&
+        static_cast<uint64_t>(ctx->offset) <= static_cast<uint64_t>(INT64_MAX) - skipSize,
+        Status::ERROR_INVALID_DATA, "Invalid atom effective size");
+    ctx->offset += static_cast<int64_t>(skipSize);
+    return Status::OK;
 }
 
 auto MPEG4AtomParser::FindAtomParser(const MPEG4Atom& atom, ParseContext* ctx) -> ParseFunction
@@ -7236,25 +7496,14 @@ void MPEG4AtomParser::CalculateMPEG4Attributes()
             MEDIA_LOG_W("Skip invalid track metadata, trackIndex: " PUBLIC_LOG_U32, track->trackIndex);
             continue;
         }
+        ExportInvalidSampleEntryDefaults(track);
         if (NeedParseVideoInfo(track->sampleHelper->mimeType_, track->codecParms.trackType)) {
             CalculateVideoFrameRate(track);
             CalculateVideoDelay(track);
             CalculateCodecFrameRate(track);
         }
         if (NeedParseAudioInfo(track->sampleHelper->mimeType_, track->codecParms.trackType)) {
-            int32_t channelCount = 0;
-            AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
-            if (!mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout) &&
-                mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(channelCount) &&
-                // AVS3DA layout comes from the dca3 entry only; FFmpeg ParseAudioTrackInfo
-                // forces UNKNOWN for AVS3DA instead of the generic mask fallback.
-                (track->sampleHelper == nullptr ||
-                    track->sampleHelper->mimeType_ != MimeType::AUDIO_AVS3DA)) {
-                layout = Converter::GetDefaultChannelLayout(channelCount);
-                mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
-                mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
-            }
-            mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_BLOCK_ALIGN>(0);
+            CalculateAudioTrackInfo(track);
         }
         NormalizeAudioAttributes(track);
         if (track->codecParms.trackType == VIDEO_TYPE && track->sampleHelper != nullptr &&
@@ -7273,6 +7522,48 @@ void MPEG4AtomParser::CalculateMPEG4Attributes()
     SetStartTime();
     SetFileDuration();
     SetHEVCDefaultValue();
+}
+
+void MPEG4AtomParser::ExportInvalidSampleEntryDefaults(std::shared_ptr<Track> track)
+{
+    // A trak without a sample entry (e.g. only a tref reference stub, or an hdlr("soun")
+    // stub with no stsd) has no codec. FFmpeg mov_read_hdlr still derives codec_type from
+    // the handler (soun -> AUDIO) while mov_read_trak leaves codec_id NONE, so
+    // FFmpegDemuxer exposes such a stream as non-playable with MIME "invalid", codec
+    // "none" and audio defaults — including a tref-only stub whose handler is unknown
+    // (codec_type DATA / codec_id NONE). Mirror those keys so the track format matches;
+    // verified by TrackWithoutSampleEntryExportsInvalidDefaults_001 and
+    // SounHdlrWithoutSampleEntryExportsInvalidDefaults_001.
+    std::string mime;
+    if ((track->codecParms.trackType == INVALID_TYPE || track->codecParms.trackType == AUDIO_TYPE) &&
+        !track->stsdParsed && track->sampleHelper->mimeType_.empty() &&
+        !mediaInfo_.tracks[track->trackIndex].Get<Tag::MIME_TYPE>(mime)) {
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::MIME_TYPE>(std::string(MimeType::INVALID_TYPE));
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::ORIGINAL_CODEC_NAME>(std::string("none"));
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::INVALID_WIDTH);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_BITS_PER_CODED_SAMPLE>(0);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_BITS_PER_RAW_SAMPLE>(0);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_BLOCK_ALIGN>(0);
+    }
+}
+
+void MPEG4AtomParser::CalculateAudioTrackInfo(std::shared_ptr<Track> track)
+{
+    int32_t channelCount = 0;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    if (!mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout) &&
+        mediaInfo_.tracks[track->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(channelCount) &&
+        // AVS3DA layout comes from the dca3 entry only; FFmpeg ParseAudioTrackInfo
+        // forces UNKNOWN for AVS3DA instead of the generic mask fallback.
+        (track->sampleHelper == nullptr ||
+            track->sampleHelper->mimeType_ != MimeType::AUDIO_AVS3DA)) {
+        layout = Converter::GetDefaultChannelLayout(channelCount);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
+        mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
+    }
+    mediaInfo_.tracks[track->trackIndex].Set<Tag::AUDIO_BLOCK_ALIGN>(0);
 }
 
 void MPEG4AtomParser::SetTrackType(std::shared_ptr<Track> track)
@@ -7660,6 +7951,18 @@ void MPEG4AtomParser::UpdateTrackStartTime(const std::shared_ptr<Track>& track, 
         containerStartTimeForTrack = trackStartTime;
         return;
     }
+    // FFmpeg mov_fix_index returns early when nb_index_entries == 0, so a video track
+    // without a playable sample table keeps start_time AV_NOPTS_VALUE and ParseBaseTrackInfo
+    // omits track_start_time instead of exposing 0. SetStartTime defers such tracks and only
+    // fills them from the file-level start time when another stream provides one
+    // (fill_all_stream_timings); reaching this guard means no fallback exists, so omit the
+    // key. Audio/auxiliary tracks keep the 0 default, matching FFmpegDemuxer.
+    const bool hasPlayableSamples = track->sampleHelper != nullptr &&
+        !track->sampleHelper->IsSampleIndexEmpty();
+    if (track->codecParms.trackType == VIDEO_TYPE && !hasPlayableSamples) {
+        containerStartTimeForTrack = trackStartTime;
+        return;
+    }
     if (!track->editListEntries.empty()) {
         // FFmpeg mov_fix_index: start_time equals the sum of the leading empty edit
         // durations (mediaTime == -1); the first non-empty edit contributes 0. Durations
@@ -7697,10 +8000,22 @@ void MPEG4AtomParser::SetStartTime()
     int64_t minContainerStartTime = INT64_MAX;
     int64_t trackStartTime = 0;
     bool hasValidStartTime = false;
+    // FFmpeg fill_all_stream_timings (demux.c): a stream that kept start_time AV_NOPTS_VALUE
+    // (a video track without a usable sample table, whose mov_fix_index returned early) is
+    // filled from the file-level start_time when another stream provides one. Defer such
+    // tracks until the minimum across the sample-bearing tracks is known; when no other
+    // stream provides a start time the key stays omitted (UpdateTrackStartTime guard).
+    std::vector<std::shared_ptr<Track>> videoTracksWithoutSamples;
     for (auto track = firstTrack_; track; track = track->next) {
         int64_t containerStartTimeForTrack = INT64_MAX;
         trackStartTime = 0;
         if (IsImageMimeType(track->sampleHelper ? track->sampleHelper->mimeType_ : "")) {
+            continue;
+        }
+        const bool hasPlayableSamples = track->sampleHelper != nullptr &&
+            !track->sampleHelper->IsSampleIndexEmpty();
+        if (track->codecParms.trackType == VIDEO_TYPE && !hasPlayableSamples) {
+            videoTracksWithoutSamples.push_back(track);
             continue;
         }
         UpdateTrackStartTime(track, trackStartTime, containerStartTimeForTrack);
@@ -7712,6 +8027,11 @@ void MPEG4AtomParser::SetStartTime()
             minContainerStartTime = std::min(minContainerStartTime, containerStartTimeForTrack);
         } else {
             minContainerStartTime = std::min(minContainerStartTime, trackStartTime);
+        }
+    }
+    if (hasValidStartTime) {
+        for (const auto& track : videoTracksWithoutSamples) {
+            mediaInfo_.tracks[track->trackIndex].Set<Tag::MEDIA_START_TIME>(minStartTime);
         }
     }
     int64_t containerStartTime = (hasValidStartTime && minContainerStartTime != INT64_MAX) ? minContainerStartTime : 0;

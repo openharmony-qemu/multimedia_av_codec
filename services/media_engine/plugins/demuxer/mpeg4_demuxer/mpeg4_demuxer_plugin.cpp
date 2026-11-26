@@ -2044,9 +2044,8 @@ bool UpdatePacketDurationUs(const ReadSamplePacketContext& context, ReadSamplePa
     // duration stays 0, then compute_pkt_fields backfills the AAC frame size (av_get_audio_frame_duration)
     // only when the stream-info probe opened the AAC decoder (avctx->frame_size == 1024).
     // NormalizeAudioAttributes mirrors that probe window: it removes AUDIO_SAMPLE_PER_FRAME for
-    // tracks the interleaved probe never reached (dog_tail.mp4 / line58.mp4 last frame 0), and
-    // keeps it for reached tracks (video_audio_one_frame_test.mp4 / single_rk.mp4 / H264_3_720x1280.mp4
-    // last frame 21333/23219), so GetAacFrameDurationUs itself is the probe gate here.
+    // tracks the interleaved probe never reached, and
+    // keeps it for reached tracks, so GetAacFrameDurationUs itself is the probe gate here.
     if (attr.durationUs == 0 && GetAacFrameDurationUs(context, attr.durationUs)) {
         hasDuration = true;
     }
@@ -3210,10 +3209,14 @@ void MPEG4DemuxerPlugin::ConvertCsdToAnnexb(MPEG4AtomParser::Track& track, Meta 
     std::string mime;
     bool annexbReady = false;
     mediaInfo_.tracks[trackIndex].Get<Tag::MIME_TYPE>(mime);
-    // FFmpeg keeps the container CSD when no packet exists to initialize the
-    // parser. Do not convert an empty track's hvcC/avcC into Annex-B here.
+    // FFmpegDemuxer converts an AVC track's container avcC into Annex-B at bitstream-filter
+    // init (h264_mp4toannexb_init) even when the track has no readable samples, while HEVC/VVC
+    // keep the container hvcC/vvcC (their parser path only converts packets). Mirror that here:
+    // allow the CSD conversion for AVC regardless of the sample table; keep the sample guard
+    // for HEVC/VVC so an empty track keeps the container CSD, matching FFmpegDemuxer.
     bool hasSamples = track.sampleHelper != nullptr && !track.sampleHelper->IsSampleIndexEmpty();
-    if (hasSamples && HaveValidParser(mime) && streamParsers_ != nullptr &&
+    bool allowEmptyTrackCsdConvert = mime == MimeType::VIDEO_AVC;
+    if ((hasSamples || allowEmptyTrackCsdConvert) && HaveValidParser(mime) && streamParsers_ != nullptr &&
         streamParsers_->ParserIsCreated(trackIndex) && !streamParsers_->ParserIsInited(trackIndex)) {
         if (extradata == nullptr || extradataSize <= 0 ||
             !streamParsers_->ConvertExtraDataToAnnexb(trackIndex, extradata, extradataSize)) {
@@ -3232,7 +3235,11 @@ void MPEG4DemuxerPlugin::ConvertCsdToAnnexb(MPEG4AtomParser::Track& track, Meta 
         track.codecParms.annexbExtradataSize = extradataSize;
         track.codecParms.hasValidExtradata = true;
         if (parseVideoMetadataFromCsd && annexbReady) {
-            if (mime == MimeType::VIDEO_AVC) {
+            // 与 FFmpeg 对齐：SPS 解析出的尺寸/SAR 仅在真正解析到首帧后生效；空轨/首帧
+            // 不可用时 FF 只用 stsd 容器信息（无首帧就不会用 SPS 更新 codecpar），CSD-only
+            // 路径同样跳过，避免上报 FF 不存在的 SPS 派生字段。首帧路径（GetSingleTrackInfo）
+            // 已在调用前校验 FirstFrameValid，这里只补 CSD-only 路径的门禁。
+            if (mime == MimeType::VIDEO_AVC && FirstFrameValid(trackIndex)) {
                 ParseAVCMetadataInfo(track, format);
             } else if (mime == MimeType::VIDEO_HEVC) {
                 ParseHEVCMetadataInfo(track, format);

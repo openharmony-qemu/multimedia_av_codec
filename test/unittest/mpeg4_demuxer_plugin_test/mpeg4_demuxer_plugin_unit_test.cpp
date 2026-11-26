@@ -1422,6 +1422,423 @@ std::vector<uint8_t> BuildMinimalMp4WithZeroCountSttsAndUlaw()
     return file;
 }
 
+std::vector<uint8_t> BuildFtypAtom()
+{
+    std::vector<uint8_t> payload;
+    AppendU32(payload, 0x69736F6D); // "isom"
+    AppendU32(payload, 0); // minor version
+    auto ftyp = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("ftyp"), false);
+    ftyp.insert(ftyp.end(), payload.begin(), payload.end());
+    return ftyp;
+}
+
+std::vector<uint8_t> BuildMinimalMvhdAtom()
+{
+    constexpr uint32_t identityMatrix[] = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
+    std::vector<uint8_t> payload;
+    AppendU32(payload, 0); // version/flags
+    AppendU32(payload, 0); // creation time
+    AppendU32(payload, 0); // modification time
+    AppendU32(payload, 1000); // timescale
+    AppendU32(payload, 0); // duration
+    AppendU32(payload, 0x00010000); // rate
+    AppendU32(payload, 0x01000000); // volume(2) + reserved(2)
+    AppendU32(payload, 0); // reserved
+    AppendU32(payload, 0); // reserved
+    for (uint32_t matrixValue : identityMatrix) {
+        AppendU32(payload, matrixValue);
+    }
+    for (uint32_t i = 0; i < 6; ++i) {
+        AppendU32(payload, 0); // pre_defined
+    }
+    AppendU32(payload, 2); // next track id
+    auto mvhd = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("mvhd"), false);
+    mvhd.insert(mvhd.end(), payload.begin(), payload.end());
+    return mvhd;
+}
+
+std::vector<uint8_t> BuildMinimalMdhdAtom(uint32_t timeScale)
+{
+    std::vector<uint8_t> payload;
+    AppendU32(payload, 0); // version/flags
+    AppendU32(payload, 0); // creation time
+    AppendU32(payload, 0); // modification time
+    AppendU32(payload, timeScale);
+    AppendU32(payload, 0); // duration
+    AppendU16(payload, 0); // language
+    AppendU16(payload, 0); // quality
+    auto mdhd = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("mdhd"), false);
+    mdhd.insert(mdhd.end(), payload.begin(), payload.end());
+    return mdhd;
+}
+
+std::vector<uint8_t> BuildMinimalHdlrAtom(uint32_t handlerType)
+{
+    std::vector<uint8_t> payload;
+    AppendU32(payload, 0); // version/flags
+    AppendU32(payload, 0); // pre_defined
+    AppendU32(payload, handlerType);
+    AppendU32(payload, 0); // reserved
+    AppendU32(payload, 0); // reserved
+    AppendU32(payload, 0); // reserved
+    auto hdlr = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("hdlr"), false);
+    hdlr.insert(hdlr.end(), payload.begin(), payload.end());
+    return hdlr;
+}
+
+std::vector<uint8_t> BuildMinimalAvc1SampleEntry(uint32_t width, uint32_t height)
+{
+    constexpr size_t videoEntryFixedSize = 78; // 视频sample entry固定字段大小（不含size+fourcc）
+    std::vector<uint8_t> entryPayload(videoEntryFixedSize, 0);
+    WriteU16(entryPayload, 24, static_cast<uint16_t>(width));
+    WriteU16(entryPayload, 26, static_cast<uint16_t>(height));
+    auto entry = BuildAtomHeader(entryPayload.size(), Plugins::MPEG4::FourccType("avc1"), false);
+    entry.insert(entry.end(), entryPayload.begin(), entryPayload.end());
+    return entry;
+}
+
+std::vector<uint8_t> BuildStsdWithAvc1(uint32_t width, uint32_t height)
+{
+    std::vector<uint8_t> stsdPayload;
+    AppendU32(stsdPayload, 0); // version/flags
+    AppendU32(stsdPayload, 1); // entry count
+    auto entry = BuildMinimalAvc1SampleEntry(width, height);
+    stsdPayload.insert(stsdPayload.end(), entry.begin(), entry.end());
+    auto stsd = BuildAtomHeader(stsdPayload.size(), Plugins::MPEG4::FourccType("stsd"), false);
+    stsd.insert(stsd.end(), stsdPayload.begin(), stsdPayload.end());
+    return stsd;
+}
+
+std::vector<uint8_t> BuildMinimalEmptyEditElstAtom()
+{
+    std::vector<uint8_t> payload;
+    AppendU32(payload, 0); // version/flags
+    AppendU32(payload, 1); // entry count
+    AppendU32(payload, 40); // segment duration
+    AppendU32(payload, 0xFFFFFFFF); // media time -1: empty edit
+    AppendU32(payload, 0x00010000); // media rate 1.0
+    auto elst = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("elst"), false);
+    elst.insert(elst.end(), payload.begin(), payload.end());
+    return elst;
+}
+
+std::vector<uint8_t> BuildEdtsWithEmptyEdit()
+{
+    auto elst = BuildMinimalEmptyEditElstAtom();
+    auto edts = BuildAtomHeader(elst.size(), Plugins::MPEG4::FourccType("edts"), false);
+    edts.insert(edts.end(), elst.begin(), elst.end());
+    return edts;
+}
+
+// edts{elst(declared 0x4000001C, actual payload holds one edit entry)}: 仿 mp4_malloc_fail.mp4 的损坏结构
+std::vector<uint8_t> BuildEdtsWithOverrunElst()
+{
+    std::vector<uint8_t> edtsPayload;
+    AppendU32(edtsPayload, 0x4000001C); // elst declared size, far beyond the edts container
+    AppendU32(edtsPayload, static_cast<uint32_t>(Plugins::MPEG4::FourccType("elst")));
+    AppendU32(edtsPayload, 0); // version/flags
+    AppendU32(edtsPayload, 1); // entry count
+    AppendU32(edtsPayload, 3024); // segment duration
+    AppendU32(edtsPayload, 2); // media time
+    AppendU32(edtsPayload, 0x00010000); // media rate 1.0
+    auto edts = BuildAtomHeader(edtsPayload.size(), Plugins::MPEG4::FourccType("edts"), false);
+    edts.insert(edts.end(), edtsPayload.begin(), edtsPayload.end());
+    return edts;
+}
+
+std::vector<uint8_t> BuildMp4WithTruncatedMoovAndOverrunElst()
+{
+    constexpr uint32_t moovExtraDeclaredBytes = 256;
+    std::vector<uint8_t> trakPayload;
+    auto edts = BuildEdtsWithOverrunElst();
+    trakPayload.insert(trakPayload.end(), edts.begin(), edts.end());
+    auto trak = BuildAtomHeader(trakPayload.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), trakPayload.begin(), trakPayload.end());
+    std::vector<uint8_t> moovPayload;
+    auto mvhd = BuildMinimalMvhdAtom();
+    moovPayload.insert(moovPayload.end(), mvhd.begin(), mvhd.end());
+    moovPayload.insert(moovPayload.end(), trak.begin(), trak.end());
+    auto ftyp = BuildFtypAtom();
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    // moov 声明的大小比文件实际多 moovExtraDeclaredBytes，触发 root 级裁剪
+    AppendU32(file, static_cast<uint32_t>(moovPayload.size() + MP4_ATOM_HEADER_SIZE + moovExtraDeclaredBytes));
+    AppendU32(file, static_cast<uint32_t>(Plugins::MPEG4::FourccType("moov")));
+    file.insert(file.end(), moovPayload.begin(), moovPayload.end());
+    return file;
+}
+
+// moov{mvhd + trak{edts{elst}, mdia{mdhd, hdlr(vide), minf{stbl{stsd{avc1}}}}}}，无任何 sample table
+std::vector<uint8_t> BuildMp4WithVideoTrackNoSamples()
+{
+    constexpr uint32_t videoTimeScale = 12800;
+    constexpr uint32_t videoWidth = 640;
+    constexpr uint32_t videoHeight = 360;
+    std::vector<uint8_t> trakPayload;
+    auto edts = BuildEdtsWithEmptyEdit();
+    trakPayload.insert(trakPayload.end(), edts.begin(), edts.end());
+    std::vector<uint8_t> stblPayload;
+    auto stsd = BuildStsdWithAvc1(videoWidth, videoHeight);
+    stblPayload.insert(stblPayload.end(), stsd.begin(), stsd.end());
+    auto stbl = BuildAtomHeader(stblPayload.size(), Plugins::MPEG4::FourccType("stbl"), false);
+    stbl.insert(stbl.end(), stblPayload.begin(), stblPayload.end());
+    auto minf = BuildAtomHeader(stbl.size(), Plugins::MPEG4::FourccType("minf"), false);
+    minf.insert(minf.end(), stbl.begin(), stbl.end());
+    std::vector<uint8_t> mdiaPayload;
+    auto mdhd = BuildMinimalMdhdAtom(videoTimeScale);
+    mdiaPayload.insert(mdiaPayload.end(), mdhd.begin(), mdhd.end());
+    auto hdlr = BuildMinimalHdlrAtom(static_cast<uint32_t>(Plugins::MPEG4::FourccType("vide")));
+    mdiaPayload.insert(mdiaPayload.end(), hdlr.begin(), hdlr.end());
+    mdiaPayload.insert(mdiaPayload.end(), minf.begin(), minf.end());
+    auto mdia = BuildAtomHeader(mdiaPayload.size(), Plugins::MPEG4::FourccType("mdia"), false);
+    mdia.insert(mdia.end(), mdiaPayload.begin(), mdiaPayload.end());
+    trakPayload.insert(trakPayload.end(), mdia.begin(), mdia.end());
+    auto trak = BuildAtomHeader(trakPayload.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), trakPayload.begin(), trakPayload.end());
+    std::vector<uint8_t> moovPayload;
+    auto mvhd = BuildMinimalMvhdAtom();
+    moovPayload.insert(moovPayload.end(), mvhd.begin(), mvhd.end());
+    moovPayload.insert(moovPayload.end(), trak.begin(), trak.end());
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    auto ftyp = BuildFtypAtom();
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
+}
+
+// 以下三个构造 helper 定义在本文件后部，但 BuildVideoTrackWithSamples 已先使用，
+// 前置声明保证本文件可独立编译。
+std::vector<uint8_t> BuildSttsData(const std::vector<std::pair<uint32_t, uint32_t>>& entries);
+std::vector<uint8_t> BuildStscData(const std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>& entries);
+std::vector<uint8_t> BuildStszData(uint32_t defaultSampleSize, uint32_t sampleCount,
+    const std::vector<uint32_t>& sampleSizes);
+
+// moov{mvhd + trak0{edts(empty edit), mdia{mdhd, hdlr(vide), minf{stbl{stsd{avc1}}}}}（无 sample table）
+//     + trak1{mdia{mdhd, hdlr(vide), minf{stbl{stsd{avc1}, stts, stsc, stsz, stco}}}}（有 sample）}，
+// 仿 noframe.mp4：视频轨无 sample 但有其他轨提供文件级 start_time，FFmpeg fill_all_stream_timings
+// 会为该轨补上文件级 start_time。
+std::vector<uint8_t> BuildVideoTrackWithSamples()
+{
+    constexpr uint32_t videoTimeScale = 12800;
+    constexpr uint32_t videoWidth = 640;
+    constexpr uint32_t videoHeight = 360;
+    std::vector<uint8_t> stsd = BuildStsdWithAvc1(videoWidth, videoHeight);
+    std::vector<uint8_t> sttsPayload = BuildSttsData({{1U, 1024U}});
+    auto stts = BuildAtomHeader(sttsPayload.size(), Plugins::MPEG4::FourccType("stts"), false);
+    stts.insert(stts.end(), sttsPayload.begin(), sttsPayload.end());
+    std::vector<uint8_t> stscPayload = BuildStscData({{1U, 1U, 1U}});
+    auto stsc = BuildAtomHeader(stscPayload.size(), Plugins::MPEG4::FourccType("stsc"), false);
+    stsc.insert(stsc.end(), stscPayload.begin(), stscPayload.end());
+    std::vector<uint8_t> stszPayload = BuildStszData(0, 1, {1024U});
+    auto stsz = BuildAtomHeader(stszPayload.size(), Plugins::MPEG4::FourccType("stsz"), false);
+    stsz.insert(stsz.end(), stszPayload.begin(), stszPayload.end());
+    std::vector<uint8_t> stcoPayload;
+    AppendU32(stcoPayload, 0); // version/flags
+    AppendU32(stcoPayload, 1); // entry count
+    AppendU32(stcoPayload, 0); // chunk offset（仅索引，解析阶段不读样本数据）
+    auto stco = BuildAtomHeader(stcoPayload.size(), Plugins::MPEG4::FourccType("stco"), false);
+    stco.insert(stco.end(), stcoPayload.begin(), stcoPayload.end());
+    std::vector<uint8_t> stblPayload;
+    stblPayload.insert(stblPayload.end(), stsd.begin(), stsd.end());
+    stblPayload.insert(stblPayload.end(), stts.begin(), stts.end());
+    stblPayload.insert(stblPayload.end(), stsc.begin(), stsc.end());
+    stblPayload.insert(stblPayload.end(), stsz.begin(), stsz.end());
+    stblPayload.insert(stblPayload.end(), stco.begin(), stco.end());
+    auto stbl = BuildAtomHeader(stblPayload.size(), Plugins::MPEG4::FourccType("stbl"), false);
+    stbl.insert(stbl.end(), stblPayload.begin(), stblPayload.end());
+    auto minf = BuildAtomHeader(stbl.size(), Plugins::MPEG4::FourccType("minf"), false);
+    minf.insert(minf.end(), stbl.begin(), stbl.end());
+    std::vector<uint8_t> mdiaPayload;
+    auto mdhd = BuildMinimalMdhdAtom(videoTimeScale);
+    mdiaPayload.insert(mdiaPayload.end(), mdhd.begin(), mdhd.end());
+    auto hdlr = BuildMinimalHdlrAtom(static_cast<uint32_t>(Plugins::MPEG4::FourccType("vide")));
+    mdiaPayload.insert(mdiaPayload.end(), hdlr.begin(), hdlr.end());
+    mdiaPayload.insert(mdiaPayload.end(), minf.begin(), minf.end());
+    auto mdia = BuildAtomHeader(mdiaPayload.size(), Plugins::MPEG4::FourccType("mdia"), false);
+    mdia.insert(mdia.end(), mdiaPayload.begin(), mdiaPayload.end());
+    auto trak = BuildAtomHeader(mdia.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), mdia.begin(), mdia.end());
+    return trak;
+}
+
+std::vector<uint8_t> BuildMp4WithVideoNoSamplesAndSamplesTrack()
+{
+    constexpr uint32_t videoTimeScale = 12800;
+    constexpr uint32_t videoWidth = 640;
+    constexpr uint32_t videoHeight = 360;
+    std::vector<uint8_t> trak0Payload;
+    auto edts = BuildEdtsWithEmptyEdit();
+    trak0Payload.insert(trak0Payload.end(), edts.begin(), edts.end());
+    std::vector<uint8_t> stblPayload;
+    auto stsd = BuildStsdWithAvc1(videoWidth, videoHeight);
+    stblPayload.insert(stblPayload.end(), stsd.begin(), stsd.end());
+    auto stbl = BuildAtomHeader(stblPayload.size(), Plugins::MPEG4::FourccType("stbl"), false);
+    stbl.insert(stbl.end(), stblPayload.begin(), stblPayload.end());
+    auto minf = BuildAtomHeader(stbl.size(), Plugins::MPEG4::FourccType("minf"), false);
+    minf.insert(minf.end(), stbl.begin(), stbl.end());
+    std::vector<uint8_t> mdiaPayload;
+    auto mdhd = BuildMinimalMdhdAtom(videoTimeScale);
+    mdiaPayload.insert(mdiaPayload.end(), mdhd.begin(), mdhd.end());
+    auto hdlr = BuildMinimalHdlrAtom(static_cast<uint32_t>(Plugins::MPEG4::FourccType("vide")));
+    mdiaPayload.insert(mdiaPayload.end(), hdlr.begin(), hdlr.end());
+    mdiaPayload.insert(mdiaPayload.end(), minf.begin(), minf.end());
+    auto mdia = BuildAtomHeader(mdiaPayload.size(), Plugins::MPEG4::FourccType("mdia"), false);
+    mdia.insert(mdia.end(), mdiaPayload.begin(), mdiaPayload.end());
+    trak0Payload.insert(trak0Payload.end(), mdia.begin(), mdia.end());
+    auto trak0 = BuildAtomHeader(trak0Payload.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak0.insert(trak0.end(), trak0Payload.begin(), trak0Payload.end());
+    auto trak1 = BuildVideoTrackWithSamples();
+    std::vector<uint8_t> moovPayload;
+    auto mvhd = BuildMinimalMvhdAtom();
+    moovPayload.insert(moovPayload.end(), mvhd.begin(), mvhd.end());
+    moovPayload.insert(moovPayload.end(), trak0.begin(), trak0.end());
+    moovPayload.insert(moovPayload.end(), trak1.begin(), trak1.end());
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    auto ftyp = BuildFtypAtom();
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
+}
+
+std::vector<uint8_t> BuildStszAtom(uint32_t sampleSize, const std::vector<uint32_t>& sizes)
+{
+    std::vector<uint8_t> payload;
+    AppendU32(payload, 0); // version/flags
+    AppendU32(payload, sampleSize);
+    AppendU32(payload, static_cast<uint32_t>(sizes.size()));
+    for (uint32_t size : sizes) {
+        AppendU32(payload, size);
+    }
+    auto stsz = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("stsz"), false);
+    stsz.insert(stsz.end(), payload.begin(), payload.end());
+    return stsz;
+}
+
+std::vector<uint8_t> BuildPaspAtom(uint32_t hSpacing, uint32_t vSpacing)
+{
+    std::vector<uint8_t> payload;
+    AppendU32(payload, hSpacing);
+    AppendU32(payload, vSpacing);
+    auto pasp = BuildAtomHeader(payload.size(), Plugins::MPEG4::FourccType("pasp"), false);
+    pasp.insert(pasp.end(), payload.begin(), payload.end());
+    return pasp;
+}
+
+std::vector<uint8_t> BuildStsdWithAvc1AndPasp(uint32_t width, uint32_t height,
+    uint32_t hSpacing, uint32_t vSpacing)
+{
+    std::vector<uint8_t> stsdPayload;
+    AppendU32(stsdPayload, 0); // version/flags
+    AppendU32(stsdPayload, 1); // entry count
+    auto entry = BuildMinimalAvc1SampleEntry(width, height);
+    auto pasp = BuildPaspAtom(hSpacing, vSpacing);
+    entry.insert(entry.end(), pasp.begin(), pasp.end());
+    stsdPayload.insert(stsdPayload.end(), entry.begin(), entry.end());
+    auto stsd = BuildAtomHeader(stsdPayload.size(), Plugins::MPEG4::FourccType("stsd"), false);
+    stsd.insert(stsd.end(), stsdPayload.begin(), stsdPayload.end());
+    return stsd;
+}
+
+// moov{mvhd + trak{mdia{mdhd(正常) + hdlr + minf{stbl{stsd(avc1+pasp) + stsz(声明 2 个样本)}}}}}，
+// 无 stts/stsc/stco：stsz 声明样本数但样本表结构不一致（broken header），仿 mp4_malloc_fail.mp4；
+// mdhd 正常用于验证 FFmpeg sanity_checks 优先于 mdhd（broken 时帧率=90000 而非 mdhd timescale）。
+std::vector<uint8_t> BuildMp4WithVideoNoSamplesAndBrokenStsz()
+{
+    constexpr uint32_t videoTimeScale = 12800;
+    constexpr uint32_t videoWidth = 640;
+    constexpr uint32_t videoHeight = 360;
+    std::vector<uint8_t> stblPayload;
+    auto stsd = BuildStsdWithAvc1AndPasp(videoWidth, videoHeight, 1, 1);
+    stblPayload.insert(stblPayload.end(), stsd.begin(), stsd.end());
+    std::vector<uint32_t> sampleSizes = {100, 200};
+    auto stsz = BuildStszAtom(0, sampleSizes);
+    stblPayload.insert(stblPayload.end(), stsz.begin(), stsz.end());
+    auto stbl = BuildAtomHeader(stblPayload.size(), Plugins::MPEG4::FourccType("stbl"), false);
+    stbl.insert(stbl.end(), stblPayload.begin(), stblPayload.end());
+    auto minf = BuildAtomHeader(stbl.size(), Plugins::MPEG4::FourccType("minf"), false);
+    minf.insert(minf.end(), stbl.begin(), stbl.end());
+    std::vector<uint8_t> mdiaPayload;
+    auto mdhd = BuildMinimalMdhdAtom(videoTimeScale);
+    mdiaPayload.insert(mdiaPayload.end(), mdhd.begin(), mdhd.end());
+    auto hdlr = BuildMinimalHdlrAtom(static_cast<uint32_t>(Plugins::MPEG4::FourccType("vide")));
+    mdiaPayload.insert(mdiaPayload.end(), hdlr.begin(), hdlr.end());
+    mdiaPayload.insert(mdiaPayload.end(), minf.begin(), minf.end());
+    auto mdia = BuildAtomHeader(mdiaPayload.size(), Plugins::MPEG4::FourccType("mdia"), false);
+    mdia.insert(mdia.end(), mdiaPayload.begin(), mdiaPayload.end());
+    std::vector<uint8_t> trakPayload;
+    trakPayload.insert(trakPayload.end(), mdia.begin(), mdia.end());
+    auto trak = BuildAtomHeader(trakPayload.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), trakPayload.begin(), trakPayload.end());
+    std::vector<uint8_t> moovPayload;
+    auto mvhd = BuildMinimalMvhdAtom();
+    moovPayload.insert(moovPayload.end(), mvhd.begin(), mvhd.end());
+    moovPayload.insert(moovPayload.end(), trak.begin(), trak.end());
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    auto ftyp = BuildFtypAtom();
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
+}
+
+// moov{mvhd + trak{tref{一个空的 size=8 引用}}}，无 mdia/sample entry，仿 poc_tref_recursive_depth500000.m4a
+std::vector<uint8_t> BuildMp4WithTrefOnlyTrack()
+{
+    std::vector<uint8_t> trefPayload;
+    AppendU32(trefPayload, 8); // empty reference sub-atom size
+    AppendU32(trefPayload, static_cast<uint32_t>(Plugins::MPEG4::FourccType("tref")));
+    auto tref = BuildAtomHeader(trefPayload.size(), Plugins::MPEG4::FourccType("tref"), false);
+    tref.insert(tref.end(), trefPayload.begin(), trefPayload.end());
+    std::vector<uint8_t> trakPayload;
+    trakPayload.insert(trakPayload.end(), tref.begin(), tref.end());
+    auto trak = BuildAtomHeader(trakPayload.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), trakPayload.begin(), trakPayload.end());
+    std::vector<uint8_t> moovPayload;
+    auto mvhd = BuildMinimalMvhdAtom();
+    moovPayload.insert(moovPayload.end(), mvhd.begin(), mvhd.end());
+    moovPayload.insert(moovPayload.end(), trak.begin(), trak.end());
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    auto ftyp = BuildFtypAtom();
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
+}
+
+// moov{mvhd + trak{mdia{mdhd + hdlr(soun)}}}，无 stsd/sample entry，仿 poc_tref_recursive_depth500000.m4a 尾部
+std::vector<uint8_t> BuildMp4WithSounHdlrNoSampleEntry()
+{
+    constexpr uint32_t audioTimeScale = 48000;
+    std::vector<uint8_t> mdiaPayload;
+    auto mdhd = BuildMinimalMdhdAtom(audioTimeScale);
+    mdiaPayload.insert(mdiaPayload.end(), mdhd.begin(), mdhd.end());
+    auto hdlr = BuildMinimalHdlrAtom(static_cast<uint32_t>(Plugins::MPEG4::FourccType("soun")));
+    mdiaPayload.insert(mdiaPayload.end(), hdlr.begin(), hdlr.end());
+    auto mdia = BuildAtomHeader(mdiaPayload.size(), Plugins::MPEG4::FourccType("mdia"), false);
+    mdia.insert(mdia.end(), mdiaPayload.begin(), mdiaPayload.end());
+    std::vector<uint8_t> trakPayload;
+    trakPayload.insert(trakPayload.end(), mdia.begin(), mdia.end());
+    auto trak = BuildAtomHeader(trakPayload.size(), Plugins::MPEG4::FourccType("trak"), false);
+    trak.insert(trak.end(), trakPayload.begin(), trakPayload.end());
+    std::vector<uint8_t> moovPayload;
+    auto mvhd = BuildMinimalMvhdAtom();
+    moovPayload.insert(moovPayload.end(), mvhd.begin(), mvhd.end());
+    moovPayload.insert(moovPayload.end(), trak.begin(), trak.end());
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    auto ftyp = BuildFtypAtom();
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
+    return file;
+}
+
 std::shared_ptr<DemuxerDataReader> CreateReaderForBytes(const std::vector<uint8_t>& data)
 {
     auto dataSource = std::make_shared<ShortReadDataSource>(data, std::max<size_t>(data.size(), 1));
@@ -1488,33 +1905,10 @@ std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
 {
     // ftyp + moov{mvhd} is enough for MPEG4ParseHeader to mark moovFound_ and then scan to EOF,
     // where fewer than DEFAULT_HEAD_SIZE (8) trailing bytes must be tolerated like FFmpeg.
-    constexpr uint32_t identityMatrix[] = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
-    std::vector<uint8_t> mvhdPayload;
-    AppendU32(mvhdPayload, 0); // version/flags
-    AppendU32(mvhdPayload, 0); // creation time
-    AppendU32(mvhdPayload, 0); // modification time
-    AppendU32(mvhdPayload, 1000); // timescale
-    AppendU32(mvhdPayload, 0); // duration
-    AppendU32(mvhdPayload, 0x00010000); // rate
-    AppendU32(mvhdPayload, 0x01000000); // volume(2) + reserved(2)
-    AppendU32(mvhdPayload, 0); // reserved
-    AppendU32(mvhdPayload, 0); // reserved
-    for (uint32_t matrixValue : identityMatrix) {
-        AppendU32(mvhdPayload, matrixValue);
-    }
-    for (uint32_t i = 0; i < 6; ++i) {
-        AppendU32(mvhdPayload, 0); // pre_defined
-    }
-    AppendU32(mvhdPayload, 2); // next track id
-    auto mvhd = BuildAtomHeader(mvhdPayload.size(), Plugins::MPEG4::FourccType("mvhd"), false);
-    mvhd.insert(mvhd.end(), mvhdPayload.begin(), mvhdPayload.end());
+    auto mvhd = BuildMinimalMvhdAtom();
     auto moov = BuildAtomHeader(mvhd.size(), Plugins::MPEG4::FourccType("moov"), false);
     moov.insert(moov.end(), mvhd.begin(), mvhd.end());
-    std::vector<uint8_t> ftypPayload;
-    AppendU32(ftypPayload, 0x69736F6D); // "isom"
-    AppendU32(ftypPayload, 0); // minor version
-    auto ftyp = BuildAtomHeader(ftypPayload.size(), Plugins::MPEG4::FourccType("ftyp"), false);
-    ftyp.insert(ftyp.end(), ftypPayload.begin(), ftypPayload.end());
+    auto ftyp = BuildFtypAtom();
     std::vector<uint8_t> file;
     file.insert(file.end(), ftyp.begin(), ftyp.end());
     file.insert(file.end(), moov.begin(), moov.end());
@@ -2056,6 +2450,7 @@ static const std::vector<KnownSetDataSourceDiffResource> g_knownSetDataSourceDif
     {TEST_DEMUXER_RESOURCE_DIR + "/audiovivid_hdrvivid_2s.mp4", {"csd", "outChannelLayout", "channelLayout"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/camera.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/camera_h265_aac_rotate270.mp4", {"csd"}},
+    {TEST_DEMUXER_RESOURCE_DIR + "/demuxer_parser_hdr_2_hevc.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/h264_double_video_audio.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/h265_fmp4.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/h265_opus_ch7.1.mp4", {"csd"}},
@@ -2071,6 +2466,7 @@ static const std::vector<KnownSetDataSourceDiffResource> g_knownSetDataSourceDif
     {TEST_DEMUXER_RESOURCE_DIR + "/hoa3_16bit_48000Hz_640kbps.mp4",
         {"outChannelLayout", "smpFmt", "smpFrm", "bitsPerRawSmp", "channelLayout"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/multi_trk.mov", {"csd"}},
+    {TEST_DEMUXER_RESOURCE_DIR + "/Muxer_Auxiliary.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/muxer_auxl_265.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/noframe.mp4", {"csd"}},
     {TEST_DEMUXER_RESOURCE_DIR + "/stereo_16bit_48000Hz_32kbps.mp4",
@@ -10826,6 +11222,650 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest,
     ctx.dataOffset = 0;
 
     EXPECT_EQ(parser.ParseContainerAtom(containerAtom, 0, &ctx), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ContainerChildOverrunClampedToContainerEnd_001
+ * @tc.desc: Verify a known child atom declaring a size beyond the container is clamped to the
+ *           container end when the parent moov is source-trimmed, like FFmpeg mov_read_default
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ContainerChildOverrunClampedToContainerEnd_001,
+    TestSize.Level1)
+{
+    // edts{ elst(declared 0x4000001C, actual payload holds one edit entry) }
+    std::vector<uint8_t> data;
+    AppendU32(data, 36); // edts size
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("edts")));
+    AppendU32(data, 1073741852); // elst declared size, far beyond the 36-byte edts
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("elst")));
+    AppendU32(data, 0); // version/flags
+    AppendU32(data, 1); // entry count
+    AppendU32(data, 3024); // segment duration
+    AppendU32(data, 2); // media time
+    AppendU32(data, 0x00010000); // media rate 1.0
+    AtomParserTestContext test(data);
+    ASSERT_EQ(test.parser.InitCurrentTrackForTrak(), Status::OK);
+    test.parser.allowTruncatedMoovChildren_ = true;
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom containerAtom;
+    containerAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("edts"));
+    containerAtom.size = data.size();
+    containerAtom.effectiveSize = data.size();
+    containerAtom.dataSize = data.size() - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = sizeof(uint32_t) * 2;
+
+    EXPECT_EQ(test.parser.ParseContainerAtom(containerAtom, 1, &ctx), Status::OK);
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(data.size()));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ContainerKnownChildOverrunWithoutTrimRejected_001
+ * @tc.desc: Verify a known child atom overrunning the container still fails when the parent
+ *           moov is not source-trimmed (safety guard, not a DoS/over-read path)
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ContainerKnownChildOverrunWithoutTrimRejected_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 36);
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("edts")));
+    AppendU32(data, 1073741852);
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("elst")));
+    data.resize(36, 0);
+    AtomParserTestContext test(data);
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom containerAtom;
+    containerAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("edts"));
+    containerAtom.size = data.size();
+    containerAtom.effectiveSize = data.size();
+    containerAtom.dataSize = data.size() - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = sizeof(uint32_t) * 2;
+
+    EXPECT_EQ(test.parser.ParseContainerAtom(containerAtom, 1, &ctx), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_UnknownChildAtomExceedingSourceSkipped_001
+ * @tc.desc: Verify an unknown child atom whose declared size exceeds the data source is
+ *           trimmed to the remaining source bytes and skipped, like FFmpeg
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_UnknownChildAtomExceedingSourceSkipped_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 0x40000000); // declared size far beyond the source
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("zzzz")));
+    data.resize(16, 0);
+    AtomParserTestContext test(data);
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+
+    EXPECT_EQ(test.parser.MPEG4ParseAtom(1, &ctx), Status::OK);
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(data.size()));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_UnknownChildAtomOverrunClampedInContainer_001
+ * @tc.desc: Verify an unknown child atom overrunning its container is clamped to the container
+ *           end and skipped (e.g. garbage trailing a damaged video sample entry)
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_UnknownChildAtomOverrunClampedInContainer_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 32); // container size
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("minf")));
+    AppendU32(data, 0x40000000); // unknown child declared size
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("zzzz")));
+    data.resize(32, 0);
+    AtomParserTestContext test(data);
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom containerAtom;
+    containerAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("minf"));
+    containerAtom.size = data.size();
+    containerAtom.effectiveSize = data.size();
+    containerAtom.dataSize = data.size() - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = sizeof(uint32_t) * 2;
+
+    EXPECT_EQ(test.parser.ParseContainerAtom(containerAtom, 1, &ctx), Status::OK);
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(data.size()));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TrefEmptyReferenceSkipped_001
+ * @tc.desc: Verify an empty tref reference (8-byte sub-atom, zero ids) is skipped instead of
+ *           rejected, matching FFmpeg mov_read_tref
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TrefEmptyReferenceSkipped_001, TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 16); // tref atom size
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("tref")));
+    AppendU32(data, 8); // sub-atom size
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("tref")));
+    AtomParserTestContext test(data);
+    ASSERT_EQ(test.parser.InitCurrentTrackForTrak(), Status::OK);
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("tref"));
+    atom.size = sizeof(uint32_t) * 2 + data.size();
+    atom.effectiveSize = atom.size;
+    atom.dataSize = data.size();
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = sizeof(uint32_t) * 2;
+
+    EXPECT_EQ(test.parser.ParseTref(atom, 2, &ctx), Status::OK);
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(atom.size));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_Av3aEntryBtrtOnlyNoDca3_001
+ * @tc.desc: Verify an av3a sample entry that carries btrt but no dca3 box is accepted and its
+ *           payload scan stops at the entry end (FFmpeg treats dca3 as optional)
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_Av3aEntryBtrtOnlyNoDca3_001, TestSize.Level1)
+{
+    constexpr uint32_t audioSampleEntryFixedSize = 28;
+    constexpr uint32_t btrtBoxSize = 20;
+    std::vector<uint8_t> data(sizeof(uint32_t) * 2 + audioSampleEntryFixedSize, 0);
+    // btrt box at the end of the sample entry
+    AppendU32(data, btrtBoxSize);
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("btrt")));
+    AppendU32(data, 0); // bufferSizeDB
+    AppendU32(data, 64083); // avgBitrate
+    AppendU32(data, 64083); // maxBitrate
+    AtomParserTestContext test(data);
+    ASSERT_EQ(test.parser.InitCurrentTrackForTrak(), Status::OK);
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("av3a"));
+    atom.size = data.size();
+    atom.effectiveSize = data.size();
+    atom.dataSize = data.size() - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = sizeof(uint32_t) * 2;
+    ctx.offset = static_cast<int64_t>(ctx.dataOffset + audioSampleEntryFixedSize);
+
+    EXPECT_EQ(test.parser.ParseDca3Entry(atom, &ctx), Status::OK);
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(data.size()));
+    int64_t bitrate = 0;
+    EXPECT_TRUE(test.parser.mediaInfo_.tracks[0].Get<Tag::MEDIA_BITRATE>(bitrate));
+    EXPECT_EQ(bitrate, 64083);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_Av3aDca3BeforeBtrtStillAppliesBtrt_001
+ * @tc.desc: Verify a btrt box placed after an invalid dca3 box is still scanned and applied,
+ *           matching FFmpeg which walks the remaining av3a child boxes without requiring dca3
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_Av3aDca3BeforeBtrtStillAppliesBtrt_001,
+    TestSize.Level1)
+{
+    constexpr uint32_t audioSampleEntryFixedSize = 28;
+    constexpr uint32_t dca3BoxSize = 13; // 8-byte header + 5-byte invalid payload
+    constexpr uint32_t btrtBoxSize = 20;
+    constexpr uint32_t avgBitrate = 64083;
+    std::vector<uint8_t> data(sizeof(uint32_t) * 2 + audioSampleEntryFixedSize, 0);
+    // Invalid dca3 first, then btrt: the scan must continue so btrt is still applied.
+    AppendU32(data, dca3BoxSize);
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("dca3")));
+    data.insert(data.end(), 5, 0); // invalid av3a config (codec id 0)
+    AppendU32(data, btrtBoxSize);
+    AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("btrt")));
+    AppendU32(data, 0); // bufferSizeDB
+    AppendU32(data, avgBitrate);
+    AppendU32(data, avgBitrate); // maxBitrate
+    AtomParserTestContext test(data);
+    ASSERT_EQ(test.parser.InitCurrentTrackForTrak(), Status::OK);
+
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("av3a"));
+    atom.size = data.size();
+    atom.effectiveSize = data.size();
+    atom.dataSize = data.size() - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = sizeof(uint32_t) * 2;
+    ctx.offset = static_cast<int64_t>(ctx.dataOffset + audioSampleEntryFixedSize);
+
+    // dca3 payload is invalid, so the entry itself is rejected; btrt is still applied.
+    EXPECT_EQ(test.parser.ParseDca3Entry(atom, &ctx), Status::ERROR_INVALID_DATA);
+    int64_t bitrate = 0;
+    EXPECT_TRUE(test.parser.mediaInfo_.tracks[0].Get<Tag::MEDIA_BITRATE>(bitrate));
+    EXPECT_EQ(bitrate, static_cast<int64_t>(avgBitrate));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_StsdTrailingPaddingTolerated_001
+ * @tc.desc: Verify trailing padding after the last stsd entry is tolerated and an entry
+ *           overrunning stsd is still rejected
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StsdTrailingPaddingTolerated_001, TestSize.Level1)
+{
+    constexpr uint32_t videoSampleEntrySize = sizeof(uint32_t) * 2 + 78;
+    auto buildStsd = [](uint32_t stsdDataSize, size_t sourceSize) {
+        std::vector<uint8_t> data;
+        AppendU32(data, stsdDataSize + sizeof(uint32_t) * 2); // stsd size
+        AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("stsd")));
+        AppendU32(data, 0); // version/flags
+        AppendU32(data, 1); // entry count
+        AppendU32(data, videoSampleEntrySize);
+        AppendU32(data, static_cast<uint32_t>(Plugins::MPEG4::FourccType("avc1")));
+        data.resize(sizeof(uint32_t) * 2 + stsdDataSize, 0);
+        data.resize(sourceSize, 0);
+        return data;
+    };
+
+    // 4 padding bytes after the single entry are tolerated.
+    constexpr uint32_t entryEnd = sizeof(uint32_t) * 2 + sizeof(uint32_t) * 2 + videoSampleEntrySize;
+    std::vector<uint8_t> padded = buildStsd(entryEnd - sizeof(uint32_t) * 2 + 4, entryEnd + 4);
+    AtomParserTestContext paddedTest(padded);
+    ASSERT_EQ(paddedTest.parser.InitCurrentTrackForTrak(), Status::OK);
+    // Real flow sets the track type in ParseHdlr (vide) before ParseStsd; without it the
+    // avc1 entry is rejected by IsSupportCodec before the trailing padding is reached.
+    paddedTest.parser.lastTrack_->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom stsdAtom;
+    stsdAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("stsd"));
+    stsdAtom.size = padded.size();
+    stsdAtom.effectiveSize = padded.size();
+    stsdAtom.dataSize = padded.size() - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext paddedCtx;
+    paddedCtx.dataOffset = sizeof(uint32_t) * 2;
+    EXPECT_EQ(paddedTest.parser.ParseStsd(stsdAtom, 5, &paddedCtx), Status::OK);
+    EXPECT_EQ(paddedCtx.offset, static_cast<int64_t>(padded.size()));
+
+    // An entry ending beyond the stsd atom is still rejected.
+    std::vector<uint8_t> overrunSource = buildStsd(entryEnd - sizeof(uint32_t) * 2 - 4, entryEnd + 4);
+    AtomParserTestContext overrunTest(overrunSource);
+    ASSERT_EQ(overrunTest.parser.InitCurrentTrackForTrak(), Status::OK);
+    overrunTest.parser.lastTrack_->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom overrunAtom;
+    overrunAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("stsd"));
+    overrunAtom.size = entryEnd - 4;
+    overrunAtom.effectiveSize = overrunAtom.size;
+    overrunAtom.dataSize = overrunAtom.size - sizeof(uint32_t) * 2;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext overrunCtx;
+    overrunCtx.dataOffset = sizeof(uint32_t) * 2;
+    EXPECT_EQ(overrunTest.parser.ParseStsd(overrunAtom, 5, &overrunCtx), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_RootTrailingEmptyTypeUnknownAtomSkipped_001
+ * @tc.desc: Verify a trailing root atom with an empty type and a huge declared size, or a
+ *           zero-size (extends-to-EOF) empty-type atom, is skipped without reading payload,
+ *           keeping moov parsing successful like FFmpeg
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_RootTrailingEmptyTypeUnknownAtomSkipped_001,
+    TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 1203369992); // declared size far beyond the source
+    AppendU32(data, 0); // empty type
+    data.resize(24, 0);
+    AtomParserTestContext test(data);
+    test.parser.moovFound_ = true;
+    test.parser.hasMdatBox_ = true;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+
+    EXPECT_EQ(test.parser.MPEG4ParseAtom(0, &ctx), Status::OK);
+    EXPECT_EQ(ctx.offset, static_cast<int64_t>(data.size()));
+
+    // A zero-size root atom with an empty type extends to EOF (ISO BMFF to-end-of-file
+    // semantics); it is also skipped, matching the real 9G-padding resource layout.
+    std::vector<uint8_t> zeroData;
+    AppendU32(zeroData, 0); // size 0: extends to end of file
+    AppendU32(zeroData, 0); // empty type
+    zeroData.resize(24, 0);
+    AtomParserTestContext zeroTest(zeroData);
+    zeroTest.parser.moovFound_ = true;
+    zeroTest.parser.hasMdatBox_ = true;
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext zeroCtx;
+
+    EXPECT_EQ(zeroTest.parser.MPEG4ParseAtom(0, &zeroCtx), Status::OK);
+    EXPECT_EQ(zeroCtx.offset, static_cast<int64_t>(zeroData.size()));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_StszNonZeroVersionFlagsTolerated_001
+ * @tc.desc: Verify stsz sample sizes are parsed even when version/flags is non-zero,
+ *           matching FFmpeg mov_read_stsz which ignores it
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StszNonZeroVersionFlagsTolerated_001, TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 0x01000000); // non-zero version/flags
+    AppendU32(data, 512); // default sample size
+    AppendU32(data, 3); // sample count
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.dataReader_ = CreateReaderForBytes(data);
+
+    ASSERT_EQ(helper.SetSampleSizeParams(static_cast<uint32_t>(Plugins::MPEG4::FourccType("stsz")), 0, data.size()),
+        Status::OK);
+    EXPECT_TRUE(helper.hasDefaultStszSize_);
+    EXPECT_EQ(helper.sampleSizeCount_, 3U);
+    ASSERT_EQ(helper.sampleSizes_.size(), 1U);
+    EXPECT_EQ(helper.sampleSizes_[0], 512);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_StssNonZeroVersionFlagsTolerated_001
+ * @tc.desc: Verify stss sync sample entries are parsed even when version/flags is non-zero,
+ *           matching FFmpeg mov_read_stss which ignores it
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StssNonZeroVersionFlagsTolerated_001, TestSize.Level1)
+{
+    std::vector<uint8_t> data;
+    AppendU32(data, 0x01000000); // non-zero version/flags
+    AppendU32(data, 1); // sync sample count
+    AppendU32(data, 1); // first sync sample (1-based)
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.dataReader_ = CreateReaderForBytes(data);
+
+    ASSERT_EQ(helper.SetSyncSampleParams(0, data.size()), Status::OK);
+    ASSERT_EQ(helper.stssEntry_.size(), 1U);
+    EXPECT_EQ(helper.stssEntry_[0].index, 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_MissingSttsTrackTolerated_001
+ * @tc.desc: Verify a track with no stts entries is kept as non-playable instead of rejecting
+ *           the whole container, matching FFmpeg mov_build_index with missing timing
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_MissingSttsTrackTolerated_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.sampleSizes_ = {1, 1};
+    helper.sampleSizeCount_ = 2;
+    helper.chunkOffsets_ = {0};
+    helper.stscEntry_ = {{0, 2, 1}};
+    // sttsEntry_ intentionally left empty (missing timing table).
+    EXPECT_EQ(helper.PreBuildProcessAndCheck(), Status::OK);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TruncatedMoovDeclaredSizeToleratesChildOverrun_001
+ * @tc.desc: moov 声明大小超过文件实际（mp4_malloc_fail.mp4），其 trak 内 elst 声明大小越过 edts
+ *           容器。allowTruncatedMoovChildren_ 必须由 effectiveSize < declaredSize 推导，从而像
+ *           FFmpeg mov_read_default 一样容忍子原子越界，初始化不能失败。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TruncatedMoovDeclaredSizeToleratesChildOverrun_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithTruncatedMoovAndOverrunElst());
+    EXPECT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    EXPECT_TRUE(context.parser.moovFound_);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoTrackWithoutSamplesOmitsTrackStartTime_001
+ * @tc.desc: 视频轨没有任何 sample（SIGABRT_...mp4）：FFmpeg 只在存在可用的 sample index 时才给视频流
+ *           设置 start_time，否则保持 AV_NOPTS_VALUE。mpeg4 应同样不上报 track_start_time，而不是填 0。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoTrackWithoutSamplesOmitsTrackStartTime_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithVideoTrackNoSamples());
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    ASSERT_FALSE(context.parser.mediaInfo_.tracks.empty());
+    Plugins::MediaType mediaType = Plugins::MediaType::UNKNOWN;
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MEDIA_TYPE>(mediaType));
+    EXPECT_EQ(mediaType, Plugins::MediaType::VIDEO);
+    int64_t startTime = 0;
+    EXPECT_FALSE(context.parser.mediaInfo_.tracks[0].Get<Tag::MEDIA_START_TIME>(startTime));
+    bool hasVideo = false;
+    ASSERT_TRUE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_HAS_VIDEO>(hasVideo));
+    EXPECT_TRUE(hasVideo);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoNoSamplesInheritsFileStartTime_001
+ * @tc.desc: 无 sample 的视频轨 + 其他有 sample 的轨（noframe.mp4）：FFmpeg fill_all_stream_timings
+ *           会把文件级 start_time（其他轨的最小值）填给 start_time 仍为 AV_NOPTS_VALUE 的视频流，
+ *           mpeg4 应同样上报 track_start_time=0，而不是省略。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoNoSamplesInheritsFileStartTime_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithVideoNoSamplesAndSamplesTrack());
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    ASSERT_GE(context.parser.mediaInfo_.tracks.size(), 2U);
+    int64_t startTime = -1;
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MEDIA_START_TIME>(startTime));
+    EXPECT_EQ(startTime, 0);
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[1].Get<Tag::MEDIA_START_TIME>(startTime));
+    EXPECT_EQ(startTime, 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcEmptyTrackCsdToAnnexb_001
+ * @tc.desc: 仿 mp4_malloc_fail.mp4：AVC 轨声明 avcC 但 sample index 为空。FFmpegDemuxer 在
+ *           h264_mp4toannexb 位流过滤器初始化时即把 avcC 转为 Annex-B（与是否读得出 sample 无关），
+ *           mpeg4 应同样输出 Annex-B codec_config（00 00 00 01...），而不是保留容器 avcC。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcEmptyTrackCsdToAnnexb_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0x00, 0x1E, 0xF4, 0x0A, 0x0F, 0xD0, 0x00};
+    const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80};
+    const std::vector<uint8_t> avcc = BuildAvcCTestConfig(sps);
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(helper, nullptr);
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = MimeType::VIDEO_AVC;
+    track->trackIndex = 0;
+    track->trackId = 0;
+    track->timeScale = 90000;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->codecParms.data = std::make_unique<uint8_t[]>(avcc.size());
+    ASSERT_NE(track->codecParms.data, nullptr);
+    std::copy(avcc.begin(), avcc.end(), track->codecParms.data.get());
+    track->codecParms.extradataSize = static_cast<int64_t>(avcc.size());
+    track->sampleHelper = helper;
+
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ActivateVideoDurationTestTrack(plugin, track, MimeType::VIDEO_AVC);
+    plugin.mediaInfo_.general.Set<Tag::MEDIA_TRACK_COUNT>(1);
+    plugin.InitStreamParsers();
+    ASSERT_EQ(plugin.GetMediaInfo(), Status::OK);
+
+    std::vector<uint8_t> codecConfig;
+    ASSERT_TRUE(plugin.mediaInfo_.tracks[0].Get<Tag::MEDIA_CODEC_CONFIG>(codecConfig));
+    constexpr size_t startCodeSize = 4;
+    constexpr size_t ppsSize = 4;
+    EXPECT_EQ(codecConfig.size(), startCodeSize + sps.size() + startCodeSize + pps.size());
+    EXPECT_EQ(codecConfig[0], 0);
+    EXPECT_EQ(codecConfig[1], 0);
+    EXPECT_EQ(codecConfig[2], 0);
+    EXPECT_EQ(codecConfig[3], 1);
+    EXPECT_TRUE(std::equal(codecConfig.begin() + startCodeSize,
+        codecConfig.begin() + startCodeSize + sps.size(), sps.begin()));
+    EXPECT_TRUE(std::equal(codecConfig.end() - ppsSize, codecConfig.end(), pps.begin()));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AvcEmptyTrackNoSpsMetadata_001
+ * @tc.desc: 仿 mp4_malloc_fail.mp4：AVC 轨声明 avcC 但 sample index 为空。FFmpeg 无首帧时
+ *           只用 stsd 容器信息，不输出 SPS 派生的 video_sar；mpeg4 的 CSD-only 元数据路径
+ *           应同样跳过（GetMediaInfo 阶段不计算 frame_rate，帧率由 box parser 层按
+ *           mdhd 有效性兜底为 90000/12800，见 VideoNoSamples* 用例）。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AvcEmptyTrackNoSpsMetadata_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> sps = {0x67, 0x42, 0x00, 0x1E, 0xF4, 0x0A, 0x0F, 0xD0, 0x00};
+    const std::vector<uint8_t> pps = {0x68, 0xCE, 0x3C, 0x80};
+    const std::vector<uint8_t> avcc = BuildAvcCTestConfig(sps);
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(helper, nullptr);
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->mimeType_ = MimeType::VIDEO_AVC;
+    track->trackIndex = 0;
+    track->trackId = 0;
+    track->timeScale = 90000;
+    track->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
+    track->codecParms.data = std::make_unique<uint8_t[]>(avcc.size());
+    ASSERT_NE(track->codecParms.data, nullptr);
+    std::copy(avcc.begin(), avcc.end(), track->codecParms.data.get());
+    track->codecParms.extradataSize = static_cast<int64_t>(avcc.size());
+    track->sampleHelper = helper;
+
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    ActivateVideoDurationTestTrack(plugin, track, MimeType::VIDEO_AVC);
+    plugin.mediaInfo_.general.Set<Tag::MEDIA_TRACK_COUNT>(1);
+    plugin.InitStreamParsers();
+    ASSERT_EQ(plugin.GetMediaInfo(), Status::OK);
+
+    double frameRate = -1.0;
+    EXPECT_FALSE(plugin.mediaInfo_.tracks[0].Get<Tag::VIDEO_FRAME_RATE>(frameRate));
+    double sar = -1.0;
+    EXPECT_FALSE(plugin.mediaInfo_.tracks[0].Get<Tag::VIDEO_SAR>(sar));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoNoSamplesFrameRateUsesMdhdTimeScale_001
+ * @tc.desc: 仿 SIGABRT...bin.mp4：视频轨无 sample 时 FFmpeg 无 avg_frame_rate，
+ *           avformat_find_stream_info 兜底 r_frame_rate = 1/time_base；mdhd 有效（timescale=12800）
+ *           时 FF 输出 12800，mpeg4 应同样按 mdhd timescale 上报。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoNoSamplesFrameRateUsesMdhdTimeScale_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithVideoNoSamplesAndSamplesTrack());
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    ASSERT_GE(context.parser.mediaInfo_.tracks.size(), 2U);
+    double frameRate = -1.0;
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::VIDEO_FRAME_RATE>(frameRate));
+    EXPECT_DOUBLE_EQ(frameRate, 12800.0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_VideoNoSamplesBrokenStszUsesDefaultTimeBase_001
+ * @tc.desc: 仿 mp4_malloc_fail.mp4：stsz 声明 2 个样本但无 stts/stsc/stco（FFmpeg
+ *           sanity_checks broken header，即使 mdhd 正常也保持 AVStream 默认 time_base
+ *           1/90000，兜底 r_frame_rate=90000）；pasp 在 broken header 时不生效（无
+ *           video_sar）。mpeg4 应对齐：frame_rate=90000、video_sar 缺失。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_VideoNoSamplesBrokenStszUsesDefaultTimeBase_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithVideoNoSamplesAndBrokenStsz());
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    ASSERT_FALSE(context.parser.mediaInfo_.tracks.empty());
+    double frameRate = -1.0;
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::VIDEO_FRAME_RATE>(frameRate));
+    EXPECT_DOUBLE_EQ(frameRate, 90000.0);
+    double sar = -1.0;
+    EXPECT_FALSE(context.parser.mediaInfo_.tracks[0].Get<Tag::VIDEO_SAR>(sar));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TrackWithoutSampleEntryExportsInvalidDefaults_001
+ * @tc.desc: 只有 tref 引用、无 sample entry 的轨（poc_tref_recursive_depth500000.m4a）：FFmpeg 以
+ *           codec_type DATA / codec_id NONE 暴露，mpeg4 需导出 codec_mime=invalid、
+ *           original_codec_name=none 及音频默认属性，并保持 track_start_time=0。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TrackWithoutSampleEntryExportsInvalidDefaults_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithTrefOnlyTrack());
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    ASSERT_FALSE(context.parser.mediaInfo_.tracks.empty());
+    const auto& trackMeta = context.parser.mediaInfo_.tracks[0];
+    std::string mime;
+    ASSERT_TRUE(trackMeta.Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+    std::string codecName;
+    ASSERT_TRUE(trackMeta.Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    EXPECT_EQ(codecName, "none");
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::MONO);
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(outputLayout, AudioChannelLayout::MONO);
+    Plugins::AudioSampleFormat sampleFormat = Plugins::AudioSampleFormat::SAMPLE_U8;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    EXPECT_EQ(sampleFormat, Plugins::AudioSampleFormat::INVALID_WIDTH);
+    int32_t zeroValue = -1;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_BITS_PER_CODED_SAMPLE>(zeroValue));
+    EXPECT_EQ(zeroValue, 0);
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_BITS_PER_RAW_SAMPLE>(zeroValue));
+    EXPECT_EQ(zeroValue, 0);
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_BLOCK_ALIGN>(zeroValue));
+    EXPECT_EQ(zeroValue, 0);
+    int64_t startTime = -1;
+    ASSERT_TRUE(trackMeta.Get<Tag::MEDIA_START_TIME>(startTime));
+    EXPECT_EQ(startTime, 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SounHdlrWithoutSampleEntryExportsInvalidDefaults_001
+ * @tc.desc: hdlr("soun") 但无 stsd/sample entry 的轨（poc_tref_recursive_depth500000.m4a）：
+ *           FFmpeg mov_read_hdlr 将 codec_type 置为 AUDIO，FFmpegDemuxer 导出 codec_mime=invalid、
+ *           original_codec_name=none 及音频默认属性，mpeg4 需保持一致。
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SounHdlrWithoutSampleEntryExportsInvalidDefaults_001,
+    TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMp4WithSounHdlrNoSampleEntry());
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    ASSERT_FALSE(context.parser.mediaInfo_.tracks.empty());
+    const auto& trackMeta = context.parser.mediaInfo_.tracks[0];
+    std::string mime;
+    ASSERT_TRUE(trackMeta.Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+    std::string codecName;
+    ASSERT_TRUE(trackMeta.Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    EXPECT_EQ(codecName, "none");
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::MONO);
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(outputLayout, AudioChannelLayout::MONO);
+    Plugins::AudioSampleFormat sampleFormat = Plugins::AudioSampleFormat::SAMPLE_U8;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    EXPECT_EQ(sampleFormat, Plugins::AudioSampleFormat::INVALID_WIDTH);
+    int32_t zeroValue = -1;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_BITS_PER_CODED_SAMPLE>(zeroValue));
+    EXPECT_EQ(zeroValue, 0);
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_BITS_PER_RAW_SAMPLE>(zeroValue));
+    EXPECT_EQ(zeroValue, 0);
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_BLOCK_ALIGN>(zeroValue));
+    EXPECT_EQ(zeroValue, 0);
+    int64_t startTime = -1;
+    ASSERT_TRUE(trackMeta.Get<Tag::MEDIA_START_TIME>(startTime));
+    EXPECT_EQ(startTime, 0);
 }
 
 /**
