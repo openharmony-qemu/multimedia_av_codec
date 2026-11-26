@@ -119,6 +119,8 @@ public:
 
     // External input pool takeover atom operation for the hard-to-software switch input buffer case.
     int32_t CreateHevcDecoderByNameAndInit(const std::string &codeName);
+    // Unified entry: routes to CreateFCodecByName for AVC, CreateHevcDecoderByName for HEVC.
+    int32_t CreateDecoderByNameAndInit(const std::string &codeName);
     int32_t ConfigureDecoder();
     int32_t PrepareTakeoverInputPool();
     int32_t SetTakeoverInputBuffers(std::map<uint32_t, std::shared_ptr<AVBuffer>> &pool);
@@ -155,6 +157,8 @@ public:
     uint32_t takeoverReturnedCount_ = 0;
     uint32_t takeoverOutCount_ = 0;
     bool takeoverAddrCheckPass_ = true;
+    // NAL parsing selector: true for H.264 (SPS=7/PPS=8, &0x1f), false for H.265 (VPS/SPS/PPS, &0x7e>>1).
+    bool useH264Nal_ = false;
     const char *fileSourcesha256[64] = {"27", "6D", "A2", "D4", "18", "21", "A5", "CD", "50", "F6", "DD", "CA", "46",
                                         "32", "C3", "FE", "58", "FC", "BC", "51", "FD", "70", "C7", "D4", "E7", "4D",
                                         "5C", "76", "E7", "71", "8A", "B3", "C0", "51", "84", "0A", "FA", "AF", "FA",
