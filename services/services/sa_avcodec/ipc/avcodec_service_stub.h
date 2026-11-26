@@ -47,6 +47,7 @@ private:
     int32_t OnGetActiveSecureDecoderPids(MessageParcel &data, MessageParcel &reply);
     void OnReportStatisticsEvent(MessageParcel &data, MessageParcel &reply);
     int32_t OnSetCodecPerformanceWithPid(MessageParcel &data, MessageParcel &reply);
+    bool IsDeathListenerRegistered(pid_t pid);
     void ClientDied(pid_t pid);
     int32_t DestroyStubForPid(pid_t pid);
 
