@@ -7851,6 +7851,54 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacExplicitChannelConfig
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_AmrAudioAttributes_001
+ * @tc.desc: Verify AMR ignores the stsd channel count and uses the codec-native mono layout
+ *           and sample rate, matching FFmpeg mov_finalize_stsd_codec.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AmrAudioAttributes_001, TestSize.Level1)
+{
+    constexpr int32_t amrNbSampleRate = 8000;
+    constexpr int32_t amrWbSampleRate = 16000;
+    constexpr int32_t amrChannelCount = 1;
+    constexpr int32_t invalidStsdChannelCount = 2;
+    constexpr int32_t invalidStsdSampleRate = 44100;
+
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    auto& trackMeta = parser.mediaInfo_.tracks[0];
+    trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(invalidStsdSampleRate);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_COUNT>(invalidStsdChannelCount);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNELS>(invalidStsdChannelCount);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+
+    parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AMR_NB));
+    int32_t sampleRate = 0;
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(sampleRate, amrNbSampleRate);
+    EXPECT_EQ(channels, amrChannelCount);
+    EXPECT_EQ(outputChannels, amrChannelCount);
+    EXPECT_EQ(sampleFormat, AudioSampleFormat::SAMPLE_F32P);
+    EXPECT_EQ(layout, AudioChannelLayout::MONO);
+    EXPECT_EQ(outputLayout, AudioChannelLayout::MONO);
+
+    parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AMR_WB));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, amrWbSampleRate);
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_AacPceOddBackLayout_001
  * @tc.desc: Verify an odd BACK channel count resolves through the position center
  *           slot (BL/BR/BC), matching FFmpeg assign_channels.

@@ -3444,13 +3444,19 @@ Status MPEG4AtomParser::ParseAudioAttributes(MPEG4Atom currentAtom, ParseContext
 
 void MPEG4AtomParser::SetAmrAudioAttribute(std::string mime)
 {
-    if (mime == MimeType::AUDIO_AMR_NB) {
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
-    } else {
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
-    }
+    constexpr int32_t amrNbSampleRate = 8000;
+    constexpr int32_t amrWbSampleRate = 16000;
+    constexpr int32_t amrChannelCount = 1;
+    // FFmpeg mov_finalize_stsd_codec forces AMR to mono and the codec-native sample rate.
+    // AMR TOC carries no channel information, so the stsd values must not override them.
+    const int32_t sampleRate = mime == MimeType::AUDIO_AMR_NB ? amrNbSampleRate : amrWbSampleRate;
+    auto& trackMeta = mediaInfo_.tracks[lastTrack_->trackIndex];
+    trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(sampleRate);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_COUNT>(amrChannelCount);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNELS>(amrChannelCount);
+    trackMeta.Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
 }
 
 void MPEG4AtomParser::SetMpegAudioAttribute()
