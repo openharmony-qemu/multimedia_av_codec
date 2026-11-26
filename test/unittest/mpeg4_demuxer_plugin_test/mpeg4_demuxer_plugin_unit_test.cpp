@@ -7653,6 +7653,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPsConfig_001, TestSiz
     ASSERT_NE(track->sampleHelper, nullptr);
     parser.lastTrack_ = track;
     parser.mediaInfo_.tracks.resize(1);
+    parser.SetMime(MimeType::AUDIO_AAC);
 
     uint32_t sampleRate = 0;
     uint32_t channels = 0;
@@ -7661,6 +7662,15 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPsConfig_001, TestSiz
     EXPECT_EQ(sampleRate, AAC_TEST_CORE_SAMPLE_RATE);
     EXPECT_EQ(channels, static_cast<uint32_t>(AAC_TEST_CHANNEL_COUNT));
     EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+    std::string mime;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::AUDIO_AAC);
+    std::string codecName;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame,
+        static_cast<int32_t>(AAC_TEST_CORE_SAMPLES_PER_FRAME * AAC_SBR_SAMPLE_RATE_MULTIPLIER));
 }
 
 /**

@@ -3661,10 +3661,13 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
     FALSE_RETURN_V(bitReader.HasBits(baseConfigSize), false);
     AacConfigInfo config;
     FALSE_RETURN_V(ParseAacConfigHeader(bitReader, config), false);
-    const uint8_t headerAudioObjectType = config.audioObjectType;
-    std::string unsupportedCodecName;
-    const bool unsupportedAudio = GetUnsupportedAudioObjectTypeName(headerAudioObjectType, unsupportedCodecName);
     ParseAacConfigExtensions(bitReader, config);
+    // ff_mpeg4audio_get_config_gb replaces object_type with the extension's core object
+    // type when AOT_PS/AOT_SBR is followed by an explicit SBR/PS extension. FFmpeg then
+    // classifies the final cfg.object_type, so a regular HE-AACv2/PS stream must stay AAC
+    // while only an actual old MP3-on-MP4 AOT 29 is reported as mp3on4.
+    std::string unsupportedCodecName;
+    const bool unsupportedAudio = GetUnsupportedAudioObjectTypeName(config.audioObjectType, unsupportedCodecName);
     AacGaConfigInfo gaConfig;
     // A truncated GASpecificConfig must not leak half-parsed fields (e.g. a
     // frameLengthFlag without its PCE) into frame-size/channel computation.
@@ -3687,7 +3690,7 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
         // ALS / MP3-on-MP4 to codecs the MPEG4 demuxer reports as invalid. The parsed
         // sample_rate / channel_count are still exported (FFmpeg does the same), and
         // AOT_PS keeps the MPEG-1 layer frequency table for sampling_index < 3.
-        if (headerAudioObjectType == AOT_PS && config.samplingFreqIndex <
+        if (config.audioObjectType == AOT_PS && config.samplingFreqIndex <
             sizeof(MPEG1_LAYER_FREQUENCIES) / sizeof(MPEG1_LAYER_FREQUENCIES[0])) {
             sampleRate = MPEG1_LAYER_FREQUENCIES[config.samplingFreqIndex];
         }
@@ -3702,7 +3705,7 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::ORIGINAL_CODEC_NAME>(unsupportedCodecName);
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::INVALID_WIDTH);
         MEDIA_LOG_W("Unsupported MPEG-4 audio object type " PUBLIC_LOG_U8 ", track " PUBLIC_LOG_U32
-            " reported as " PUBLIC_LOG_S, headerAudioObjectType, lastTrack_->trackIndex,
+            " reported as " PUBLIC_LOG_S, config.audioObjectType, lastTrack_->trackIndex,
             unsupportedCodecName.c_str());
         return true;
     }
