@@ -90,6 +90,8 @@ public:
     void CalculateDtsShift();
 
     uint32_t CalculateSampleCount();
+    // FFmpeg mov.c sanity_checks：sample table 结构不一致（broken header）判定。
+    bool IsBrokenSampleTable() const;
     uint32_t GetSttsEntryCount();
     uint32_t GetSampleCountOfSttsEntry(uint32_t sttsEntryIndex);
     uint32_t GetSampleDeltaOfSttsEntry(uint32_t sttsEntryIndex);

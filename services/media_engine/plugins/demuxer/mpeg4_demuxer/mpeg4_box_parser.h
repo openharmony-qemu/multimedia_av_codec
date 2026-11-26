@@ -107,6 +107,7 @@ public:
         bool nominalSttsDurationParsed = false;
         int64_t duration = 0; // track的duration，mdhd box中定义的
         int32_t timeScale = 1; // mdhd timescale, kept internal and not exported to track meta
+        bool hasValidMdhd = false; // mdhd box 是否解析成功（ffmpeg 以 time_base 是否有效区分默认 90000）
         int64_t totalElstDuration = 0; // elst box中所有entry的segment duration之和
         int64_t sidxDuration = 0; // sidx box的dts
         int64_t sidxReferencedSize = 0; // sum of referenced_size from sidx entries
@@ -207,17 +208,18 @@ private:
     
     struct MPEG4Atom {
         int32_t type = 0;
-        uint64_t size = 0; // Declared atom size, normalized for size==0 atoms.
+        uint64_t size = 0; // Atom size used by parsers; equals effectiveSize once clamped.
+        uint64_t declaredSize = 0; // Declared atom size, normalized for size==0 atoms, before clamping.
         uint64_t effectiveSize = 0; // Atom size used for consumption, including the header.
         uint64_t dataSize = 0;
         int64_t dataOffset = 0;
         uint64_t headerSize = 0;
-        bool trailingTrimmed = false; // Size clamped to the end of source as trailing garbage.
     };
 
     struct ParseContext {
         int64_t offset = 0; // 当前解析位置
         int64_t dataOffset = 0; // 数据偏移位置
+        int64_t containerEndOffset = -1; // 当前容器解析结束位置，用于裁剪超界子原子
         std::set<uint32_t> compatibleBrands;
         std::vector<uint32_t> path;
         std::vector<std::string> metaKeys;
@@ -310,6 +312,8 @@ private:
     AudioSampleFormat GetAv3aSampleFormat(int32_t bitsPerRawSample) const;
     AudioChannelLayout GetAv3aChannelLayout(int32_t channelCount, int32_t sampleRate) const;
     void CalculateMPEG4Attributes();
+    void ExportInvalidSampleEntryDefaults(std::shared_ptr<Track> track);
+    void CalculateAudioTrackInfo(std::shared_ptr<Track> track);
     void SetTrackType(std::shared_ptr<Track> track);
     void SetFileDuration();
     void UpdateTrackStartTime(const std::shared_ptr<Track>& track, int64_t& trackStartTime,
@@ -362,11 +366,19 @@ private:
         uint64_t atomInfoSize);
     Status HandleAtomSourceRange(MPEG4Atom& atom, const std::string& typeStr, int32_t depth, ParseContext* ctx,
         uint64_t atomInfoSize);
+    Status HandleUnknownChildAtomExceedingSource(MPEG4Atom& atom, const std::string& typeStr, int32_t depth,
+        ParseContext* ctx, uint64_t remainingSize);
+    Status ClampAtomToContainer(MPEG4Atom& atom, const std::string& typeStr, ParseContext* ctx);
+    Status SkipUnknownAtom(MPEG4Atom& atom, const std::string& typeStr, ParseContext* ctx);
+    bool IsUnknownChildAtom(ParseContext* ctx);
     Status ProcessMetaHandler(MPEG4Atom currentAtom, ParseContext* parseCtx);
     Status ProcessTfhdAtom(const MPEG4Atom& atom);
     Status UpdateDca3TrackMeta(DemuxerBitReader& bitReader, const Av3aConfigParams& params);
     Status ReadDca3Payload(MPEG4Atom currentAtom, ParseContext* ctx,
                                         std::unique_ptr<uint8_t[]>& dca3Data, uint64_t& dataSize);
+    Status ScanAv3aChildAtoms(int64_t childOffset, int64_t dataEndOffset, int64_t& dataOffset,
+        uint64_t& dataSize, bool& foundDca3);
+    void ApplyAv3aBtrtBitrate(const uint8_t* btrtInfo);
     Status ParseDca3ContentType(DemuxerBitReader& bitReader, uint8_t contentType, Av3aConfigParams& params);
     void SetMime(std::string mimeType);
 
@@ -429,6 +441,8 @@ private:
     Status ParseEdts(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseElst(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseTref(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
+    Status ParseTrefTrackIds(uint32_t idCount, uint32_t subAtomType, MPEG4Atom currentAtom,
+        ParseContext* ctx);
     Status ParseMdia(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseMdhd(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     void UpdateMdhdTimeOffset(uint32_t timeScale);
@@ -437,6 +451,7 @@ private:
     Status ParseMinf(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseStbl(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseStsd(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
+    Status TrimStsdTrailingPadding(ParseContext* ctx, int64_t endOffset);
     Status ParseVideoSampleEntry(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseCodecConfig(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status GetCodecConfigDataRange(const MPEG4Atom& atom, ParseContext* ctx, int64_t& dataOffset,
