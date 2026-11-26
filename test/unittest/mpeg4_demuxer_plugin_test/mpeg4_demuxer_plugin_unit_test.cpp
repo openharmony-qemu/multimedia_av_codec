@@ -11465,6 +11465,9 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StsdTrailingPaddingToler
     std::vector<uint8_t> padded = buildStsd(entryEnd - sizeof(uint32_t) * 2 + 4, entryEnd + 4);
     AtomParserTestContext paddedTest(padded);
     ASSERT_EQ(paddedTest.parser.InitCurrentTrackForTrak(), Status::OK);
+    // Real flow sets the track type in ParseHdlr (vide) before ParseStsd; without it the
+    // avc1 entry is rejected by IsSupportCodec before the trailing padding is reached.
+    paddedTest.parser.lastTrack_->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
     Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom stsdAtom;
     stsdAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("stsd"));
     stsdAtom.size = padded.size();
@@ -11479,6 +11482,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_StsdTrailingPaddingToler
     std::vector<uint8_t> overrunSource = buildStsd(entryEnd - sizeof(uint32_t) * 2 - 4, entryEnd + 4);
     AtomParserTestContext overrunTest(overrunSource);
     ASSERT_EQ(overrunTest.parser.InitCurrentTrackForTrak(), Status::OK);
+    overrunTest.parser.lastTrack_->codecParms.trackType = Plugins::MPEG4::VIDEO_TYPE;
     Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom overrunAtom;
     overrunAtom.type = static_cast<int32_t>(Plugins::MPEG4::FourccType("stsd"));
     overrunAtom.size = entryEnd - 4;
