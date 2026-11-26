@@ -194,7 +194,12 @@ private:
 
     std::shared_ptr<ReferenceParserManager> referenceParser_ = nullptr;
     bool isInit_ = false;
-    std::mutex refPrepareMutex_ {};
+    // Guards the whole reference-parser state block: publication and destruction of referenceParser_ and
+    // every call into it, isInit_/refPrepareAttempted_/refPrepareStatus_, refPtsOrder_/refPtsOrderReady_,
+    // trackOfRefParser_/refParserTrackIdx_, syncSamplesIndex_/processingSyncSamplesIndex_ and the
+    // refParser*/startPts_/mimeTypeOfVideoStream_/isSdtpExist_ scalars. Lock order is sharedMutex_ ->
+    // refStateMutex_ -> indexMutex_; a path already holding it may only call the ...Locked variants.
+    mutable std::shared_mutex refStateMutex_ {};
     bool refPrepareAttempted_ = false;
     Status refPrepareStatus_ = Status::OK;
     std::vector<uint32_t> refPtsOrder_;
@@ -246,11 +251,16 @@ private:
     Status EnsureReferenceParserPrepared();
     Status EnsureReferencePtsOrder();
     Status GetReferenceSampleTime(uint32_t sampleIndex, int64_t& ptsUs, int64_t& dtsUs) const;
+    // ...Locked variants require the caller to hold refStateMutex_ and must never call the public variants.
+    Status GetReferenceSampleTimeLocked(uint32_t sampleIndex, int64_t& ptsUs, int64_t& dtsUs) const;
+    Status Dts2FrameIdLocked(int64_t dts, uint32_t &frameId) const;
+    Status UpdateParserGopIdLocked(int32_t syncSamplesPtsSize);
     Status GetGopIdFromSeekPos(int64_t seekMs, int32_t &gopId);
     Status GetSampleIndexBySeekMs(int64_t seekMs, uint32_t &frameId);
     Status RefParserInit();
     Status EnsureParserRefInfoInitialized();
     Status ParseRefInfoGopSamples(uint32_t sampleIndex, int64_t duration);
+    Status ParseRefInfoGopSampleLoop(std::shared_ptr<Sample> sample, uint32_t sampleIndex, int64_t duration);
     Status ParserRefInfoLoop(std::shared_ptr<Sample> sample, uint32_t sampleIndex);
     Status PrepareRefParserSample(std::shared_ptr<Sample>& sample, uint32_t sampleIndex);
     Status UpdateParserGopId(int32_t syncSamplesPtsSize);

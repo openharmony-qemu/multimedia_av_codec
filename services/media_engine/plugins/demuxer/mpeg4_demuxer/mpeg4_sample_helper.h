@@ -474,6 +474,10 @@ private:
     bool allSamplesSync_ = false;
     SampleTableSummary sampleTableSummary_;
     mutable std::atomic<SampleIndexState> sampleIndexState_ {SampleIndexState::UNBUILT};
+    // Serializes the sample-index state machine with the containers it publishes: sampleIndexEntry_,
+    // durationOverrides_, stssEntry_/allSamplesSync_ and the sample-description position tables. A public
+    // reader takes it exactly once and then uses the static/...Locked leaves below, or releases it before
+    // delegating to the sparse path (which takes the same mutex). Never call a public getter while holding it.
     mutable std::mutex indexMutex_;
     mutable std::vector<SparseCheckpoint> sparseCheckpoints_;
     mutable SampleTableCursor sparseFrontier_;
@@ -493,6 +497,8 @@ private:
     Status EnsureSparseIndex() const;
     Status BuildDenseSampleIndexEntries();
     bool UseSparseIndex() const;
+    // Leaf for callers that already hold indexMutex_; identical to GetSampleCount() without locking.
+    size_t GetSampleCountLocked() const;
     Status CreateInitialCursor(SampleTableCursor& cursor) const;
     Status ReadRawSampleAndAdvance(SampleTableCursor& cursor, SampleIndexView& view) const;
     Status PrepareRawSampleStep(const SampleTableCursor& cursor, RawSampleStep& step) const;
