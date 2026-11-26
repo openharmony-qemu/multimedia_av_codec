@@ -1580,7 +1580,10 @@ Status MPEG4AtomParser::ParseWide(MPEG4Atom currentAtom, int32_t depth, ParseCon
 std::string FormatTimestamp(uint64_t creationTime)
 {
     time_t seconds = static_cast<time_t>(creationTime / CREATION_TIME_SCALE);
-    struct tm* timeinfo = gmtime(&seconds);
+    // gmtime returns a process wide static object, so two instances formatting a creation time
+    // concurrently would race on it; the reentrant form writes into a local.
+    struct tm localTime {};
+    struct tm* timeinfo = gmtime_r(&seconds, &localTime);
     FALSE_RETURN_V_NOLOG(timeinfo != nullptr, "");
     char buffer[64];
     if (strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", timeinfo) == 0) {
@@ -1590,7 +1593,7 @@ std::string FormatTimestamp(uint64_t creationTime)
     int len = strlen(buffer);
     int ret = sprintf_s(
         buffer + len, sizeof(buffer) - len, ".%06dZ", static_cast<int>(creationTime % CREATION_TIME_SCALE));
-    if (ret == 0) {
+    if (ret < 0) {
         MEDIA_LOG_W("Failed to format timestamp");
     }
     return std::string(buffer);
@@ -2343,28 +2346,34 @@ Status MPEG4AtomParser::ParseTkhd(MPEG4Atom currentAtom, int32_t depth, ParseCon
     FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= MIN_TKHD_SIZE, Status::ERROR_INVALID_DATA,
         "Invalid tkhd atom size");
     ctx->offset += static_cast<int64_t>(currentAtom.size);
+    uint8_t version = 0;
+    Status ret = dataReader_->ReadUintData(ctx->dataOffset, &version, sizeof(version));
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tkhd version failed");
+    FALSE_RETURN_V_MSG_E(version == 0 || version == 1, Status::ERROR_INVALID_DATA, "Invalid tkhd version");
     /*
      * tkhd的所有版本中最大的值
      * creation(8) + modification(8) + trackId(4) + reserved(4) + duration(8) + reserved(8) +
      * layer(2) + alternate_group(2) + volume(2) + reserved(2) + matrix(36) + width(4) + height(4)
     */
-    constexpr uint32_t infoSize = 96;
+    // v0 declares 84 bytes and v1 declares 96; reading a fixed 96 bytes would consume bytes from
+    // the following atom when the box is shorter than the layout of its version.
+    constexpr uint32_t infoSizeV0 = 84;
+    constexpr uint32_t infoSizeV1 = 96;
+    uint32_t infoSize = (version == 1) ? infoSizeV1 : infoSizeV0;
+    FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= infoSize, Status::ERROR_INVALID_DATA,
+        "Invalid tkhd atom size for version");
     auto headerInfo = std::make_unique<uint8_t[]>(infoSize);
-    Status ret = dataReader_->ReadUintData(ctx->dataOffset, headerInfo.get(), infoSize);
+    ret = dataReader_->ReadUintData(ctx->dataOffset, headerInfo.get(), infoSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tkhd header info failed");
-    uint8_t version = headerInfo[0];
 
     int64_t dynamicSize = 0;
     if (version == 1) {
         // skip some unneeded parameters
         lastTrack_->trackId = static_cast<int32_t>(GetU32Value(&headerInfo[OFFSET_V1]));
         dynamicSize = DYNAMIC_SIZE_V1;
-    } else if (version == 0) {
+    } else {
         lastTrack_->trackId = static_cast<int32_t>(GetU32Value(&headerInfo[OFFSET_V0]));
         dynamicSize = DYNAMIC_SIZE_V0;
-    } else {
-        MEDIA_LOG_E("Invalid tkhd version");
-        return Status::ERROR_INVALID_DATA;
     }
 
     uint32_t width = GetU32Value(&headerInfo[dynamicSize + 52]) >> 16;
@@ -2373,28 +2382,35 @@ Status MPEG4AtomParser::ParseTkhd(MPEG4Atom currentAtom, int32_t depth, ParseCon
     lastTrack_->tkhdHeight = height;
     // 解析track level display matrix
     int64_t matrixOffset = dynamicSize + 16; // track matrix在width/height之前
-    if (currentAtom.dataSize >= static_cast<uint64_t>(matrixOffset + DISPLAY_MATRIX_SIZE)) {
-        int32_t trackDisplayMatrix[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS];
-        ret = ParseDisplayMatrix(&headerInfo[matrixOffset], trackDisplayMatrix);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Failed to parse track display matrix");
-        // 计算最终的display matrix (track * movie)
-        int32_t resultMatrix[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS];
-        if (ctx->hasMovieDisplayMatrix) {
-            MultiplyDisplayMatrixDataLen len{sizeof(trackDisplayMatrix),
-                                             sizeof(ctx->movieDisplayMatrix), sizeof(resultMatrix)};
-            MultiplyDisplayMatrix(trackDisplayMatrix, ctx->movieDisplayMatrix, resultMatrix, len);
-        } else {
-            FALSE_RETURN_V_MSG_E(
-                memcpy_s(&resultMatrix[0][0], sizeof(int32_t) * DISPLAY_MATRIX_ROWS * DISPLAY_MATRIX_COLS,
-                &trackDisplayMatrix[0][0], sizeof(int32_t) * DISPLAY_MATRIX_ROWS * DISPLAY_MATRIX_COLS) == EOK,
-                Status::ERROR_INVALID_DATA, "Failed to copy track display matrix");
-        }
-        SetTrackDisplayMatrix(lastTrack_, resultMatrix, width, height, sizeof(resultMatrix));
-    } else {
+    return ApplyTkhdDisplayMatrix(currentAtom, headerInfo.get(), matrixOffset, ctx);
+}
+
+Status MPEG4AtomParser::ApplyTkhdDisplayMatrix(const MPEG4Atom& currentAtom, const uint8_t* headerInfo,
+    int64_t matrixOffset, ParseContext* ctx)
+{
+    if (currentAtom.dataSize < static_cast<uint64_t>(matrixOffset + DISPLAY_MATRIX_SIZE)) {
         MEDIA_LOG_E("tkhd atom too small for display matrix, size: " PUBLIC_LOG_U64, currentAtom.dataSize);
         lastTrack_->hasDisplayMatrix = false;
+        return Status::OK;
     }
-    return ret;
+    int32_t trackDisplayMatrix[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS];
+    Status ret = ParseDisplayMatrix(&headerInfo[matrixOffset], trackDisplayMatrix);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Failed to parse track display matrix");
+    // 计算最终的display matrix (track * movie)
+    int32_t resultMatrix[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS];
+    if (ctx->hasMovieDisplayMatrix) {
+        MultiplyDisplayMatrixDataLen len{sizeof(trackDisplayMatrix),
+                                         sizeof(ctx->movieDisplayMatrix), sizeof(resultMatrix)};
+        MultiplyDisplayMatrix(trackDisplayMatrix, ctx->movieDisplayMatrix, resultMatrix, len);
+    } else {
+        FALSE_RETURN_V_MSG_E(
+            memcpy_s(&resultMatrix[0][0], sizeof(int32_t) * DISPLAY_MATRIX_ROWS * DISPLAY_MATRIX_COLS,
+            &trackDisplayMatrix[0][0], sizeof(int32_t) * DISPLAY_MATRIX_ROWS * DISPLAY_MATRIX_COLS) == EOK,
+            Status::ERROR_INVALID_DATA, "Failed to copy track display matrix");
+    }
+    SetTrackDisplayMatrix(lastTrack_, resultMatrix, lastTrack_->tkhdWidth, lastTrack_->tkhdHeight,
+        sizeof(resultMatrix));
+    return Status::OK;
 }
 
 Status MPEG4AtomParser::ParseEdts(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
@@ -4278,11 +4294,17 @@ Status MPEG4AtomParser::FindNextMoof(int64_t& headerOffset, uint32_t& atomSize)
             MEDIA_LOG_D("not moof box, go find next");
             FALSE_RETURN_V_MSG_E(atomSize >= atomHeaderSize, Status::ERROR_INVALID_DATA,
                 "Invalid atom size " PUBLIC_LOG_U32, atomSize);
-            uint32_t atomDataSize = atomSize - atomHeaderSize;
-            auto atomData = std::make_unique<uint8_t[]>(atomDataSize);
-            FALSE_RETURN_V_MSG_E(atomData != nullptr, Status::ERROR_NO_MEMORY, "atomHeader is nullptr");
-            ret = dataReader_->ReadUintData(headerOffset + atomHeaderSize, atomData.get(), atomDataSize);
-            FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read atom data failed");
+            // Only the header matters here: skip the box by its declared size instead of loading a
+            // payload that may legitimately be a large mdat.
+            FALSE_RETURN_V_MSG_E(headerOffset >= 0 && static_cast<uint64_t>(headerOffset) <=
+                static_cast<uint64_t>(INT64_MAX) - atomSize, Status::ERROR_INVALID_DATA,
+                "Next moof search offset overflow");
+            uint64_t dataSourceSize = 0;
+            if (dataSource_ != nullptr && dataSource_->GetSize(dataSourceSize) == Status::OK &&
+                dataSourceSize > 0) {
+                FALSE_RETURN_V_MSG_E(static_cast<uint64_t>(headerOffset) + atomSize <= dataSourceSize,
+                    Status::ERROR_INVALID_DATA, "Next moof search atom exceeds data source");
+            }
             headerOffset += static_cast<int64_t>(atomSize);
         }
     } while (atomType != FourccType("moof"));
@@ -4313,30 +4335,48 @@ Status MPEG4AtomParser::UpdateFragmentEntryAndOffset(bool inEntry, uint32_t frag
             FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
             size = GetU32Value(&atomHeader[0]);
             type = static_cast<int32_t>(GetU32Value(&atomHeader[typeOffset]));
+            // size 0 declares an atom that runs to the end of the stream, so nothing follows it:
+            // stop instead of advancing by zero and re-reading the same header forever.
+            if (size == 0) {
+                MEDIA_LOG_D("Zero size atom " PUBLIC_LOG_S " ends the stream",
+                    FourccToString(type).c_str());
+                break;
+            }
+            FALSE_RETURN_V_MSG_E(size >= sizeof(atomHeader), Status::ERROR_INVALID_DATA,
+                "Invalid atom size " PUBLIC_LOG_U32, size);
+            FALSE_RETURN_V_MSG_E(static_cast<uint64_t>(currentOffset) <=
+                static_cast<uint64_t>(INT64_MAX) - size, Status::ERROR_INVALID_DATA,
+                "Atom offset overflow");
             currentOffset += static_cast<int64_t>(size);
         } while (type != FourccType("mdat"));
         fragmentEntry_[fragIndex].nextAtomOffset = currentOffset;
     }
 
     if (!isDistributedSidx_ && seekable_ == Seekable::SEEKABLE) {
-        uint8_t atomHeader[8];
-        ret = dataReader_->ReadUintData(currentOffset, atomHeader, sizeof(atomHeader));
-        if (ret == Status::END_OF_STREAM) {
-            return Status::OK;
-        }
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
-        uint32_t size = GetU32Value(&atomHeader[0]);
-        currentOffset += static_cast<int64_t>(size);
-        ret = dataReader_->ReadUintData(currentOffset, atomHeader, sizeof(atomHeader));
-        if (ret == Status::END_OF_STREAM) {
-            return Status::OK;
-        }
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
-        // 检查下一个atom是否是sidx
-        if (GetU32Value(&atomHeader[0x04]) == static_cast<uint32_t>(FourccType("sidx"))) {
-            isDistributedSidx_ = true;
-            MEDIA_LOG_D("File has distributed sidx, ignore them all");
-        }
+        return DetectDistributedSidx(currentOffset);
+    }
+    return Status::OK;
+}
+
+Status MPEG4AtomParser::DetectDistributedSidx(int64_t currentOffset)
+{
+    uint8_t atomHeader[8];
+    Status ret = dataReader_->ReadUintData(currentOffset, atomHeader, sizeof(atomHeader));
+    if (ret == Status::END_OF_STREAM) {
+        return Status::OK;
+    }
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
+    uint32_t size = GetU32Value(&atomHeader[0]);
+    currentOffset += static_cast<int64_t>(size);
+    ret = dataReader_->ReadUintData(currentOffset, atomHeader, sizeof(atomHeader));
+    if (ret == Status::END_OF_STREAM) {
+        return Status::OK;
+    }
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read next atom header failed");
+    // 检查下一个atom是否是sidx
+    if (GetU32Value(&atomHeader[0x04]) == static_cast<uint32_t>(FourccType("sidx"))) {
+        isDistributedSidx_ = true;
+        MEDIA_LOG_D("File has distributed sidx, ignore them all");
     }
     return Status::OK;
 }
@@ -4364,7 +4404,9 @@ bool MPEG4AtomParser::UpdataMoofInfo(
             return ProcessMoofSaio(atom, ret, currentOffset);
         default:
             MEDIA_LOG_W("Unknown atom type: " PUBLIC_LOG_S, FourccToString(atom.type).c_str());
-            ret = Status::ERROR_INVALID_DATA;
+            // Unknown boxes are skipped by their declared size, otherwise the moof loop re-reads the
+            // same header and never reaches the moof end.
+            currentOffset += static_cast<int64_t>(atom.size);
             return true;
     }
 }
@@ -4399,25 +4441,37 @@ Status MPEG4AtomParser::ParseMoof(const std::shared_ptr<Track>& track, int64_t o
     ClearTrackSaizSaioState();
     while (currentOffset < moofEndOffset) {
         MPEG4Atom atom;
-        uint8_t atomHeader[8];
-        atom.headerSize = sizeof(atomHeader);
-        ret = dataReader_->ReadUintData(currentOffset, atomHeader, atom.headerSize);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read moof atom header failed");
-        atom.size = GetU32Value(&atomHeader[0]);
-        atom.type = static_cast<int32_t>(GetU32Value(&atomHeader[ATOM_TYPE_OFFSET]));
-        FALSE_RETURN_V_MSG_E(
-            currentOffset + static_cast<int64_t>(atom.size) <= moofEndOffset, Status::ERROR_INVALID_DATA,
-            "Invalid moof size: " PUBLIC_LOG_U64 ", moof end offset: " PUBLIC_LOG_D64, atom.size, moofEndOffset);
-        FALSE_RETURN_V_MSG_E(atom.size >= atom.headerSize, Status::ERROR_INVALID_DATA, "atom.size < atom.headerSize");
-        atom.dataSize = atom.size - atom.headerSize;
-        atom.dataOffset = currentOffset + static_cast<int64_t>(atom.headerSize); // Skip size and type
-        MEDIA_LOG_D("Processing box: " PUBLIC_LOG_S ", size: " PUBLIC_LOG_U64 " at offset " PUBLIC_LOG_D64,
-            FourccToString(atom.type).c_str(), atom.dataSize, atom.dataOffset);
+        ret = ReadMoofChildAtom(currentOffset, moofEndOffset, atom);
+        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read moof child atom header failed");
+        int64_t dispatchOffset = currentOffset;
         FALSE_RETURN_V_NOLOG(UpdataMoofInfo(atom, ret, currentOffset, frag, sidxDts), ret);
+        // Every dispatched box handler must consume its box: a handler that does not advance would
+        // spin on the same offset and the moof end would never be reached.
+        FALSE_RETURN_V_MSG_E(currentOffset > dispatchOffset, Status::ERROR_INVALID_DATA,
+            "Moof box parsing did not advance");
     }
     ret = UpdateFragmentEntryAndOffset(inEntry, fragIndex, frag, moofOffset_, currentOffset);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Update fragment entry and offset failed");
     PadSampleEncryptionEntries();
+    return Status::OK;
+}
+
+Status MPEG4AtomParser::ReadMoofChildAtom(int64_t currentOffset, int64_t moofEndOffset, MPEG4Atom& atom)
+{
+    uint8_t atomHeader[8];
+    atom.headerSize = sizeof(atomHeader);
+    Status ret = dataReader_->ReadUintData(currentOffset, atomHeader, atom.headerSize);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read moof atom header failed");
+    atom.size = GetU32Value(&atomHeader[0]);
+    atom.type = static_cast<int32_t>(GetU32Value(&atomHeader[ATOM_TYPE_OFFSET]));
+    FALSE_RETURN_V_MSG_E(
+        currentOffset + static_cast<int64_t>(atom.size) <= moofEndOffset, Status::ERROR_INVALID_DATA,
+        "Invalid moof size: " PUBLIC_LOG_U64 ", moof end offset: " PUBLIC_LOG_D64, atom.size, moofEndOffset);
+    FALSE_RETURN_V_MSG_E(atom.size >= atom.headerSize, Status::ERROR_INVALID_DATA, "atom.size < atom.headerSize");
+    atom.dataSize = atom.size - atom.headerSize;
+    atom.dataOffset = currentOffset + static_cast<int64_t>(atom.headerSize); // Skip size and type
+    MEDIA_LOG_D("Processing box: " PUBLIC_LOG_S ", size: " PUBLIC_LOG_U64 " at offset " PUBLIC_LOG_D64,
+        FourccToString(atom.type).c_str(), atom.dataSize, atom.dataOffset);
     return Status::OK;
 }
 
@@ -5270,6 +5324,13 @@ Status MPEG4AtomParser::ParseSinf(MPEG4Atom currentAtom, int32_t depth, ParseCon
 
 Status MPEG4AtomParser::ParsePssh(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
+    if (currentAtom.effectiveSize < currentAtom.size) {
+        // A moov truncated at the source end is clamped to the remaining bytes, so the declared size
+        // exceeds the payload. pssh is optional metadata: skip the box instead of failing the file.
+        MEDIA_LOG_W("Skip truncated pssh box at offset " PUBLIC_LOG_D64, ctx->offset);
+        ctx->offset += static_cast<int64_t>(currentAtom.effectiveSize);
+        return Status::OK;
+    }
     FALSE_RETURN_V_MSG_E(currentAtom.dataSize >= MIN_PSSH_SIZE, Status::ERROR_INVALID_DATA, "pssh box too small");
     uint8_t versionFlags[PSSH_VERSION_FLAGS_SIZE];
     Status ret = dataReader_->ReadUintData(ctx->dataOffset, versionFlags, sizeof(versionFlags));
@@ -5321,6 +5382,8 @@ Status MPEG4AtomParser::BuildPsshInfo(int64_t boxOffset, const uint8_t uuidData[
     psshInfo.uuidLen = PSSH_UUID_SIZE;
     errno_t memcpyRet = memcpy_s(psshInfo.uuid, sizeof(psshInfo.uuid), uuidData, PSSH_UUID_SIZE);
     FALSE_RETURN_V_MSG_E(memcpyRet == EOK, Status::ERROR_INVALID_OPERATION, "Copy pssh uuid failed");
+    FALSE_RETURN_V_MSG_E(CheckBoxDataAllocSize(boxSize, "pssh"), Status::ERROR_INVALID_DATA,
+        "Invalid pssh box size");
     psshInfo.psshData.resize(boxSize);
     Status ret = dataReader_->ReadUintData(boxOffset, psshInfo.psshData.data(), boxSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read pssh box data failed");
@@ -5428,6 +5491,14 @@ const std::vector<MPEG4AtomParser::Mpeg4PsshInfo>& MPEG4AtomParser::GetPsshList(
     return psshList_;
 }
 
+bool MPEG4AtomParser::CheckEncryptionEntryBudget(uint32_t sampleCount)
+{
+    // Bound one declared per-sample count: the entry vector accumulates across fragments for a whole
+    // file, so capping the running total would reject long encrypted playback.
+    constexpr uint64_t maxEntries = MPEG4_MAX_BOX_DATA_SIZE / sizeof(Mpeg4SampleEncryptionEntry);
+    return static_cast<uint64_t>(sampleCount) <= maxEntries;
+}
+
 // LCOV_EXCL_START
 Status MPEG4AtomParser::ParseSenc(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx)
 {
@@ -5452,30 +5523,47 @@ Status MPEG4AtomParser::ParseSenc(MPEG4Atom currentAtom, int32_t depth, ParseCon
     bool useSubsamples = (flags & SENC_FLAGS_SUBSAMPLE_ENCRYPTION) != 0 ||
         (flags & SENC_FLAGS_PIFF_SAMPLE_ENCRYPTION) != 0;
     uint32_t sampleCount = GetU32Value(&headerData[4]);
-    uint32_t dataOffset = static_cast<uint32_t>(ctx->dataOffset + static_cast<int64_t>(sizeof(headerData)));
+    int64_t dataOffset = ctx->dataOffset + static_cast<int64_t>(sizeof(headerData));
+    int64_t atomEndOffset = ctx->dataOffset + static_cast<int64_t>(currentAtom.dataSize);
     size_t baseIndex = lastTrack_->drmInfo.sampleEncryptionEntries.size();
-    lastTrack_->drmInfo.sampleEncryptionEntries.resize(baseIndex + sampleCount);
+    // Every declared entry must still leave room for at least its IV and subsample count, and the
+    // entry vector must stay inside the per-box allocation budget; both run before resize().
+    uint64_t perEntrySize = static_cast<uint64_t>(lastTrack_->drmInfo.perSampleIvSize) +
+        (useSubsamples ? SUBSAMPLE_COUNT_SIZE : 0);
+    FALSE_RETURN_V_MSG_E(atomEndOffset >= dataOffset, Status::ERROR_INVALID_DATA, "senc box too small");
+    // Without any per-entry payload a declared count would only materialise empty entries.
+    FALSE_RETURN_V_MSG_E(perEntrySize > 0 || sampleCount == 0, Status::ERROR_INVALID_DATA,
+        "senc declares samples without per-entry data");
+    FALSE_RETURN_V_MSG_E(perEntrySize == 0 ||
+        static_cast<uint64_t>(sampleCount) <=
+            (static_cast<uint64_t>(atomEndOffset) - static_cast<uint64_t>(dataOffset)) / perEntrySize,
+        Status::ERROR_INVALID_DATA, "senc sample count exceeds box payload");
+    FALSE_RETURN_V_MSG_E(CheckEncryptionEntryBudget(sampleCount),
+        Status::ERROR_INVALID_DATA, "senc sample count exceeds entry budget");
+    size_t totalEntries = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(baseIndex, static_cast<size_t>(sampleCount), &totalEntries),
+        Status::ERROR_INVALID_DATA, "senc entry index overflow");
+    lastTrack_->drmInfo.sampleEncryptionEntries.resize(totalEntries);
     for (uint32_t i = 0; i < sampleCount; ++i) {
-        ret = ParseSencSampleEntry(dataOffset, baseIndex + i, useSubsamples,
-            ctx->dataOffset + currentAtom.dataSize);
+        ret = ParseSencSampleEntry(dataOffset, baseIndex + i, useSubsamples, atomEndOffset);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Parse senc sample entry failed");
     }
     ctx->offset += static_cast<int64_t>(currentAtom.size);
     return Status::OK;
 }
 
-Status MPEG4AtomParser::ParseSencSampleEntry(uint32_t& dataOffset, size_t entryIndex, bool useSubsamples,
-    uint32_t atomEndOffset)
+Status MPEG4AtomParser::ParseSencSampleEntry(int64_t& dataOffset, size_t entryIndex, bool useSubsamples,
+    int64_t atomEndOffset)
 {
     uint32_t perSampleIvSize = lastTrack_->drmInfo.perSampleIvSize;
     if (perSampleIvSize > 0) {
-        FALSE_RETURN_V_MSG_E(dataOffset + perSampleIvSize <= atomEndOffset,
+        FALSE_RETURN_V_MSG_E(dataOffset + static_cast<int64_t>(perSampleIvSize) <= atomEndOffset,
             Status::ERROR_INVALID_DATA, "senc iv read overflow");
         lastTrack_->drmInfo.sampleEncryptionEntries[entryIndex].iv.resize(perSampleIvSize);
         Status ret = dataReader_->ReadUintData(dataOffset,
             lastTrack_->drmInfo.sampleEncryptionEntries[entryIndex].iv.data(), perSampleIvSize);
         FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read senc iv failed");
-        dataOffset += perSampleIvSize;
+        dataOffset += static_cast<int64_t>(perSampleIvSize);
     }
     if (!useSubsamples) {
         return Status::OK;
@@ -5575,6 +5663,10 @@ Status MPEG4AtomParser::ParseSaizBody(int64_t dataOffset, const MPEG4Atom& atom)
     uint32_t sampleCount = GetU32Value(&sizeCountData[1]);
     dataOffset += SAIZ_SIZE_COUNT_SIZE;
 
+    // A forged saiz count would be materialised into per-sample entries by ParseAuxiliaryInfo,
+    // so bound it before it is stored.
+    FALSE_RETURN_V_MSG_E(CheckEncryptionEntryBudget(sampleCount),
+        Status::ERROR_INVALID_DATA, "saiz sample count exceeds entry budget");
     currentTrack_->drmInfo.auxiliaryInfoDefaultSize = defaultSize;
     currentTrack_->drmInfo.auxiliaryInfoSampleCount = sampleCount;
     currentTrack_->drmInfo.auxiliaryInfoSizes.clear();
@@ -5728,7 +5820,14 @@ Status MPEG4AtomParser::ParseAuxiliaryInfo(const std::shared_ptr<Track>& track)
     int64_t auxiliaryOffset = static_cast<int64_t>(drmInfo.auxiliaryOffsets[0]);
 
     size_t baseIndex = drmInfo.sampleEncryptionEntries.size();
-    drmInfo.sampleEncryptionEntries.resize(baseIndex + sampleCount);
+    // Re-validate at the allocation site: the count comes from the bitstream and resize() below
+    // would otherwise materialise it directly.
+    FALSE_RETURN_V_MSG_E(CheckEncryptionEntryBudget(sampleCount), Status::ERROR_INVALID_DATA,
+        "Auxiliary info sample count exceeds entry budget");
+    size_t totalEntries = 0;
+    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(baseIndex, static_cast<size_t>(sampleCount), &totalEntries),
+        Status::ERROR_INVALID_DATA, "Auxiliary info entry index overflow");
+    drmInfo.sampleEncryptionEntries.resize(totalEntries);
 
     for (uint32_t i = 0; i < sampleCount; ++i) {
         uint32_t sampleInfoSize = drmInfo.auxiliaryInfoDefaultSize

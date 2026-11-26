@@ -2218,7 +2218,12 @@ MPEG4DemuxerPlugin::~MPEG4DemuxerPlugin()
     userformat_ = nullptr;
     dataSource_ = nullptr;
     dataReader_ = nullptr;
-    selectedTrackIds_.clear();
+    {
+        // Every writer of selectedTrackIds_ holds readConfigMutex_, so the destructor keeps that
+        // invariant instead of clearing the vector behind a concurrent read.
+        std::lock_guard<std::mutex> configLock(readConfigMutex_);
+        ClearSelectedTracks();
+    }
     trackMtx_.clear();
     fragmentEntry_.clear();
     firstFrameMap_.clear();
@@ -2303,7 +2308,7 @@ void MPEG4DemuxerPlugin::ResetParam()
     {
         std::lock_guard<std::mutex> configLock(readConfigMutex_);
         InvalidateTrackCachesLocked(true, true);
-        selectedTrackIds_.clear();
+        ClearSelectedTracks();
         trackMtx_.clear();
     }
     firstTrack_.reset();
@@ -3266,7 +3271,44 @@ void MPEG4DemuxerPlugin::ParseHEVCMetadataInfo(const MPEG4AtomParser::Track& tra
 
 bool MPEG4DemuxerPlugin::TrackIsSelected(const uint32_t trackId)
 {
-    return std::find(selectedTrackIds_.begin(), selectedTrackIds_.end(), trackId) != selectedTrackIds_.end();
+    // The cache-pressure callback queries selection without sharedMutex_ or readConfigMutex_, so the
+    // lookup needs the innermost selection lock.
+    std::lock_guard<std::mutex> lock(selectedTrackMutex_);
+    return TrackIsSelectedLocked(trackId);
+}
+
+bool MPEG4DemuxerPlugin::AppendSelectedTrack(uint32_t trackId)
+{
+    std::lock_guard<std::mutex> lock(selectedTrackMutex_);
+    selectedTrackIds_.emplace_back(trackId);
+    return selectedTrackIds_.size() == 1;
+}
+
+bool MPEG4DemuxerPlugin::RemoveSelectedTrack(uint32_t trackId)
+{
+    std::lock_guard<std::mutex> lock(selectedTrackMutex_);
+    auto index = std::find(selectedTrackIds_.begin(), selectedTrackIds_.end(), trackId);
+    if (index == selectedTrackIds_.end()) {
+        return false;
+    }
+    selectedTrackIds_.erase(index);
+    return true;
+}
+
+bool MPEG4DemuxerPlugin::GetFirstSelectedTrack(uint32_t& firstTrackId)
+{
+    std::lock_guard<std::mutex> lock(selectedTrackMutex_);
+    if (selectedTrackIds_.empty()) {
+        return false;
+    }
+    firstTrackId = selectedTrackIds_.front();
+    return true;
+}
+
+void MPEG4DemuxerPlugin::ClearSelectedTracks()
+{
+    std::lock_guard<std::mutex> lock(selectedTrackMutex_);
+    selectedTrackIds_.clear();
 }
 
 bool MPEG4DemuxerPlugin::TrackIsSelectedLocked(const uint32_t trackId) const
@@ -3748,9 +3790,9 @@ Status MPEG4DemuxerPlugin::CommitTrackSelection(uint32_t trackId,
     } else if (trackMtx_.find(trackId) == trackMtx_.end()) {
         trackMtx_[trackId] = std::make_shared<std::mutex>();
     }
-    selectedTrackIds_.emplace_back(trackId);
+    bool firstSelected = AppendSelectedTrack(trackId);
     ++readConfigEpoch_;
-    if (selectedTrackIds_.size() == 1) {
+    if (firstSelected) {
         trackId_.store(trackId, std::memory_order_release);
         isPauseReadPacket_.store(false, std::memory_order_release);
         readLoopCv_.notify_all();
@@ -3772,29 +3814,28 @@ Status MPEG4DemuxerPlugin::UnselectTrack(uint32_t trackId)
     }
 
     std::lock_guard<std::mutex> configLock(readConfigMutex_);
-    auto index = std::find(selectedTrackIds_.begin(), selectedTrackIds_.end(), trackId);
-    if (index != selectedTrackIds_.end()) {
-        selectedTrackIds_.erase(index);
-        if (cachePhase_ == CachePhase::RUNTIME) {
-            trackMtx_.erase(trackId);
-            pendingWebVttSamples_.erase(trackId);
-            ClearTrackCache(trackId);
-        }
-        ++readConfigEpoch_;
-        if (trackId_.load(std::memory_order_acquire) == trackId) {
-            if (!selectedTrackIds_.empty()) {
-                trackId_.store(selectedTrackIds_.front(), std::memory_order_release);
-                isPauseReadPacket_.store(false, std::memory_order_release);
-            } else {
-                isPauseReadPacket_.store(true, std::memory_order_release);
-            }
-            readLoopCv_.notify_all();
-        }
-        ResetMpegAudioParserTrack(*this, trackId);
-        return Status::OK;
-    } else {
+    if (!RemoveSelectedTrack(trackId)) {
         MEDIA_LOG_W("Track " PUBLIC_LOG_U32 " is not in selected list", trackId);
+        return Status::OK;
     }
+    if (cachePhase_ == CachePhase::RUNTIME) {
+        trackMtx_.erase(trackId);
+        pendingWebVttSamples_.erase(trackId);
+        ClearTrackCache(trackId);
+    }
+    ++readConfigEpoch_;
+    uint32_t firstSelectedTrackId = 0;
+    bool hasSelectedTrack = GetFirstSelectedTrack(firstSelectedTrackId);
+    if (trackId_.load(std::memory_order_acquire) == trackId) {
+        if (hasSelectedTrack) {
+            trackId_.store(firstSelectedTrackId, std::memory_order_release);
+            isPauseReadPacket_.store(false, std::memory_order_release);
+        } else {
+            isPauseReadPacket_.store(true, std::memory_order_release);
+        }
+        readLoopCv_.notify_all();
+    }
+    ResetMpegAudioParserTrack(*this, trackId);
     return Status::OK;
 }
 
@@ -4254,6 +4295,8 @@ Status MPEG4DemuxerPlugin::SeekTo(int32_t trackId, int64_t seekTime, SeekMode mo
 Status MPEG4DemuxerPlugin::EnsureSelectedTracksDense()
 {
     // Dense index construction mutates sample-helper state, so no async reader may access it concurrently.
+    // Caller must hold sharedMutex_ exclusively: the read loop itself never takes that mutex, so the
+    // join inside ReleaseReadLoop is what actually stops it.
     ReleaseReadLoop();
     for (uint32_t trackId : selectedTrackIds_) {
         auto track = FindTrackById(static_cast<int32_t>(trackId));
@@ -4269,14 +4312,20 @@ Status MPEG4DemuxerPlugin::SeekToStart()
 {
     MEDIA_LOG_D("In");
     MediaAVCodec::AVCodecTrace trace("SeekToStart");
-    auto ret = EnsureSelectedTracksDense();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Build dense sample index failed");
-    ret = SeekToStartInternal();
-    if (ret != Status::OK) {
-        MEDIA_LOG_I("Use default seekto");
-        int64_t realSeekTime = 0;
-        ret = SeekTo(-1, 0, SeekMode::SEEK_PREVIOUS_SYNC, realSeekTime);
+    {
+        // The dense index build and the reset both mutate track state, so one exclusive scope covers
+        // them. The async read loop never takes this mutex; the join inside ReleaseReadLoop stops it,
+        // and the mutex keeps a concurrent ReadSample from restarting it meanwhile.
+        std::lock_guard<std::shared_mutex> lock(sharedMutex_);
+        auto denseRet = EnsureSelectedTracksDense();
+        FALSE_RETURN_V_MSG_E(denseRet == Status::OK, denseRet, "Build dense sample index failed");
+        if (SeekToStartInternal() == Status::OK) {
+            return Status::OK;
+        }
     }
+    MEDIA_LOG_I("Use default seekto");
+    int64_t realSeekTime = 0;
+    auto ret = SeekTo(-1, 0, SeekMode::SEEK_PREVIOUS_SYNC, realSeekTime);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "SeekToStart failed");
     return Status::OK;
 }
@@ -5972,8 +6021,14 @@ Status MPEG4DemuxerPlugin::GetCurrentCacheSize(uint32_t trackId, uint32_t& size)
 {
     MEDIA_LOG_D("TrackId " PUBLIC_LOG_U32, trackId);
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
-    FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
-    FALSE_RETURN_V_MSG_E(TrackIsSelected(trackId), Status::ERROR_INVALID_PARAMETER, "Track has not been selected");
+    {
+        // Both the emptiness check and the lookup traverse the same vector, so they share one scope.
+        std::lock_guard<std::mutex> selectionLock(selectedTrackMutex_);
+        FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(),
+            Status::ERROR_INVALID_OPERATION, "No track has been selected");
+        FALSE_RETURN_V_MSG_E(TrackIsSelectedLocked(trackId),
+            Status::ERROR_INVALID_PARAMETER, "Track has not been selected");
+    }
     uint32_t dataSize = GetTrackCacheDataSize(trackId);
     FALSE_RETURN_V_MSG_E(dataSize < UINT32_MAX, Status::ERROR_WRONG_STATE, "CacheSize is invalid");
     size = dataSize;
@@ -5984,8 +6039,14 @@ Status MPEG4DemuxerPlugin::GetCurrentCacheFrameCount(uint32_t trackId, uint32_t&
 {
     MEDIA_LOG_D("TrackId " PUBLIC_LOG_U32, trackId);
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
-    FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
-    FALSE_RETURN_V_MSG_E(TrackIsSelected(trackId), Status::ERROR_INVALID_PARAMETER, "Track has not been selected");
+    {
+        // Both the emptiness check and the lookup traverse the same vector, so they share one scope.
+        std::lock_guard<std::mutex> selectionLock(selectedTrackMutex_);
+        FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(),
+            Status::ERROR_INVALID_OPERATION, "No track has been selected");
+        FALSE_RETURN_V_MSG_E(TrackIsSelectedLocked(trackId),
+            Status::ERROR_INVALID_PARAMETER, "Track has not been selected");
+    }
 
     uint32_t cachedFrames = GetTrackCacheFrameCount(trackId); // 返回对应缓存的samplePacket个数
     FALSE_RETURN_V_MSG_E(cachedFrames <= UINT32_MAX, Status::ERROR_WRONG_STATE, "FrameCount is invalid");

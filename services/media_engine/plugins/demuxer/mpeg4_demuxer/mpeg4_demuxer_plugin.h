@@ -127,7 +127,9 @@ private:
     std::shared_ptr<MPEG4AtomParser::Track> lastTrack_ = nullptr;
     std::vector<MPEG4AtomParser::FragmentEntry> fragmentEntry_ = {};
 
-    std::mutex mutex_ {};
+    // Innermost lock for selectedTrackIds_: the cache-pressure callback reaches selection without
+    // sharedMutex_ or readConfigMutex_, and taking either there would re-enter it.
+    mutable std::mutex selectedTrackMutex_ {};
     std::mutex syncMutex_ {};
     std::shared_mutex sharedMutex_ {};
     // The async read loop never takes sharedMutex_; this mutex protects its view of selection and read progress.
@@ -269,6 +271,10 @@ private:
     void InitDrmInfoCacheByAtomParser(std::shared_ptr<MPEG4AtomParser> parser);
     bool TrackIsSelected(const uint32_t trackId);
     bool TrackIsSelectedLocked(const uint32_t trackId) const;
+    bool AppendSelectedTrack(uint32_t trackId);
+    bool RemoveSelectedTrack(uint32_t trackId);
+    bool GetFirstSelectedTrack(uint32_t& firstTrackId);
+    void ClearSelectedTracks();
     bool IsReadConfigCurrentLocked(uint32_t trackId, uint64_t expectedReadConfigEpoch) const;
     Status BuildTrackSamplePacketAttr(const std::shared_ptr<MPEG4AtomParser::Track>& track,
         const MPEG4SampleHelper::SampleIndexView& sampleView, uint32_t sampleIndex, ReadSamplePacketAttr& attr);
@@ -327,10 +333,12 @@ private:
     Status FindSeekSampleIndex(const std::shared_ptr<MPEG4AtomParser::Track>& track,
         detail::SeekSampleIndexContext& context);
     Status DoSeekInternal(int32_t trackIndex, int64_t seekTime, SeekMode mode, int64_t& realSeekTime);
+    // Caller must hold sharedMutex_ exclusively; the dense build stops and joins the async reader.
     Status EnsureSelectedTracksDense();
     Status GetVideoSyncSeekTime(const std::shared_ptr<MPEG4AtomParser::Track>& track,
         detail::VideoSyncSeekContext& context);
     Status MultiTrackSync(int32_t trackIndex, bool isBaseTrack, int64_t syncSeekTime, SeekMode mode);
+    // Caller must hold sharedMutex_ exclusively, like SeekToStart.
     Status SeekToStartInternal();
     Status CheckSeekToFrameByDtsParam(int32_t trackId, int64_t seekTime, SeekMode mode);
     void ResetCacheForSeek();
@@ -461,6 +469,8 @@ private:
     void ProcessRelativePTS2Index(int64_t pts, int64_t absolutePTS);
 
     Status WaitForLoop(uint32_t trackId, uint32_t timeout);
+    // Caller must hold sharedMutex_ exclusively, like ReleaseReadLoop, so the reader pointer is not
+    // replaced while another start or release is in flight.
     Status EnsureReadLoopStarted();
     bool ShouldWaitForRead(uint32_t trackId);
     bool ShouldWaitForRead(const std::shared_ptr<MPEG4AtomParser::Track>& track);
@@ -482,6 +492,7 @@ private:
     Status FlushPendingWebVTTSamples();
     int64_t GetWebVTTFlushEndPtsUs(
         const std::shared_ptr<MPEG4AtomParser::Track>& track, const std::shared_ptr<Sample>& sample) const;
+    // Caller must hold sharedMutex_ exclusively; resets readThread_ after joining it.
     void ReleaseReadLoop();
     void UpdateAsyncReadThreadPriority();
 

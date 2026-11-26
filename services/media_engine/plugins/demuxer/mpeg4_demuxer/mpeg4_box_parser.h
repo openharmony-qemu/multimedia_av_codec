@@ -411,6 +411,8 @@ private:
     Status FindNextMoof(int64_t& headerOffset, uint32_t& atomSize);
     Status UpdateFragmentEntryAndOffset(bool inEntry, uint32_t fragIndex, FragmentEntry& frag,
         int64_t moofOffset, int64_t& currentOffset);
+    Status DetectDistributedSidx(int64_t currentOffset);
+    Status ReadMoofChildAtom(int64_t currentOffset, int64_t moofEndOffset, MPEG4Atom& atom);
     Status MPEG4ParseAtom(int32_t depth, ParseContext* ctx);
     Status ParseFtyp(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseMoov(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
@@ -426,6 +428,8 @@ private:
     void UpdateParsedTrackVideoInfo();
     Status FinalizeParsedTrackSampleTables();
     Status ParseTkhd(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
+    Status ApplyTkhdDisplayMatrix(const MPEG4Atom& currentAtom, const uint8_t* headerInfo, int64_t matrixOffset,
+        ParseContext* ctx);
     Status ParseEdts(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseElst(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseTref(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
@@ -484,8 +488,9 @@ private:
     Status ReadTencDefaultConstantIV(ParseContext* ctx, uint32_t kidOffset, const Mpeg4TencIvReadParams& ivParams,
         uint64_t boxSize);
     Status ParseSenc(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
-    Status ParseSencSampleEntry(uint32_t& dataOffset, size_t entryIndex, bool useSubsamples,
-        uint32_t atomEndOffset);
+    Status ParseSencSampleEntry(int64_t& dataOffset, size_t entryIndex, bool useSubsamples,
+        int64_t atomEndOffset);
+    static bool CheckEncryptionEntryBudget(uint32_t sampleCount);
     Status ParseSaiz(const MPEG4Atom& atom);
     Status ParseSaizBody(int64_t dataOffset, const MPEG4Atom& atom);
     Status ParseSaio(const MPEG4Atom& atom);
