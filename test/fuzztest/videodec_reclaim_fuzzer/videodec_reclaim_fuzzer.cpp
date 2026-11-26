@@ -43,9 +43,8 @@
 namespace OHOS {
 namespace MediaAVCodec {
 namespace {
-constexpr int32_t SCENARIO_COUNT = 7;
-constexpr int32_t FIRST_SCENARIO = 0;
-constexpr int32_t LAST_SCENARIO = SCENARIO_COUNT - 1;
+/* ------------------------------- fuzz limits ------------------------------- */
+
 constexpr int32_t RECLAIM_WAIT_TIMEOUT_MS = 500;
 constexpr int32_t RECLAIM_WAIT_SLICE_US = 1000;
 constexpr int32_t MAX_OP_COUNT = 12;
@@ -62,21 +61,89 @@ constexpr int64_t MIN_TIMEOUT_US = 0;
 constexpr int64_t MAX_TIMEOUT_US = 2000;
 constexpr size_t MAX_MIME_LEN = 32;
 constexpr size_t MAX_BUNDLE_NAME_LEN = 24;
+constexpr int32_t MAX_RANDOM_PID = 1024;
+
+/* ----------------------------- scenario indexes ---------------------------- */
+
+enum ScenarioId : int32_t {
+    SCENARIO_CAPI_REGISTER = 0,
+    SCENARIO_INNER_RECLAIM,
+    SCENARIO_EXTERNAL_NOTIFY,
+    SCENARIO_CAPI_ORDERING,
+    SCENARIO_CAPI_LIFECYCLE,
+    SCENARIO_INNER_NO_OWNER,
+    SCENARIO_CAPI_MATRIX,
+};
+
+constexpr int32_t FIRST_SCENARIO = static_cast<int32_t>(SCENARIO_CAPI_REGISTER);
+constexpr int32_t LAST_SCENARIO = static_cast<int32_t>(SCENARIO_CAPI_MATRIX);
+
+/* -------------------------- consumed value indexes ------------------------- */
+
+enum MimeKind : int32_t {
+    MIME_KIND_AVC = 0,
+    MIME_KIND_HEVC,
+    MIME_KIND_MPEG4,
+    MIME_KIND_VP8,
+    MIME_KIND_INVALID,
+};
+
+enum PidKind : int32_t {
+    PID_KIND_SELF = 0,
+    PID_KIND_SMALL,
+    PID_KIND_INVALID,
+    PID_KIND_RANDOM,
+};
+
+enum CapiOp : int32_t {
+    CAPI_OP_PREPARE = 0,
+    CAPI_OP_START,
+    CAPI_OP_QUERY_INPUT,
+    CAPI_OP_PUSH_INPUT,
+    CAPI_OP_QUERY_OUTPUT,
+    CAPI_OP_RENDER_OUTPUT,
+    CAPI_OP_FREE_OUTPUT,
+    CAPI_OP_SET_PARAMETER,
+    CAPI_OP_FLUSH,
+};
 
 std::atomic<int32_t> g_capiReclaimCount{0};
 
+/*
+ * A remote object that answers every request locally, it is used to drive AVCodecServiceProxy
+ * without the codec service and to cover both the accepted and the rejected IPC path.
+ */
 class FuzzRemoteObject : public IRemoteObject {
 public:
     explicit FuzzRemoteObject(bool failRequest = false)
-    : IRemoteObject(u"videodec_reclaim_fuzz"), failRequest_(failRequest) {}
+        : IRemoteObject(u"videodec_reclaim_fuzz"), failRequest_(failRequest)
+    {
+    }
 
-    int32_t GetObjectRefCount() override { return 1; }
-    int SendRequest(uint32_t, MessageParcel &, MessageParcel &, MessageOption &) override {
+    int32_t GetObjectRefCount() override
+    {
+        return 1;
+    }
+
+    int SendRequest(uint32_t, MessageParcel &, MessageParcel &, MessageOption &) override
+    {
         return failRequest_ ? 1 : 0;
     }
-    bool AddDeathRecipient(const sptr<DeathRecipient> &) override { return false; }
-    bool RemoveDeathRecipient(const sptr<DeathRecipient> &) override { return false; }
-    int Dump(int, const std::vector<std::u16string> &) override { return 0; }
+
+    bool AddDeathRecipient(const sptr<DeathRecipient> &) override
+    {
+        return false;
+    }
+
+    bool RemoveDeathRecipient(const sptr<DeathRecipient> &) override
+    {
+        return false;
+    }
+
+    int Dump(int, const std::vector<std::u16string> &) override
+    {
+        return 0;
+    }
 
 private:
     bool failRequest_ = false;
@@ -173,14 +240,15 @@ void OnCapiNewOutputData(OH_AVCodec *codec, uint32_t index, OH_AVMemory *data, O
 
 std::string ConsumeMime(FuzzedDataProvider &fdp)
 {
-    switch (fdp.ConsumeIntegralInRange<int32_t>(0, 4)) {
-        case 0:
+    auto kind = static_cast<MimeKind>(fdp.ConsumeIntegralInRange<int32_t>(MIME_KIND_AVC, MIME_KIND_INVALID));
+    switch (kind) {
+        case MIME_KIND_AVC:
             return "video/avc";
-        case 1:
+        case MIME_KIND_HEVC:
             return "video/hevc";
-        case 2:
+        case MIME_KIND_MPEG4:
             return "video/mp4v-es";
-        case 3:
+        case MIME_KIND_VP8:
             return "video/x-vnd.on2.vp8";
         default:
             // an unsupported mime makes the create call fail, the error path is part of the fuzz scope
@@ -190,12 +258,13 @@ std::string ConsumeMime(FuzzedDataProvider &fdp)
 
 pid_t ConsumePid(FuzzedDataProvider &fdp)
 {
-    switch (fdp.ConsumeIntegralInRange<int32_t>(0, 3)) {
-        case 0:
+    auto kind = static_cast<PidKind>(fdp.ConsumeIntegralInRange<int32_t>(PID_KIND_SELF, PID_KIND_RANDOM));
+    switch (kind) {
+        case PID_KIND_SELF:
             return getpid();
-        case 1:
-            return static_cast<pid_t>(fdp.ConsumeIntegralInRange<int32_t>(0, 1024));
-        case 2:
+        case PID_KIND_SMALL:
+            return static_cast<pid_t>(fdp.ConsumeIntegralInRange<int32_t>(0, MAX_RANDOM_PID));
+        case PID_KIND_INVALID:
             return static_cast<pid_t>(-1);
         default:
             return static_cast<pid_t>(fdp.ConsumeIntegral<int32_t>());
@@ -334,12 +403,9 @@ void CheckReclaimedInterfaces(AVCodecVideoDecoderImpl &decoder)
     (void)decoder.SetReclaimCallback([]() {});
 }
 
-void RunInnerReclaimScenario(FuzzedDataProvider &fdp)
+std::shared_ptr<AVCodecVideoDecoderImpl> CreateInnerDecoder(FuzzedDataProvider &fdp, const std::string &mime)
 {
-    const std::string mime = ConsumeMime(fdp);
-    Format format;
     std::shared_ptr<AVCodecVideoDecoderImpl> decoder = nullptr;
-
     if (fdp.ConsumeBool()) {
         auto byMime = VideoDecoderFactory::CreateByMime(mime);
         if (byMime != nullptr) {
@@ -351,12 +417,49 @@ void RunInnerReclaimScenario(FuzzedDataProvider &fdp)
             decoder = std::static_pointer_cast<AVCodecVideoDecoderImpl>(byName);
         }
     }
+    if (decoder != nullptr) {
+        return decoder;
+    }
+    decoder = std::make_shared<AVCodecVideoDecoderImpl>();
     if (decoder == nullptr) {
-        decoder = std::make_shared<AVCodecVideoDecoderImpl>();
-        if (decoder == nullptr) {
-            return;
-        }
-        (void)decoder->Init(AVCODEC_TYPE_VIDEO_DECODER, true, mime, format);
+        return nullptr;
+    }
+    Format format;
+    (void)decoder->Init(AVCODEC_TYPE_VIDEO_DECODER, true, mime, format);
+    return decoder;
+}
+
+void RunReclaimNotifications(AVCodecVideoDecoderImpl &decoder, FuzzedDataProvider &fdp)
+{
+    if (fdp.ConsumeBool()) {
+        decoder.OnReclaim();
+    }
+
+    int32_t threadCount = fdp.ConsumeIntegralInRange<int32_t>(1, MAX_THREAD_COUNT);
+    std::vector<std::thread> threads;
+    for (int32_t i = 0; i < threadCount; ++i) {
+        threads.emplace_back([&decoder]() { decoder.OnReclaim(); });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+}
+
+void RunNoCallbackDecoder(const std::string &mime)
+{
+    Format format;
+    auto noCallbackDecoder = std::make_shared<AVCodecVideoDecoderImpl>();
+    (void)noCallbackDecoder->Init(AVCODEC_TYPE_VIDEO_DECODER, true, mime, format);
+    noCallbackDecoder->OnReclaim();
+    (void)noCallbackDecoder->Release();
+}
+
+void RunInnerReclaimScenario(FuzzedDataProvider &fdp)
+{
+    const std::string mime = ConsumeMime(fdp);
+    auto decoder = CreateInnerDecoder(fdp, mime);
+    if (decoder == nullptr) {
+        return;
     }
 
     auto userCallback = std::make_shared<FuzzMediaCodecCallback>();
@@ -379,25 +482,9 @@ void RunInnerReclaimScenario(FuzzedDataProvider &fdp)
     decoder->OnReclaim();
     WaitForCallback(counter, 1);
     CheckReclaimedInterfaces(*decoder);
-
-    if (fdp.ConsumeBool()) {
-        decoder->OnReclaim();
-    }
-
-    int32_t threadCount = fdp.ConsumeIntegralInRange<int32_t>(1, MAX_THREAD_COUNT);
-    std::vector<std::thread> threads;
-    for (int32_t i = 0; i < threadCount; ++i) {
-        threads.emplace_back([&decoder]() { decoder->OnReclaim(); });
-    }
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    RunReclaimNotifications(*decoder, fdp);
     (void)decoder->Release();
-
-    auto noCallbackDecoder = std::make_shared<AVCodecVideoDecoderImpl>();
-    (void)noCallbackDecoder->Init(AVCODEC_TYPE_VIDEO_DECODER, true, mime, format);
-    noCallbackDecoder->OnReclaim();
-    (void)noCallbackDecoder->Release();
+    RunNoCallbackDecoder(mime);
 }
 
 /* ----------------- scenario 2: external instance notification -------------- */
@@ -504,6 +591,41 @@ void RunCapiRegistrationOrdering(FuzzedDataProvider &fdp)
 
 /* ------------- scenario 4: fuzzed operation sequence on a decoder ---------- */
 
+void RunSingleCapiOp(OH_AVCodec *codec, OH_AVFormat *format, CapiOp op, uint32_t index, int64_t timeoutUs)
+{
+    switch (op) {
+        case CAPI_OP_PREPARE:
+            (void)OH_VideoDecoder_Prepare(codec);
+            break;
+        case CAPI_OP_START:
+            (void)OH_VideoDecoder_Start(codec);
+            break;
+        case CAPI_OP_QUERY_INPUT:
+            (void)OH_VideoDecoder_QueryInputBuffer(codec, &index, timeoutUs);
+            break;
+        case CAPI_OP_PUSH_INPUT:
+            (void)OH_VideoDecoder_PushInputBuffer(codec, index);
+            break;
+        case CAPI_OP_QUERY_OUTPUT:
+            (void)OH_VideoDecoder_QueryOutputBuffer(codec, &index, timeoutUs);
+            break;
+        case CAPI_OP_RENDER_OUTPUT:
+            (void)OH_VideoDecoder_RenderOutputBuffer(codec, index);
+            break;
+        case CAPI_OP_FREE_OUTPUT:
+            (void)OH_VideoDecoder_FreeOutputBuffer(codec, index);
+            break;
+        case CAPI_OP_SET_PARAMETER:
+            if (format != nullptr) {
+                (void)OH_VideoDecoder_SetParameter(codec, format);
+            }
+            break;
+        default:
+            (void)OH_VideoDecoder_Flush(codec);
+            break;
+    }
+}
+
 void RunCapiLifecycle(FuzzedDataProvider &fdp)
 {
     const std::string mime = ConsumeMime(fdp);
@@ -520,42 +642,15 @@ void RunCapiLifecycle(FuzzedDataProvider &fdp)
     if (format != nullptr) {
         (void)OH_VideoDecoder_Configure(codec, format);
     }
+
     int32_t opCount = fdp.ConsumeIntegralInRange<int32_t>(0, MAX_OP_COUNT);
     for (int32_t i = 0; i < opCount; ++i) {
         uint32_t index = fdp.ConsumeIntegral<uint32_t>();
         int64_t timeoutUs = fdp.ConsumeIntegralInRange<int64_t>(MIN_TIMEOUT_US, MAX_TIMEOUT_US);
-        switch (fdp.ConsumeIntegralInRange<int32_t>(0, 8)) {
-            case 0:
-                (void)OH_VideoDecoder_Prepare(codec);
-                break;
-            case 1:
-                (void)OH_VideoDecoder_Start(codec);
-                break;
-            case 2:
-                (void)OH_VideoDecoder_QueryInputBuffer(codec, &index, timeoutUs);
-                break;
-            case 3:
-                (void)OH_VideoDecoder_PushInputBuffer(codec, index);
-                break;
-            case 4:
-                (void)OH_VideoDecoder_QueryOutputBuffer(codec, &index, timeoutUs);
-                break;
-            case 5:
-                (void)OH_VideoDecoder_RenderOutputBuffer(codec, index);
-                break;
-            case 6:
-                (void)OH_VideoDecoder_FreeOutputBuffer(codec, index);
-                break;
-            case 7:
-                if (format != nullptr) {
-                    (void)OH_VideoDecoder_SetParameter(codec, format);
-                }
-                break;
-            default:
-                (void)OH_VideoDecoder_Flush(codec);
-                break;
-        }
+        auto op = static_cast<CapiOp>(fdp.ConsumeIntegralInRange<int32_t>(CAPI_OP_PREPARE, CAPI_OP_FLUSH));
+        RunSingleCapiOp(codec, format, op, index, timeoutUs);
     }
+
     (void)OH_VideoDecoder_Stop(codec);
     (void)OH_VideoDecoder_Reset(codec);
     if (format != nullptr) {
@@ -569,7 +664,7 @@ void RunCapiLifecycle(FuzzedDataProvider &fdp)
 void RunCapiFullInterfaceMatrix(FuzzedDataProvider &fdp)
 {
     const std::string mime = ConsumeMime(fdp);
-    OH_AVCodec *codec = OH_VideoDecoder_CreateByName(mime.c_str());
+    OH_AVCodec *codec = OH_VideoDecoder_CreateByMime(mime.c_str());
     if (codec == nullptr) {
         return;
     }
@@ -587,7 +682,7 @@ void RunCapiFullInterfaceMatrix(FuzzedDataProvider &fdp)
     (void)OH_VideoDecoder_Prepare(codec);
     (void)OH_VideoDecoder_Start(codec);
 
-    OH_AVCodecBufferAttr attr = {0, 1, 0, AVCODEC_BUFFER_FLAGS_NONE};
+    OH_AVCodecBufferAttr attr = {0, 1, 0, AVCODEC_BUFFER_FLAG_NONE};
     (void)OH_VideoDecoder_PushInputData(codec, 0, attr);
     uint32_t index = 0;
     (void)OH_VideoDecoder_QueryInputBuffer(codec, &index, 0);
@@ -638,27 +733,27 @@ void RunInnerReclaimWithoutOwner(FuzzedDataProvider &fdp)
 void DispatchScenario(FuzzedDataProvider &fdp)
 {
     int32_t scenario = fdp.ConsumeIntegralInRange<int32_t>(FIRST_SCENARIO, LAST_SCENARIO);
-    switch (scenario) {
-        case 0:
+    switch (static_cast<ScenarioId>(scenario)) {
+        case SCENARIO_CAPI_REGISTER:
             RunCapiReclaimRegisterMatrix(fdp);
             break;
-        case 1:
+        case SCENARIO_INNER_RECLAIM:
             RunInnerReclaimScenario(fdp);
             break;
-        case 2:
+        case SCENARIO_EXTERNAL_NOTIFY:
             RunNotifyExternalHDecInstances(fdp);
             break;
-        case 3:
+        case SCENARIO_CAPI_ORDERING:
             RunCapiRegistrationOrdering(fdp);
             break;
-        case 4:
+        case SCENARIO_CAPI_LIFECYCLE:
             RunCapiLifecycle(fdp);
             break;
-        case 6:
-            RunCapiFullInterfaceMatrix(fdp);
+        case SCENARIO_INNER_NO_OWNER:
+            RunInnerReclaimWithoutOwner(fdp);
             break;
         default:
-            RunInnerReclaimWithoutOwner(fdp);
+            RunCapiFullInterfaceMatrix(fdp);
             break;
     }
 }
