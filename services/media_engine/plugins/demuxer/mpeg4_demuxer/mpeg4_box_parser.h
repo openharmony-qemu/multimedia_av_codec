@@ -429,7 +429,7 @@ private:
     Status FinalizeParsedTrackSampleTables();
     Status ParseTkhd(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ApplyTkhdDisplayMatrix(const MPEG4Atom& currentAtom, const uint8_t* headerInfo, int64_t matrixOffset,
-        ParseContext* ctx, uint32_t width, uint32_t height);
+        ParseContext* ctx);
     Status ParseEdts(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseElst(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseTref(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);

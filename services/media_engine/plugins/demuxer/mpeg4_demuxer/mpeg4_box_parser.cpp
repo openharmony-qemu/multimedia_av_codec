@@ -2382,11 +2382,11 @@ Status MPEG4AtomParser::ParseTkhd(MPEG4Atom currentAtom, int32_t depth, ParseCon
     lastTrack_->tkhdHeight = height;
     // 解析track level display matrix
     int64_t matrixOffset = dynamicSize + 16; // track matrix在width/height之前
-    return ApplyTkhdDisplayMatrix(currentAtom, headerInfo.get(), matrixOffset, ctx, width, height);
+    return ApplyTkhdDisplayMatrix(currentAtom, headerInfo.get(), matrixOffset, ctx);
 }
 
 Status MPEG4AtomParser::ApplyTkhdDisplayMatrix(const MPEG4Atom& currentAtom, const uint8_t* headerInfo,
-    int64_t matrixOffset, ParseContext* ctx, uint32_t width, uint32_t height)
+    int64_t matrixOffset, ParseContext* ctx)
 {
     if (currentAtom.dataSize < static_cast<uint64_t>(matrixOffset + DISPLAY_MATRIX_SIZE)) {
         MEDIA_LOG_E("tkhd atom too small for display matrix, size: " PUBLIC_LOG_U64, currentAtom.dataSize);
@@ -2408,7 +2408,8 @@ Status MPEG4AtomParser::ApplyTkhdDisplayMatrix(const MPEG4Atom& currentAtom, con
             &trackDisplayMatrix[0][0], sizeof(int32_t) * DISPLAY_MATRIX_ROWS * DISPLAY_MATRIX_COLS) == EOK,
             Status::ERROR_INVALID_DATA, "Failed to copy track display matrix");
     }
-    SetTrackDisplayMatrix(lastTrack_, resultMatrix, width, height, sizeof(resultMatrix));
+    SetTrackDisplayMatrix(lastTrack_, resultMatrix, lastTrack_->tkhdWidth, lastTrack_->tkhdHeight,
+        sizeof(resultMatrix));
     return Status::OK;
 }
 
