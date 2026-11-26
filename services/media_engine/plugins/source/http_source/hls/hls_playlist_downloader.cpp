@@ -621,6 +621,11 @@ void HlsPlayListDownloader::NotifyListChange()
     auto callback = callbackWeak_.lock();
     auto currentVariant = GetThreadSafeCurrentVariant();
     FALSE_RETURN_MSG(callback && currentVariant && currentVariant->m3u8_, "invalid state");
+    // 串行化并发调用：PlayListDownload 线程（直播周期更新）与 StateMachine 线程（SetDefaultStreamId 选流）
+    // 可能同时进入 NotifyListChange，共用同一 currentVariant->m3u8_ 对象。大锁覆盖到函数末尾，
+    // 避免 dateRanges_ 遍历+清空、files_ 拷贝、aesDecryptorManager_/keyDownloader_ 创建等竞态。
+    // 命名为 notifyLock 而非 lock，避免与函数末尾内层 lock(parseNotifyMutex_) 同名遮蔽（-Wshadow）。
+    std::lock_guard<std::mutex> notifyLock(notifyMutex_);
     std::vector<M3U8Segment> files;
     auto sessionKeyIndex = KeyChange(files);
     std::vector<PlayInfo> playList;

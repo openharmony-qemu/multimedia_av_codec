@@ -16,6 +16,8 @@
 #include "http_server_demo.h"
 #include "test_http_port.h"
 #include "utils/time_utils.h"
+#include <thread>
+#include <atomic>
 
 using namespace OHOS;
 using namespace OHOS::Media;
@@ -1067,6 +1069,132 @@ HWTEST_F(HlsPlayListDownloaderUnitTest, NOTIFY_LIST_CHANGE_002, TestSize.Level0)
     downloader->isInterruptNeeded_ = false;
     downloader->NotifyListChange();
     EXPECT_EQ(mockCallback->savedPlayList.size(), MIN_PRE_PARSE_NUM);
+}
+
+// 并发安全回调：OnPlayListChanged 计数原子化，savedPlayList 加锁保护，供并发用例使用
+class ConcurrentPlayListCallback : public PlayListChangeCallback {
+public:
+    void OnMasterReady(bool needAudioManager, bool needSubtitlesManager) override {}
+    void OnPlayListChanged(const std::vector<PlayInfo>& playList) override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        savedPlayList = playList;
+        onPlayListChangedCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+    void OnDrmInfoChanged(const std::multimap<std::string, std::vector<uint8_t>>& drmInfos) override {}
+    void OnTimedMetaDataChanged(const std::shared_ptr<MediaAVCodec::AVTimedMetaData> &metadata) override {}
+    std::atomic<uint32_t> onPlayListChangedCount_ {0};
+    std::vector<PlayInfo> savedPlayList;
+    std::mutex mutex_;
+};
+
+// 重入检测回调：若 OnPlayListChanged 在另一线程仍在执行时再次进入，reenterCount_ 自增。
+// notifyMutex_ 保证回调串行，故 reenterCount_ 应恒为 0（确定性）；无锁时并发会检测到重入。
+class ReentrancyDetectCallback : public PlayListChangeCallback {
+public:
+    void OnMasterReady(bool needAudioManager, bool needSubtitlesManager) override {}
+    void OnPlayListChanged(const std::vector<PlayInfo>& playList) override
+    {
+        bool expected = false;
+        if (!inProgress_.compare_exchange_strong(expected, true)) {
+            reenterCount_.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::this_thread::yield(); // 扩大并发窗口，提高无锁时检测到重入的概率
+        inProgress_.store(false, std::memory_order_relaxed);
+        totalCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+    void OnDrmInfoChanged(const std::multimap<std::string, std::vector<uint8_t>>& drmInfos) override {}
+    void OnTimedMetaDataChanged(const std::shared_ptr<MediaAVCodec::AVTimedMetaData> &metadata) override {}
+    std::atomic<bool> inProgress_ {false};
+    std::atomic<uint32_t> reenterCount_ {0};
+    std::atomic<uint32_t> totalCount_ {0};
+};
+
+namespace {
+std::shared_ptr<HlsPlayListDownloaderTestable> CreateConcurrentNotifyDownloader(
+    std::shared_ptr<PlayListChangeCallback> cb)
+{
+    auto downloader = std::make_shared<HlsPlayListDownloaderTestable>();
+    downloader->Init();
+    downloader->master_ = std::make_shared<M3U8MasterPlaylist>("", TEST_URI_PATH);
+    downloader->master_->isSimple_.store(true);
+    downloader->master_->bLive_ = true;
+    auto m3u8 = std::make_shared<M3U8>(TEST_URI_PATH, "");
+    auto variant = std::make_shared<M3U8VariantStream>("video", TEST_URI_PATH, m3u8);
+    downloader->master_->defaultVariant_ = variant;
+    downloader->master_->variants_.push_back(variant);
+    downloader->SetThreadSafeCurrentVariant(variant);
+    for (int i = 0; i < MAX_LIVE_TS_NUM + 5; ++i) {
+        m3u8->files_.push_back(M3U8Segment("test.ts", 1, i, false));
+    }
+    // 填充 dateRanges_，覆盖 R1（遍历 + clear）竞态点
+    for (int i = 0; i < 5; ++i) {
+        auto dr = std::make_shared<DateRange>();
+        dr->id = "dr_" + std::to_string(i);
+        m3u8->dateRanges_.push_back(dr);
+    }
+    downloader->isParseFinished_ = true;
+    downloader->isInterruptNeeded_ = false;
+    downloader->isLiveUpdateTaskStarted_ = true; // 阻止后台 updateTask_ 真实启动
+    downloader->SetPlayListCallback(std::weak_ptr<PlayListChangeCallback>(cb));
+    return downloader;
+}
+} // namespace
+
+/**
+ * @tc.name: NOTIFY_LIST_CHANGE_CONCURRENT_001
+ * @tc.desc: 多线程并发调用 NotifyListChange，验证 notifyMutex_ 串行化、不崩溃且回调次数不丢失
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderUnitTest, NOTIFY_LIST_CHANGE_CONCURRENT_001, TestSize.Level0)
+{
+    constexpr int THREAD_NUM = 8;
+    constexpr int ITERATIONS = 20;
+    auto mockCallback = std::make_shared<ConcurrentPlayListCallback>();
+    auto downloader = CreateConcurrentNotifyDownloader(mockCallback);
+    std::vector<std::thread> threads;
+    threads.reserve(THREAD_NUM);
+    for (int t = 0; t < THREAD_NUM; ++t) {
+        threads.emplace_back([&downloader]() {
+            for (int i = 0; i < ITERATIONS; ++i) {
+                downloader->NotifyListChange();
+            }
+        });
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(mockCallback->onPlayListChangedCount_.load(),
+        static_cast<uint32_t>(THREAD_NUM * ITERATIONS));
+}
+
+/**
+ * @tc.name: NOTIFY_LIST_CHANGE_CONCURRENT_002
+ * @tc.desc: 多线程并发调用 NotifyListChange，验证 notifyMutex_ 真正串行化回调（OnPlayListChanged 不被并发重入）
+ * @tc.type: FUNC
+ */
+HWTEST_F(HlsPlayListDownloaderUnitTest, NOTIFY_LIST_CHANGE_CONCURRENT_002, TestSize.Level0)
+{
+    constexpr int THREAD_NUM = 8;
+    constexpr int ITERATIONS = 20;
+    auto mockCallback = std::make_shared<ReentrancyDetectCallback>();
+    auto downloader = CreateConcurrentNotifyDownloader(mockCallback);
+    std::vector<std::thread> threads;
+    threads.reserve(THREAD_NUM);
+    for (int t = 0; t < THREAD_NUM; ++t) {
+        threads.emplace_back([&downloader]() {
+            for (int i = 0; i < ITERATIONS; ++i) {
+                downloader->NotifyListChange();
+            }
+        });
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+    // notifyMutex_ 保证 NotifyListChange（含 OnPlayListChanged 回调）串行执行：
+    // 回调不会被两个线程同时进入，reenterCount_ 应恒为 0；回调总次数应等于总调用数。
+    EXPECT_EQ(mockCallback->reenterCount_.load(), 0u);
+    EXPECT_EQ(mockCallback->totalCount_.load(), static_cast<uint32_t>(THREAD_NUM * ITERATIONS));
 }
 
 HWTEST_F(HlsPlayListDownloaderUnitTest, IS_LIVE_001, TestSize.Level0)

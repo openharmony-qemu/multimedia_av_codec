@@ -153,6 +153,10 @@ private:
     std::mutex streamIdMutex_;
     std::shared_mutex masterMutex_;    // 用于保护master_变量
     std::shared_mutex currentVariantMutex_;    // 用于保护currentVariant_变量
+    // 串行化并发 NotifyListChange 调用（PlayListDownload 线程与 StateMachine 线程可能同时进入）。
+    // 非递归：已确认上层 OnEvent 不会同步回调 SetDefaultStreamId，无同栈递归。
+    // 锁序：notifyMutex_ -> parseNotifyMutex_ / mediaMutex_（单向，无反向）。
+    mutable std::mutex notifyMutex_;
     std::set<uint32_t> videoStreamIds_ = std::set<uint32_t>();
     std::set<uint32_t> audioStreamIds_ = std::set<uint32_t>();
     std::set<uint32_t> subtitlesStreamIds_ = std::set<uint32_t>();
