@@ -127,8 +127,11 @@ _http_source_ut_hls_sources = [
 ]
 
 # NOSORT
-_http_source_ut_http_sources =
-    [ "$_http_source_ut_http_source_root/http/http_media_downloader.cpp" ]
+_http_source_ut_http_sources = [
+  "$_http_source_ut_http_source_root/http/http_media_downloader.cpp",
+  "$_http_source_ut_http_source_root/http/dual_buffer_controller.cpp",
+  "$_http_source_ut_http_source_root/http/secondary_buffer.cpp",
+]
 
 # NOSORT
 _http_source_ut_plugin_entry_sources = [

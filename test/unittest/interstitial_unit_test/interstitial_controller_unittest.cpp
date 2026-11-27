@@ -949,7 +949,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_001, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 1000, outId);
-    auto nextId = controller_->FindNextAdId(5000);
+    auto nextId = controller_->FindNextAdId(5000, 1.0f);
     EXPECT_TRUE(nextId.empty());
     EXPECT_TRUE(controller_->entries_[outId].played);
 }
@@ -965,7 +965,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_002, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 1000, outId);
-    auto nextId = controller_->FindNextAdId(1100);
+    auto nextId = controller_->FindNextAdId(1100, 1.0f);
     EXPECT_EQ(nextId, outId);
 }
 
@@ -977,7 +977,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_002, TestSize.Level1)
 HWTEST_F(InterstitialControllerUnitTest, FindNext_003, TestSize.Level1)
 {
     controller_->Init(mockDemuxer_, mockSyncMgr_);
-    auto nextId = controller_->FindNextAdId(1500);
+    auto nextId = controller_->FindNextAdId(1500, 1.0f);
     EXPECT_TRUE(nextId.empty());
 }
 
@@ -992,7 +992,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_004, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 10000, outId);
-    auto nextId = controller_->FindNextAdId(1500);
+    auto nextId = controller_->FindNextAdId(1500, 1.0f);
     EXPECT_TRUE(nextId.empty());
 }
 
@@ -1009,7 +1009,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_005, TestSize.Level1)
     std::string outId1, outId2;
     controller_->AddAdsMediaSource(source1, 5000, outId1);
     controller_->AddAdsMediaSource(source2, 1000, outId2);
-    auto nextId = controller_->FindNextAdId(1100);
+    auto nextId = controller_->FindNextAdId(1100, 1.0f);
     EXPECT_EQ(nextId, outId2);
 }
 
@@ -1024,7 +1024,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_006, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 1000, outId);
-    auto nextId = controller_->FindNextAdId(2000);
+    auto nextId = controller_->FindNextAdId(2000, 1.0f);
     EXPECT_TRUE(nextId.empty());
     EXPECT_TRUE(controller_->entries_[outId].played);
 }
@@ -1043,7 +1043,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_007, TestSize.Level1)
     controller_->AddAdsMediaSource(source1, 1000, outId1);
     controller_->AddAdsMediaSource(source2, 2000, outId2);
     controller_->entries_[outId1].played = true;
-    auto nextId = controller_->FindNextAdId(2100);
+    auto nextId = controller_->FindNextAdId(2100, 1.0f);
     EXPECT_EQ(nextId, outId2);
 }
 
@@ -1059,7 +1059,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_010, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 1000, outId);
-    auto nextId = controller_->FindNextAdId(1300);
+    auto nextId = controller_->FindNextAdId(1300, 1.0f);
     EXPECT_EQ(nextId, outId);
 }
 
@@ -1075,7 +1075,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_011, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 1000, outId);
-    auto nextId = controller_->FindNextAdId(1500);
+    auto nextId = controller_->FindNextAdId(1500, 1.0f);
     EXPECT_TRUE(nextId.empty());
     EXPECT_TRUE(controller_->entries_[outId].played);
 }
@@ -1092,7 +1092,7 @@ HWTEST_F(InterstitialControllerUnitTest, FindNext_012, TestSize.Level1)
     auto source = std::make_shared<Plugins::MediaSource>("http://example.com/ad1.mp4");
     std::string outId;
     controller_->AddAdsMediaSource(source, 1000, outId);
-    auto nextId = controller_->FindNextAdId(1100);
+    auto nextId = controller_->FindNextAdId(1100, 1.0f);
     EXPECT_TRUE(nextId.empty());
 }
 
@@ -1735,19 +1735,19 @@ HWTEST_F(InterstitialControllerUnitTest, Order_001, TestSize.Level1)
 
     ON_CALL(*mockSyncMgr_, GetMediaTimeNow()).WillByDefault(Return(5000000));
 
-    std::string nextId = controller_->FindNextAdId(5000);
+    std::string nextId = controller_->FindNextAdId(5000, 1.0f);
     EXPECT_EQ(nextId, "ad_0");
 
     controller_->entries_["ad_0"].played = true;
-    nextId = controller_->FindNextAdId(5000);
+    nextId = controller_->FindNextAdId(5000, 1.0f);
     EXPECT_EQ(nextId, "ad_1");
 
     controller_->entries_["ad_1"].played = true;
-    nextId = controller_->FindNextAdId(5000);
+    nextId = controller_->FindNextAdId(5000, 1.0f);
     EXPECT_EQ(nextId, "ad_2");
 
     controller_->entries_["ad_2"].played = true;
-    nextId = controller_->FindNextAdId(5000);
+    nextId = controller_->FindNextAdId(5000, 1.0f);
     EXPECT_TRUE(nextId.empty());
 }
 

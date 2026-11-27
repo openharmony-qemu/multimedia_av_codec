@@ -189,7 +189,7 @@ public:
     {
         setDefaultStreamIdCalled_ = true;
     }
-    bool SeekToPos(int64_t offset, bool& isSeekHit) override
+    bool SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek = false) override
     {
         isSeekHit = seekHit_;
         return seekToPosResult_;
@@ -1959,7 +1959,7 @@ HWTEST_F(HttpSourcePluginUnitTest, SmallHttpProbeAndFormalDownloadHaveSeparateRe
     auto ranges = SnifferTest::RequestRanges(MediaAVCodec::HttpServerDemo::GetRequests("/small-redownload"));
     httpSourcePlugin->CloseUri();
     MediaAVCodec::HttpServerDemo::ClearContent();
-    EXPECT_EQ(ranges, (std::vector<std::string> {"", "bytes=0-8191"}));
+    EXPECT_EQ(ranges, (std::vector<std::string> {"bytes=0-8191", "bytes=0-8191"}));
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, PROBE_SHORT_HLS_WITHOUT_SUFFIX, TestSize.Level1)

@@ -120,7 +120,7 @@ public:
         lastAudioId_ = audioStreamId;
         lastSubtitleId_ = subTitleStreamId;
     }
-    bool SeekToPos(int64_t offset, bool& isSeekHit) override
+    bool SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek = false) override
     {
         isSeekHit = seekHit_;
         return seekToPosResult_;

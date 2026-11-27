@@ -262,11 +262,13 @@ HWTEST_F(HttpSourceFailureUnitTest, CancelledProbeDoesNotBecomeNetworkFailure, T
     EXPECT_EQ(probe->GetFailure().clientCode, 0);
 }
 
-HWTEST_F(HttpSourceFailureUnitTest, SuccessfulShortWriteDoesNotCreateFailure, TestSize.Level1)
+HWTEST_F(HttpSourceFailureUnitTest, SuccessfulFullConsumptionDoesNotCreateFailure, TestSize.Level1)
 {
     auto probe = SnifferTest::Pending();
     auto bytes = std::string(SnifferTest::HLS);
-    EXPECT_EQ(probe->OnData(reinterpret_cast<uint8_t*>(bytes.data()), bytes.size()), 0u);
+    // A successful classification consumes the full callback length (not a short write) so curl
+    // keeps the connection reusable; the transfer is stopped by CancelCurrentRequest instead.
+    EXPECT_EQ(probe->OnData(reinterpret_cast<uint8_t*>(bytes.data()), bytes.size()), bytes.size());
     probe->MarkReady(false, SnifferTest::WRITE_ERROR);
     EXPECT_EQ(probe->GetFailure().kind, ProbeFailureKind::NONE);
     EXPECT_EQ(probe->GetFailure().clientCode, 0);

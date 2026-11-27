@@ -67,8 +67,11 @@ _http_source_fuzz_hls_sources = [
 ]
 
 # NOSORT
-_http_source_fuzz_http_sources =
-    [ "$_http_source_fuzz_root/http/http_media_downloader.cpp" ]
+_http_source_fuzz_http_sources = [
+  "$_http_source_fuzz_root/http/http_media_downloader.cpp",
+  "$_http_source_fuzz_root/http/dual_buffer_controller.cpp",
+  "$_http_source_fuzz_root/http/secondary_buffer.cpp",
+]
 
 # NOSORT
 _http_source_fuzz_plugin_sources = [
