@@ -118,7 +118,11 @@ void VideoDecReclaimTestBase::SetUpTestCase(void)
 {
     auto capability = CodecListMockFactory::GetCapabilityByCategory(CodecMimeType::VIDEO_AVC.data(), false,
                                                                     AVCodecCategory::AVCODEC_HARDWARE);
-    if (capability != nullptr) { codecName_ = capability->GetName(); }
+    if (capability != nullptr) {
+        codecName_ = capability->GetName();
+    } else {
+        GTEST_SKIP() << "no viode decoder capability found";
+    }
 }
 
 void VideoDecReclaimTestBase::TearDownTestCase(void) {}

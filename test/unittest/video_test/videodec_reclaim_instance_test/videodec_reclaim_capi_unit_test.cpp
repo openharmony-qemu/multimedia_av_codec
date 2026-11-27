@@ -181,14 +181,13 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderByName_011, TestS
     ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
     EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
 
-    if (codecName_.empty() || IsSecureCodecName(codecName_)) {
-        return;
+    if (!codecName_.empty() & !IsSecureCodecName(codecName_)) {
+        auto normalDec = std::make_shared<VideoDecReclaimSample>();
+        ASSERT_TRUE(normalDec->CreateByName(codecName_)) << codecName_;
+        ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
+        EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
+        EXPECT_EQ(AV_ERR_OK, normalDec->Release());
     }
-    auto normalDec = std::make_shared<VideoDecReclaimSample>();
-    ASSERT_TRUE(normalDec->CreateByName(codecName_)) << codecName_;
-    ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
-    EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
-    EXPECT_EQ(AV_ERR_OK, normalDec->Release());
 }
 
 uint32_t FindSecureCapability(std::string &secureCodecName)
