@@ -406,7 +406,7 @@ HWTEST_F(DashMpdDownloaderUnittest, BuildDashSegment_001, TestSize.Level0)
                        static_cast<uint64_t>(1000000) + 1;
     subSegIndexList.push_back(index);
     mpdDownloader_->currentDownloadStream_ = std::make_shared<DashStreamDescription>();
-    mpdDownloader_->BuildSidxEntries(subSegIndexList);
+    mpdDownloader_->BuildSidxEntries(subSegIndexList, mpdDownloader_->currentDownloadStream_);
     EXPECT_EQ(mpdDownloader_->currentDownloadStream_->sidxEntries_.size(), 0u);
 }
 
