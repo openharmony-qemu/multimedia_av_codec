@@ -95,7 +95,7 @@ void InterstitialScheduler::CollectEvent(const std::shared_ptr<MediaAVCodec::AVT
     if (immediateNotify && notifyCallback) {
         notifyCallback(metadata);
     }
-    MEDIA_LOG_I("collected event id=%{public}s, startMs=%{public}ld", metadata->id.c_str(), metadata->start);
+    MEDIA_LOG_I("collected event id=%{public}s, startMs=%{public}lld", metadata->id.c_str(), metadata->start);
 }
 
 void InterstitialScheduler::OnPlaybackTick()
