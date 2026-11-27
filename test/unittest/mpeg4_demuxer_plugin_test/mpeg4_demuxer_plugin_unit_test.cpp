@@ -2853,6 +2853,34 @@ public:
     uint32_t parserNalUnitsCalls = 0;
 };
 
+// A reference table at rest: the cursor is the end sentinel or inside the live table, and the pending
+// list only holds entries of the sync table, so a cleared table (size 0) has nothing pending either.
+void AssertReferenceParserTableSettled(const MPEG4DemuxerPlugin& plugin)
+{
+    const int32_t curGopId = plugin.refParserCurGopId_;
+    const size_t syncCount = plugin.syncSamplesIndex_.size();
+    EXPECT_TRUE(curGopId == -1 || (curGopId >= 0 && static_cast<size_t>(curGopId) < syncCount) ||
+        (syncCount == 0 && curGopId == 0)) << "curGopId=" << curGopId << " sync=" << syncCount;
+    const auto& sync = plugin.syncSamplesIndex_;
+    const auto& pending = plugin.processingSyncSamplesIndex_;
+    EXPECT_LE(pending.size(), syncCount);
+    for (uint32_t sampleIndex : pending) {
+        EXPECT_NE(std::find(sync.begin(), sync.end(), sampleIndex), sync.end())
+            << "pending sample " << sampleIndex << " is not in the sync table";
+    }
+}
+
+// A released table: both containers are empty together, the cursor is back at its reset value and the
+// parser object is detached.
+void AssertReferenceParserTableCleared(const MPEG4DemuxerPlugin& plugin)
+{
+    EXPECT_TRUE(plugin.syncSamplesIndex_.empty()) << "sync=" << plugin.syncSamplesIndex_.size();
+    EXPECT_TRUE(plugin.processingSyncSamplesIndex_.empty())
+        << "pending=" << plugin.processingSyncSamplesIndex_.size();
+    EXPECT_EQ(plugin.refParserCurGopId_, 0);
+    EXPECT_EQ(plugin.referenceParser_, nullptr);
+}
+
 // Runs every task on its own thread and aborts the process when they do not all finish in time. The
 // wrong failure mode of the reference-parser lock domain is a hang (double or missing unlock), and without
 // a watchdog that surfaces only as a gate timeout, indistinguishable from a slow machine.
@@ -10092,7 +10120,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReferenceParserGetDuring
 /**
  * @tc.name: Mpeg4DemuxerPlugin_ReferenceParserResetRace_001
  * @tc.desc: Reset() racing the reference-parsing task neither corrupts the sync-sample containers nor
- *           deadlocks: the cursor stays in range and both containers are cleared together
+ *           deadlocks: the cursor stays in range, the settled table is consistent and both are cleared
  * @tc.type: FUNC
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReferenceParserResetRace_001, TestSize.Level1)
@@ -10127,12 +10155,20 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReferenceParserResetRace
     }, 30000, "ReferenceParserResetRace");
 
     EXPECT_GT(parseRounds.load(), 0U);
-    const int32_t curGopId = plugin->refParserCurGopId_;
-    const size_t syncCount = plugin->syncSamplesIndex_.size();
-    // After the last Reset() the state is cleared: either the sentinel -1/-0 or a real in-range gop id.
-    EXPECT_TRUE(curGopId == -1 || curGopId == 0 ||
-        (curGopId > 0 && static_cast<size_t>(curGopId) < syncCount)) << "curGopId=" << curGopId;
-    EXPECT_EQ(plugin->processingSyncSamplesIndex_.size(), syncCount);
+    // The last round may run after the last release and parse to the end of the file, which empties the
+    // pending list; that settled state is as legal as a cleared one.
+    AssertReferenceParserTableSettled(*plugin);
+    // Both tasks are joined, so nothing can re-initialize: a release must clear the containers together.
+    plugin->ReleaseReferenceParserState();
+    AssertReferenceParserTableCleared(*plugin);
+    // The settled state may already be empty, which would make the check above vacuous: refill both
+    // containers the way RefParserInit() does and release again.
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_FALSE(plugin->syncSamplesIndex_.empty());
+    plugin->processingSyncSamplesIndex_.assign(plugin->syncSamplesIndex_.begin(), plugin->syncSamplesIndex_.end());
+    ASSERT_EQ(plugin->processingSyncSamplesIndex_.size(), plugin->syncSamplesIndex_.size());
+    plugin->ReleaseReferenceParserState();
+    AssertReferenceParserTableCleared(*plugin);
 }
 
 /**
