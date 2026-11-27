@@ -130,6 +130,7 @@ public:
     bool GetIsDataSrcNoSeek();
     inline bool GetIsDataSrc() const { return isDataSrc_; }
     bool IsPlayerMode();
+    void SetPlayerMode(bool isPlayerMode);
     void SetManualSeek(bool isManualSeek) { isManualSeek_.store(isManualSeek); }
     bool IsManualSeek() { return isManualSeek_.exchange(false); }
 protected:
