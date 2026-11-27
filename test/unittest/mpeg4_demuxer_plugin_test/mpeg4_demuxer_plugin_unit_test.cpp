@@ -145,8 +145,8 @@ constexpr uint8_t AAC_TEST_PS_CONFIG[] = {0xEC, 0x8B, 0x08, 0x00, 0x00};
 constexpr uint8_t AAC_TEST_EXPLICIT_STEREO_CONFIG[] = {0x11, 0x90};
 // id5_1.mp4 ASC: AOT=PS(29, old MP3-on-MP4 draft), samplingFreqIndex=0, channelConfiguration=6.
 constexpr uint8_t AAC_TEST_MP3ON4_PS_CONFIG[] = {0xE8, 0x35};
-// Synthetic ALS ASC: AOT=ALS(36 via 0x1F escape + 4), explicit 48 kHz sampling index,
-// channelConfiguration=2 (stereo).
+// Synthetic ALS ASC: AOT=ALS(36 via 0x1F escape + 4), samplingFreqIndex=15 (the
+// ISO/IEC 14496-3 explicit 24-bit frequency escape), 48000 Hz, channelConfiguration=2.
 constexpr uint8_t AAC_TEST_ALS_CONFIG[] = {0xF8, 0x9E, 0x01, 0x77, 0x00, 0x40};
 constexpr int32_t AAC_TEST_MP3ON4_PS_SAMPLE_RATE = 44100;  // ff_mpa_freq_tab[0]
 constexpr uint8_t AAC_TEST_PCE_CONFIG[] = {
@@ -7915,6 +7915,42 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AmrAudioAttributes_001, 
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_001
+ * @tc.desc: Verify a later frma box cannot overwrite a codec already resolved by the ASC,
+ *           matching FFmpeg mov_read_frma's differing-codec guard.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> originalFormat = {'m', 'p', '4', 'a'};
+    AtomParserTestContext context(originalFormat);
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    ASSERT_NE(track, nullptr);
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    ASSERT_NE(track->sampleHelper, nullptr);
+    track->trackIndex = 0;
+    context.parser.lastTrack_ = track;
+    context.parser.mediaInfo_.tracks.resize(1);
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom {};
+    atom.size = MP4_ATOM_HEADER_SIZE + originalFormat.size();
+    atom.dataSize = originalFormat.size();
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = 0;
+
+    context.parser.SetMime(MimeType::INVALID_TYPE);
+    ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
+    std::string mime;
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+
+    context.parser.SetMime("");
+    ctx.offset = 0;
+    ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::AUDIO_AAC);
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_AacPceOddBackLayout_001
  * @tc.desc: Verify an odd BACK channel count resolves through the position center
  *           slot (BL/BR/BC), matching FFmpeg assign_channels.
@@ -13644,6 +13680,23 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LocationLastBoxWins_001,
     EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(latitude));
     EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(longitude));
     EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_ALTITUDE>(altitude));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_LocationStateResetOnParse_001
+ * @tc.desc: Verify a new MPEG4ParseHeader call does not apply location state left by a previous parse.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LocationStateResetOnParse_001, TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMinimalMp4WithTrailingBytes(0));
+    context.parser.locationString_ = "+40.6892-074.0445+10.000/";
+    context.parser.locationSeen_ = true;
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    float coordinate = 0.0f;
+    EXPECT_FALSE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(coordinate));
+    EXPECT_FALSE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(coordinate));
 }
 
 } // namespace Media
