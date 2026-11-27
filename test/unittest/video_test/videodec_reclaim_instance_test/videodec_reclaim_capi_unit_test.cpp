@@ -181,7 +181,7 @@ HWTEST_F(VideoDecReclaimCapiTest, VideoDecReclaim_SecureDecoderByName_011, TestS
     ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
     EXPECT_EQ(securePids.end(), std::find(securePids.begin(), securePids.end(), getpid()));
 
-    if (!codecName_.empty() & !IsSecureCodecName(codecName_)) {
+    if (!codecName_.empty() && !IsSecureCodecName(codecName_)) {
         auto normalDec = std::make_shared<VideoDecReclaimSample>();
         ASSERT_TRUE(normalDec->CreateByName(codecName_)) << codecName_;
         ASSERT_EQ(AVCS_ERR_OK, AVCodecMonitor::GetActiveSecureDecoderPids(securePids));
