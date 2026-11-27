@@ -282,7 +282,7 @@ Status DualBufferController::HandleWaitNoData(ReadDataInfo& readDataInfo)
     // 等待期间下载链路进入终态错误：数据不会再到达，返回 ERROR_UNKNOWN 终止上游重试。
     // 区别于超时/中断场景的可重试 ERROR_AGAIN，避免错误上报晚一拍、多一轮无效重试。
     if (owner_->GetDownloadErrorState()) {
-        MEDIA_LOG_W("HTTP ReadDualBuffer, wait ends with download terminal error, readOffset=" PUBLIC_LOG_ZU,
+        MEDIA_LOG_W("HTTP ReadDualBuffer, wait ends with download terminal error, readOffset=" PUBLIC_LOG_U64,
             owner_->readOffset_.load());
         return Status::ERROR_UNKNOWN;
     }
@@ -299,7 +299,7 @@ Status DualBufferController::ReadFromSecondary(unsigned char* buff, ReadDataInfo
         mainAreaMissRetryCount_ = 0;
     }
     MEDIA_LOGI_LIMIT(SAVE_DATA_LOG_FREQUENCY, "HTTP ReadDualBuffer from secondary, readOffset="
-        PUBLIC_LOG_ZU ", realRead=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), realRead);
+        PUBLIC_LOG_U64 ", realRead=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), realRead);
     if (realRead == 0 && readDataInfo.isEos_) {
         return Status::END_OF_STREAM;
     }
@@ -310,7 +310,7 @@ Status DualBufferController::ReadFromSecondary(unsigned char* buff, ReadDataInfo
 
 Status DualBufferController::ReadFromMainCache(unsigned char* buff, ReadDataInfo& readDataInfo)
 {
-    MEDIA_LOG_I("HTTP ReadDualBuffer from main cache, readOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load());
+    MEDIA_LOG_I("HTTP ReadDualBuffer from main cache, readOffset=" PUBLIC_LOG_U64, owner_->readOffset_.load());
     if (owner_->readOffset_ > maxMainReadOffset_) {
         maxMainReadOffset_ = owner_->readOffset_;
     }
@@ -359,7 +359,7 @@ Status DualBufferController::HandleSecondaryAreaMiss(unsigned char* buff, ReadDa
 {
     // 下载链路已进入终态错误：缓冲区无数据且不会再到达，直接返回错误码终止上游重试
     if (owner_->GetDownloadErrorState()) {
-        MEDIA_LOG_W("HTTP ReadDualBuffer, secondary area miss with download error, readOffset=" PUBLIC_LOG_ZU,
+        MEDIA_LOG_W("HTTP ReadDualBuffer, secondary area miss with download error, readOffset=" PUBLIC_LOG_U64,
             owner_->readOffset_.load());
         readDataInfo.realReadLength_ = 0;
         return Status::ERROR_UNKNOWN;
@@ -373,7 +373,7 @@ Status DualBufferController::HandleSecondaryAreaMiss(unsigned char* buff, ReadDa
     if (WaitForData(owner_->readOffset_)) {
         return Read(buff, readDataInfo);
     }
-    MEDIA_LOG_I("HTTP ReadDualBuffer, secondary area no data after wait, readOffset=" PUBLIC_LOG_ZU,
+    MEDIA_LOG_I("HTTP ReadDualBuffer, secondary area no data after wait, readOffset=" PUBLIC_LOG_U64,
         owner_->readOffset_.load());
     return HandleWaitNoData(readDataInfo);
 }
@@ -396,13 +396,13 @@ Status DualBufferController::HandleMainAreaMiss(unsigned char* buff, ReadDataInf
     if (downloadRequest != nullptr && downloadRequest->IsEos() &&
         owner_->isDownloadFinish_.load() &&
         owner_->readOffset_ >= static_cast<size_t>(downloadRequest->GetFileContentLength())) {
-        MEDIA_LOG_I("HTTP ReadDualBuffer, EOS at readOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load());
+        MEDIA_LOG_I("HTTP ReadDualBuffer, EOS at readOffset=" PUBLIC_LOG_U64, owner_->readOffset_.load());
         readDataInfo.realReadLength_ = 0;
         return Status::END_OF_STREAM;
     }
     // 主下载链路已进入终态错误：缓冲区无数据且不会再到达，直接返回错误码终止上游重试
     if (owner_->GetDownloadErrorState()) {
-        MEDIA_LOG_W("HTTP ReadDualBuffer, main area miss with download error, readOffset=" PUBLIC_LOG_ZU
+        MEDIA_LOG_W("HTTP ReadDualBuffer, main area miss with download error, readOffset=" PUBLIC_LOG_U64
             " writeOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), owner_->writeOffset_.load());
         readDataInfo.realReadLength_ = 0;
         return Status::ERROR_UNKNOWN;
@@ -412,7 +412,7 @@ Status DualBufferController::HandleMainAreaMiss(unsigned char* buff, ReadDataInf
     if (writeOff > static_cast<uint64_t>(owner_->readOffset_) &&
         secondaryBuffer_->HasDataAt(static_cast<uint64_t>(owner_->readOffset_))) {
         MEDIA_LOG_I("HTTP ReadDualBuffer, writeOff > readOffset but secondary has data, "
-            "readOffset=" PUBLIC_LOG_ZU " writeOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), writeOff);
+            "readOffset=" PUBLIC_LOG_U64 " writeOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), writeOff);
         secondaryBuffer_->SeekToPos(static_cast<int64_t>(owner_->readOffset_));
         if (WaitForData(owner_->readOffset_)) {
             return Read(buff, readDataInfo);
@@ -424,7 +424,7 @@ Status DualBufferController::HandleMainAreaMiss(unsigned char* buff, ReadDataInf
     // 当数据持续无法到达 readOffset 时，主下载器可能已被重定向到其他区域，
     // 反复重试无意义，返回 ERROR_AGAIN 让上层重试或超时处理。
     if (mainAreaMissRetryCount_ >= MAIN_AREA_MISS_MAX_RETRY) {
-        MEDIA_LOG_W("HTTP ReadDualBuffer, main area miss max retry reached, readOffset=" PUBLIC_LOG_ZU
+        MEDIA_LOG_W("HTTP ReadDualBuffer, main area miss max retry reached, readOffset=" PUBLIC_LOG_U64
             " writeOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), owner_->writeOffset_.load());
         mainAreaMissRetryCount_ = 0;
         readDataInfo.realReadLength_ = 0;
@@ -438,7 +438,7 @@ Status DualBufferController::HandleMainAreaMiss(unsigned char* buff, ReadDataInf
         mainAreaMissRetryCount_ = 0;
         return Read(buff, readDataInfo);
     }
-    MEDIA_LOG_I("HTTP ReadDualBuffer, main area no data after wait, readOffset=" PUBLIC_LOG_ZU
+    MEDIA_LOG_I("HTTP ReadDualBuffer, main area no data after wait, readOffset=" PUBLIC_LOG_U64
         " writeOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load(), owner_->writeOffset_.load());
     return HandleWaitNoData(readDataInfo);
 }
@@ -470,7 +470,7 @@ Status DualBufferController::Read(unsigned char* buff, ReadDataInfo& readDataInf
     // 不把辅助链路失败升级为整个 HTTP source 的终态错误。
     if (secondaryBuffer_->IsTerminalError()) {
         MEDIA_LOG_W("HTTP ReadDualBuffer, secondary buffer terminal error, fall back to single buffer,"
-            " readOffset=" PUBLIC_LOG_ZU, owner_->readOffset_.load());
+            " readOffset=" PUBLIC_LOG_U64, owner_->readOffset_.load());
         Disable();
         return owner_->HandleCacheBuffer(buff, readDataInfo);
     }
