@@ -152,11 +152,8 @@ typedef enum OH_AVCapabilityFeature {
      */
     VIDEO_DECODER_ONLY_I_FRAME = 12,
     /**
-     * @brief Feature for codec supports configuring ROI encoding. It is only used in video encoder.
+     * @brief Feature for querying whether the video encoder supports ROI encoding.
      *
-     * To query the maximum number of ROI regions supported by the encoder, use
-     * {@link OH_AVCapability_GetFeatureProperties} with this feature and read the result with
-     * {@link OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT}.
      * @since 26.1.0
      */
     VIDEO_ENCODER_ROI = 13,
