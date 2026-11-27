@@ -261,8 +261,7 @@ bool HttpMediaDownloader::Open(const std::string& url, const std::map<std::strin
     openTime_.store(steadyClock_.ElapsedMilliseconds());
     FALSE_RETURN_V(statusCallback_ != nullptr, false);
     auto downloadRequest = CreateMediaDataRequest(url, httpHeader);
-    if (hasInheritedHeader_)
-    {
+    if (hasInheritedHeader_) {
         // Stash the probe session's header snapshot on the formal request. It is applied only
         // when body data proves this session is headerless (legacy MediaSourceLoader demo:
         // RespondData without RespondHeader); a session that receives its own header keeps the
@@ -270,19 +269,16 @@ bool HttpMediaDownloader::Open(const std::string& url, const std::map<std::strin
         downloadRequest->PreSeedHeaderInfo(inheritedHeaderSnapshot_);
     }
     auto downloader = GetDownloader();
-    if (downloader)
-    {
+    if (downloader) {
         downloader->Download(downloadRequest, -1); // -1
     }
     SetDownloadRequest(downloadRequest);
-    if (isRingBuffer_)
-    {
+    if (isRingBuffer_) {
         ringBuffer_->SetMediaOffset(0);
     }
 
     writeBitrateCaculator_->StartClock();
-    if (downloader)
-    {
+    if (downloader) {
         downloader->Start();
     }
     return true;

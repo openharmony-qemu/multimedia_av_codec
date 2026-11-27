@@ -637,7 +637,7 @@ void DashMediaDownloader::VideoSegmentDownloadFinished(int streamId)
             }
         } else {
             if (TryAutoSelectBitrate(streamId)) {
-                // switch success 
+                // switch success
                 return;
             }
         }
