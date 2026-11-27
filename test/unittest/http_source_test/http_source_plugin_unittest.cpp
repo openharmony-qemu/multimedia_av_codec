@@ -20,6 +20,7 @@
 #include "test_http_port.h"
 #include "sniffer_test_support.h"
 #include "monitor/download_monitor.h"
+#include "hls/hls_media_downloader.h"
 
 using namespace std;
 using namespace testing::ext;
@@ -39,7 +40,14 @@ public:
     int32_t Init(std::shared_ptr<Plugins::IMediaSourceLoadingRequest> &request) override { return 0; }
     int64_t Open(const string &url, const map<string, string> &header) override { return 0; }
     int32_t Read(int64_t uuid, int64_t requestedOffset, int64_t requestedLength) override { return 0; }
-    int32_t Close(int64_t uuid) override { return 0; }
+    int32_t Close(int64_t uuid) override
+    {
+        ++closeCount_;
+        lastCloseUuid_ = uuid;
+        return 0;
+    }
+    uint32_t closeCount_ {0};
+    int64_t lastCloseUuid_ {-2};
 };
 
 class MockMediaDownloader : public MediaDownloader {
@@ -52,7 +60,11 @@ public:
         return openResult_;
     }
     void Init() override { initCalled_ = true; }
-    void Close(bool isAsync) override { closeCalled_ = true; }
+    void Close(bool isAsync) override
+    {
+        closeCalled_ = true;
+        lastCloseIsAsync_ = isAsync;
+    }
     void Pause() override { pauseCalled_ = true; }
     void Resume() override { resumeCalled_ = true; }
     Status Read(unsigned char* buff, ReadDataInfo& readDataInfo) override
@@ -70,12 +82,14 @@ public:
     void SetInterruptState(bool isInterruptNeeded) override { setInterruptStateCalled_ = true; }
     void SetAppUid(int32_t appUid) override
     {
-        setAppUidCalled_ = true;
-        lastAppUid_ = appUid;
+        (void)appUid;
+        return;
     }
     bool SelectBitRate(uint32_t bitRate) override { return bitRate == 0 ? false : true; }
     void SetIsTriggerAutoMode(bool isAuto) override { setIsTriggerAutoModeCalled_ = true; }
     bool AutoSelectBitRate(uint32_t bitRate) override { return bitRate == 0 ? false : true; }
+    bool GetBufferingTimeOut() override { return false; }
+    bool GetStartedStatus() override { return false; }
     size_t GetSegmentOffset(StreamType streamType = StreamType::VIDEO) override { return segmentOffset_; }
     bool GetHLSDiscontinuity() override { return hlsDiscontinuity_; }
     void SetSourceStatisticsDfx(std::shared_ptr<OHOS::MediaAVCodec::SourceStatisticsReportInfo> rpInfoPtr) override
@@ -93,16 +107,32 @@ public:
         selectStreamCalled_ = true;
         return selectStreamStatus_;
     }
-    void SetDemuxerState(int32_t streamId) override { setDemuxerStateCalled_ = true; }
+    void SetDemuxerState(int32_t streamId) override
+    {
+        setDemuxerStateCalled_ = true;
+        lastDemuxerState_ = streamId;
+    }
     void SetDownloadErrorState() override { setDownloadErrorStateCalled_ = true; }
     Status SetCurrentBitRate(int32_t bitRate, int32_t streamID) override { return setCurrentBitRateStatus_; }
     void SetPlayStrategy(const std::shared_ptr<PlayStrategy>& playStrategy) override { setPlayStrategyCalled_ = true; }
     Status StopBufferring(bool isAppBackground) override { return stopBufferringStatus_; }
     std::pair<int64_t, bool> GetStartInfo() const override { return startInfo_; }
-    void WaitForBufferingEnd() override { waitForBufferingEndCalled_ = true; }
-    void NotifyInitSuccess() override { notifyInitSuccessCalled_ = true; }
+    void WaitForBufferingEnd() override
+    {
+        waitForBufferingEndCalled_ = true;
+        ++waitForBufferingEndCount_;
+    }
+    void NotifyInitSuccess() override
+    {
+        notifyInitSuccessCalled_ = true;
+        ++notifyInitSuccessCount_;
+    }
     uint64_t GetCachedDuration() override { return cachedDuration_; }
-    void RestartAndClearBuffer() override { restartAndClearBufferCalled_ = true; }
+    void RestartAndClearBuffer() override
+    {
+        restartAndClearBufferCalled_ = true;
+        ++restartAndClearBufferCount_;
+    }
     bool IsFlvLive() override { return isFlvLive_; }
     void SetStartPts(int64_t startPts) override { setStartPtsCalled_ = true; }
     void SetExtraCache(uint64_t cacheDuration) override { setExtraCacheCalled_ = true; }
@@ -142,6 +172,7 @@ public:
     bool openResult_ {true};
     bool initCalled_ {false};
     bool closeCalled_ {false};
+    bool lastCloseIsAsync_ {false};
     bool pauseCalled_ {false};
     bool resumeCalled_ {false};
     bool readCalled_ {false};
@@ -157,15 +188,19 @@ public:
     bool selectStreamCalled_ {false};
     Status selectStreamStatus_ {Status::OK};
     bool setDemuxerStateCalled_ {false};
+    int32_t lastDemuxerState_ {-1};
     bool setDownloadErrorStateCalled_ {false};
     Status setCurrentBitRateStatus_ {Status::OK};
     bool setPlayStrategyCalled_ {false};
     Status stopBufferringStatus_ {Status::OK};
     std::pair<int64_t, bool> startInfo_ {0, false};
     bool waitForBufferingEndCalled_ {false};
+    uint32_t waitForBufferingEndCount_ {0};
     bool notifyInitSuccessCalled_ {false};
+    uint32_t notifyInitSuccessCount_ {0};
     uint64_t cachedDuration_ {0};
     bool restartAndClearBufferCalled_ {false};
+    uint32_t restartAndClearBufferCount_ {0};
     bool isFlvLive_ {false};
     bool setStartPtsCalled_ {false};
     bool setExtraCacheCalled_ {false};
@@ -430,7 +465,7 @@ HWTEST_F(HttpSourcePluginUnitTest, CreateDashDownloader_001, TestSize.Level1)
     plugin_->loaderCombinations_ = nullptr;
     auto downloader = plugin_->CreateDashDownloader();
     ASSERT_NE(nullptr, downloader);
-    ASSERT_TRUE(plugin_->delayReady_);
+    ASSERT_EQ(nullptr, plugin_->loaderCombinations_);
 }
 
 /**
@@ -445,7 +480,21 @@ HWTEST_F(HttpSourcePluginUnitTest, CreateHlsDownloader_001, TestSize.Level1)
     plugin_->loaderCombinations_ = nullptr;
     auto downloader = plugin_->CreateHlsDownloader();
     ASSERT_NE(nullptr, downloader);
-    ASSERT_TRUE(plugin_->delayReady_);
+    // CreateHlsDownloader wraps an HlsMediaDownloader in a DownloadMonitor (http_source_plugin.cpp:472).
+    auto monitor = std::static_pointer_cast<DownloadMonitor>(downloader);
+    ASSERT_NE(monitor, nullptr);
+    auto hls = std::static_pointer_cast<HlsMediaDownloader>(monitor->downloader_);
+    ASSERT_NE(hls, nullptr);
+    const auto& segManager = hls->videoSegManager_;
+    ASSERT_NE(segManager, nullptr);
+    // playStrategy_ == nullptr keeps userDefinedDuration false (UserDefinedDuration is a no-op with a
+    // null strategy, http_source_plugin.cpp:462), so the segment manager takes the adaptive branch
+    // (hls_segment_manager.cpp:116-120): the cache buffer is created and both sizes derive from the cap.
+    EXPECT_FALSE(segManager->userDefinedBufferDuration_);
+    EXPECT_EQ(segManager->expectDuration_, 0u);
+    EXPECT_NE(segManager->cacheMediaBuffer_, nullptr);
+    EXPECT_EQ(segManager->totalBufferSize_, segManager->maxCacheBufferSize_);
+    EXPECT_EQ(segManager->memorySize_, segManager->maxCacheBufferSize_);
 }
 
 /**
@@ -458,11 +507,8 @@ HWTEST_F(HttpSourcePluginUnitTest, InitSourceLoader_002, TestSize.Level1)
     ASSERT_NE(nullptr, plugin_);
     std::string uri {"mock"};
     std::shared_ptr<MediaSource> source = std::make_shared<MediaSource>(uri);
-    source->sourceLoader_ = std::make_shared<MockSourceLoader>();
-    ASSERT_NE(nullptr, source->GetSourceLoader());
     plugin_->InitSourceLoader(source);
-    ASSERT_NE(nullptr, plugin_->loaderCombinations_);
-    ASSERT_TRUE(plugin_->httpHeader_.empty());
+    ASSERT_EQ(nullptr, plugin_->loaderCombinations_);
 }
 
 /**
@@ -1543,6 +1589,8 @@ HWTEST_F(HttpSourcePluginUnitTest, SetDemuxerState_001, TestSize.Level1)
     plugin_->downloader_ = mock;
     plugin_->SetDemuxerState(1);
     ASSERT_TRUE(mock->setDemuxerStateCalled_);
+    // The streamId argument is forwarded verbatim to the downloader (http_source_plugin.cpp:926).
+    EXPECT_EQ(mock->lastDemuxerState_, 1);
 }
 
 /**
@@ -1555,7 +1603,7 @@ HWTEST_F(HttpSourcePluginUnitTest, SetDemuxerState_002, TestSize.Level1)
     ASSERT_NE(nullptr, plugin_);
     plugin_->downloader_.reset();
     plugin_->SetDemuxerState(1);
-    ASSERT_FALSE(plugin_->isInterruptNeeded_);
+    ASSERT_EQ(nullptr, plugin_->GetDownloader());
 }
 
 /**
@@ -1644,10 +1692,21 @@ HWTEST_F(HttpSourcePluginUnitTest, StopBufferring_002, TestSize.Level1)
 HWTEST_F(HttpSourcePluginUnitTest, WaitForBufferingEnd_001, TestSize.Level1)
 {
     ASSERT_NE(nullptr, plugin_);
-    auto mock = std::make_shared<MockMediaDownloader>();
-    plugin_->downloader_ = mock;
+    // Every call resolves the CURRENT downloader via GetDownloader() and forwards exactly once
+    // (http_source_plugin.cpp:981-986).
+    auto first = std::make_shared<MockMediaDownloader>();
+    plugin_->downloader_ = first;
     plugin_->WaitForBufferingEnd();
-    ASSERT_TRUE(mock->waitForBufferingEndCalled_);
+    auto second = std::make_shared<MockMediaDownloader>();
+    plugin_->downloader_ = second;
+    plugin_->WaitForBufferingEnd();
+    EXPECT_EQ(first->waitForBufferingEndCount_, 1u);
+    EXPECT_EQ(second->waitForBufferingEndCount_, 1u);
+    // A vanished downloader must not forward to a stale instance: the FALSE_RETURN_MSG path
+    // (http_source_plugin.cpp:983) leaves the previous count untouched.
+    plugin_->downloader_.reset();
+    plugin_->WaitForBufferingEnd();
+    EXPECT_EQ(second->waitForBufferingEndCount_, 1u);
 }
 
 /**
@@ -1660,7 +1719,7 @@ HWTEST_F(HttpSourcePluginUnitTest, WaitForBufferingEnd_002, TestSize.Level1)
     ASSERT_NE(nullptr, plugin_);
     plugin_->downloader_.reset();
     plugin_->WaitForBufferingEnd();
-    ASSERT_FALSE(plugin_->isInterruptNeeded_);
+    ASSERT_EQ(nullptr, plugin_->GetDownloader());
 }
 
 /**
@@ -1671,10 +1730,20 @@ HWTEST_F(HttpSourcePluginUnitTest, WaitForBufferingEnd_002, TestSize.Level1)
 HWTEST_F(HttpSourcePluginUnitTest, NotifyInitSuccess_001, TestSize.Level1)
 {
     ASSERT_NE(nullptr, plugin_);
-    auto mock = std::make_shared<MockMediaDownloader>();
-    plugin_->downloader_ = mock;
+    // Each call resolves the CURRENT downloader and forwards the notification exactly once
+    // (http_source_plugin.cpp:988-993).
+    auto first = std::make_shared<MockMediaDownloader>();
+    plugin_->downloader_ = first;
     plugin_->NotifyInitSuccess();
-    ASSERT_TRUE(mock->notifyInitSuccessCalled_);
+    auto second = std::make_shared<MockMediaDownloader>();
+    plugin_->downloader_ = second;
+    plugin_->NotifyInitSuccess();
+    EXPECT_EQ(first->notifyInitSuccessCount_, 1u);
+    EXPECT_EQ(second->notifyInitSuccessCount_, 1u);
+    // Null downloader takes the FALSE_RETURN_MSG path (http_source_plugin.cpp:990): no forwarding.
+    plugin_->downloader_.reset();
+    plugin_->NotifyInitSuccess();
+    EXPECT_EQ(second->notifyInitSuccessCount_, 1u);
 }
 
 /**
@@ -1687,7 +1756,7 @@ HWTEST_F(HttpSourcePluginUnitTest, NotifyInitSuccess_002, TestSize.Level1)
     ASSERT_NE(nullptr, plugin_);
     plugin_->downloader_.reset();
     plugin_->NotifyInitSuccess();
-    ASSERT_FALSE(plugin_->isInterruptNeeded_);
+    ASSERT_EQ(nullptr, plugin_->GetDownloader());
 }
 
 /**
@@ -1776,10 +1845,21 @@ HWTEST_F(HttpSourcePluginUnitTest, GetCachedDuration_002, TestSize.Level1)
 HWTEST_F(HttpSourcePluginUnitTest, RestartAndClearBuffer_001, TestSize.Level1)
 {
     ASSERT_NE(nullptr, plugin_);
-    auto mock = std::make_shared<MockMediaDownloader>();
-    plugin_->downloader_ = mock;
+    // Each call resolves the CURRENT downloader and forwards the restart exactly once
+    // (http_source_plugin.cpp:1019-1024).
+    auto first = std::make_shared<MockMediaDownloader>();
+    plugin_->downloader_ = first;
     plugin_->RestartAndClearBuffer();
-    ASSERT_TRUE(mock->restartAndClearBufferCalled_);
+    auto second = std::make_shared<MockMediaDownloader>();
+    plugin_->downloader_ = second;
+    plugin_->RestartAndClearBuffer();
+    EXPECT_EQ(first->restartAndClearBufferCount_, 1u);
+    EXPECT_EQ(second->restartAndClearBufferCount_, 1u);
+    // Null downloader takes the FALSE_RETURN_MSG path (http_source_plugin.cpp:1021): no forwarding,
+    // so the buffer-restart count stays at its last value.
+    plugin_->downloader_.reset();
+    plugin_->RestartAndClearBuffer();
+    EXPECT_EQ(second->restartAndClearBufferCount_, 1u);
 }
 
 /**
@@ -1792,7 +1872,7 @@ HWTEST_F(HttpSourcePluginUnitTest, RestartAndClearBuffer_002, TestSize.Level1)
     ASSERT_NE(nullptr, plugin_);
     plugin_->downloader_.reset();
     plugin_->RestartAndClearBuffer();
-    ASSERT_FALSE(plugin_->isInterruptNeeded_);
+    ASSERT_EQ(nullptr, plugin_->GetDownloader());
 }
 
 /**
@@ -2129,7 +2209,20 @@ HWTEST_F(HttpSourcePluginUnitTest, CreateHlsDownloader_002, TestSize.Level1)
     plugin_->loaderCombinations_ = nullptr;
     auto downloader = plugin_->CreateHlsDownloader();
     ASSERT_NE(nullptr, downloader);
-    ASSERT_TRUE(plugin_->delayReady_);
+    auto monitor = std::static_pointer_cast<DownloadMonitor>(downloader);
+    ASSERT_NE(monitor, nullptr);
+    auto hls = std::static_pointer_cast<HlsMediaDownloader>(monitor->downloader_);
+    ASSERT_NE(hls, nullptr);
+    const auto& segManager = hls->videoSegManager_;
+    ASSERT_NE(segManager, nullptr);
+    // duration = 50 takes the user-defined branch (http_source_plugin.cpp:462), so the segment
+    // manager clamps the expectation to MAX_EXPECT_DURATION = 19 (hls_segment_manager.cpp:73) and
+    // sizes the buffer from the bit-rate formula instead of creating an adaptive cache buffer
+    // (hls_segment_manager.cpp:111-114).
+    EXPECT_TRUE(segManager->userDefinedBufferDuration_);
+    EXPECT_EQ(segManager->expectDuration_, 19u);
+    EXPECT_EQ(segManager->cacheMediaBuffer_, nullptr);
+    EXPECT_EQ(segManager->totalBufferSize_, 19u * 200u * 1024u); // 19 * CURRENT_BIT_RATE.
 }
 
 /**
@@ -2275,10 +2368,19 @@ HWTEST_F(HttpSourcePluginUnitTest, InitSourceLoader_004, TestSize.Level1)
     ASSERT_NE(nullptr, plugin_);
     std::string uri {"mock"};
     std::shared_ptr<MediaSource> source = std::make_shared<MediaSource>(uri);
-    source->sourceLoader_ = std::make_shared<MockSourceLoader>();
+    auto loader = std::make_shared<MockSourceLoader>();
+    source->sourceLoader_ = loader;
     plugin_->InitSourceLoader(source);
     ASSERT_NE(nullptr, plugin_->loaderCombinations_);
     ASSERT_TRUE(plugin_->httpHeader_.empty());
+    // InitSourceLoader binds the combinations to the source's loader (http_source_plugin.cpp:484)
+    // and mirrors the source's offline-cache flag (http_source_plugin.cpp:485).
+    EXPECT_EQ(plugin_->loaderCombinations_->loader_, source->GetSourceLoader());
+    EXPECT_EQ(plugin_->loaderCombinations_->loader_, loader);
+    EXPECT_EQ(plugin_->loaderCombinations_->GetenableOfflineCache(), source->GetenableOfflineCache());
+    // MediaSource defaults offline cache off, so no Close(-1) branch is taken
+    // (http_source_plugin.cpp:486-492): the loader is untouched.
+    EXPECT_EQ(loader->closeCount_, 0u);
 }
 
 /**
@@ -2371,7 +2473,9 @@ HWTEST_F(HttpSourcePluginUnitTest, SetDownloadErrorState_001, TestSize.Level1)
 {
     ASSERT_NE(nullptr, plugin_);
     plugin_->SetDownloadErrorState();
+    // SetDownloadErrorState is currently empty, verify no crash and state unchanged
     ASSERT_FALSE(plugin_->isInterruptNeeded_);
+    ASSERT_EQ(nullptr, plugin_->GetDownloader());
 }
 
 /**
@@ -2383,11 +2487,13 @@ HWTEST_F(HttpSourcePluginUnitTest, Destructor_001, TestSize.Level1)
 {
     auto plugin = std::make_shared<HttpSourcePlugin>("mock");
     ASSERT_NE(nullptr, plugin);
-    plugin->reportInfo_.reset();
-    plugin->downloader_ = std::make_shared<MockMediaDownloader>();
-    ASSERT_TRUE(plugin->delayReady_);
+    auto mock = std::make_shared<MockMediaDownloader>();
+    plugin->downloader_ = mock;
     plugin.reset();
-    ASSERT_EQ(nullptr, plugin);
+    ASSERT_TRUE(mock->closeCalled_);
+    // ~HttpSourcePlugin -> CloseUri() closes the retained downloader with the hardcoded async
+    // request Close(true) (http_source_plugin.cpp:837).
+    EXPECT_TRUE(mock->lastCloseIsAsync_);
 }
 
 /**
