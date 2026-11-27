@@ -158,6 +158,7 @@ private:
     std::atomic<bool> changeStreamFlag_ = true;
     std::mutex typeFinderMutex_ {};
     std::mutex pluginStateMutex_ {};
+    std::atomic<bool> isPlayerMode_ {false};
     std::atomic<bool> isManualSeek_ {false};
 };
 } // namespace Media
