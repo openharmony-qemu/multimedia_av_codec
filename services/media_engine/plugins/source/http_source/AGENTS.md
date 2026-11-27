@@ -25,7 +25,7 @@
 3. **协议实现层**：
 - HttpMediaDownloader：普通 HTTP/HTTPS 单文件流式下载
 - HlsMediaDownloader：HLS 协议全流程（Playlist 解析、分片调度、AES 解密、码率切换）
-- DashMediaDownloader：DASH 协议全流程（MPD 解析、Period 切换、码率/轨切换）
+- DashMediaDownloader：DASH 协议全流程（MPD 解析 、Period 切换、码率/轨切换）
 
 4. **下载基础设施层**：
 - Downloader：HTTP 请求执行器，管理 DownloadRequest 请求队列
