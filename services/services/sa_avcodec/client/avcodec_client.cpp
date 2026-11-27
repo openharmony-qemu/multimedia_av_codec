@@ -268,21 +268,29 @@ sptr<IStandardAVCodecService> AVCodecClient::GetAVCodecProxy()
                                  "AVCodec object is nullptr, maybe avcodec service does not exist");
     }
 
-    avCodecProxy_ = iface_cast<IStandardAVCodecService>(object);
-    CHECK_AND_RETURN_RET_LOG(avCodecProxy_ != nullptr, nullptr, "AVCodec proxy is nullptr");
+    auto avCodecProxy = iface_cast<IStandardAVCodecService>(object);
+    CHECK_AND_RETURN_RET_LOG(avCodecProxy != nullptr, nullptr, "AVCodec proxy is nullptr");
 
+    sptr<AVCodecListenerStub> listenerStub = new (std::nothrow) AVCodecListenerStub();
+    CHECK_AND_RETURN_RET_LOG(listenerStub != nullptr, nullptr, "Failed to create AVCodecListenerStub");
     pid_t pid = 0;
-    deathRecipient_ = new (std::nothrow) AVCodecDeathRecipient(pid);
-    CHECK_AND_RETURN_RET_LOG(deathRecipient_ != nullptr, nullptr, "Failed to create AVCodecDeathRecipient");
+    sptr<AVCodecDeathRecipient> deathRecipient = new (std::nothrow) AVCodecDeathRecipient(pid);
+    CHECK_AND_RETURN_RET_LOG(deathRecipient != nullptr, nullptr, "Failed to create AVCodecDeathRecipient");
 
-    deathRecipient_->SetNotifyCb(std::bind(&AVCodecClient::AVCodecServerDied, std::placeholders::_1));
-    bool result = object->AddDeathRecipient(deathRecipient_);
-    CHECK_AND_RETURN_RET_LOG(result, nullptr, "Failed to add deathRecipient");
+    deathRecipient->SetNotifyCb(std::bind(&AVCodecClient::AVCodecServerDied, std::placeholders::_1));
+    CHECK_AND_RETURN_RET_LOG(object->AddDeathRecipient(deathRecipient), nullptr, "Failed to add deathRecipient");
 
-    listenerStub_ = new (std::nothrow) AVCodecListenerStub();
-    CHECK_AND_RETURN_RET_LOG(listenerStub_ != nullptr, nullptr, "Failed to create AVCodecListenerStub");
-    int32_t ret = avCodecProxy_->Init(listenerStub_->AsObject());
-    CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, nullptr, "Failed to init listener, err: %{public}d", ret);
+    int32_t ret = avCodecProxy->Init(listenerStub->AsObject());
+    if (ret != AVCS_ERR_OK) {
+        AVCODEC_LOGE("Failed to init listener, err: %{public}d", ret);
+        if (!object->RemoveDeathRecipient(deathRecipient)) {
+            AVCODEC_LOGW("Failed to remove deathRecipient after Init failure");
+        }
+        return nullptr;
+    }
+    listenerStub_ = listenerStub;
+    deathRecipient_ = deathRecipient;
+    avCodecProxy_ = avCodecProxy;
     return avCodecProxy_;
 }
 

@@ -40,6 +40,20 @@ bool IsIpcAllowedStatisticsEvent(OHOS::MediaAVCodec::StatisticsEventType type)
 namespace OHOS {
 namespace MediaAVCodec {
 using namespace OHOS::Security::AccessToken;
+namespace {
+void DestroyStub(IStandardAVCodecService::AVCodecSystemAbility id, const sptr<IRemoteObject> &object)
+{
+    if (object == nullptr) {
+        return;
+    }
+    auto type = AVCodecServerManager::CODEC;
+    if (id == IStandardAVCodecService::AVCodecSystemAbility::AVCODEC_CODECLIST) {
+        type = AVCodecServerManager::CODECLIST;
+    }
+    AVCodecServerManager::GetInstance().DestroyStubObject(type, object);
+}
+} // namespace
+
 AVCodecServiceStub::AVCodecServiceStub()
 {
     deathRecipientMap_.clear();
@@ -156,26 +170,25 @@ int32_t AVCodecServiceStub::SetDeathListener(const sptr<IRemoteObject> &object)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     CHECK_AND_RETURN_RET_LOG(object != nullptr, AVCS_ERR_NO_MEMORY, "set listener object is nullptr");
+    CHECK_AND_RETURN_RET_LOG(object->IsProxyObject(), AVCS_ERR_INVALID_OPERATION, "listener object is not remote");
 
     pid_t pid = IPCSkeleton::GetCallingPid();
-    for (auto it = avCodecListenerMap_.begin(); it != avCodecListenerMap_.end(); ++it) {
-        if (it->first == pid) {
-            AVCODEC_LOGD("client pid already exits");
-            return AVCS_ERR_OK;
-        }
+    if (avCodecListenerMap_.find(pid) != avCodecListenerMap_.end()) {
+        AVCODEC_LOGD("client pid already exits");
+        return AVCS_ERR_OK;
     }
     sptr<IStandardAVCodecListener> avCodecListener = iface_cast<IStandardAVCodecListener>(object);
     CHECK_AND_RETURN_RET_LOG(avCodecListener != nullptr, AVCS_ERR_NO_MEMORY,
                              "failed to convert IStandardAVCodecListener");
 
+    sptr<IRemoteObject> listenerObject = avCodecListener->AsObject();
+    CHECK_AND_RETURN_RET_LOG(listenerObject != nullptr, AVCS_ERR_NO_MEMORY, "listener remote object is nullptr");
     sptr<AVCodecDeathRecipient> deathRecipient = new (std::nothrow) AVCodecDeathRecipient(pid);
     CHECK_AND_RETURN_RET_LOG(deathRecipient != nullptr, AVCS_ERR_NO_MEMORY, "failed to new AVCodecDeathRecipient");
 
     deathRecipient->SetNotifyCb(std::bind(&AVCodecServiceStub::ClientDied, this, std::placeholders::_1));
-
-    if (avCodecListener->AsObject() != nullptr) {
-        (void)avCodecListener->AsObject()->AddDeathRecipient(deathRecipient);
-    }
+    CHECK_AND_RETURN_RET_LOG(listenerObject->AddDeathRecipient(deathRecipient), AVCS_ERR_IPC_SET_DEATH_LISTENER_FAILED,
+                             "Failed to add death recipient");
 
     AVCODEC_LOGD("client pid pid:%{public}d", pid);
     avCodecListenerMap_[pid] = avCodecListener;
@@ -183,12 +196,27 @@ int32_t AVCodecServiceStub::SetDeathListener(const sptr<IRemoteObject> &object)
     return AVCS_ERR_OK;
 }
 
+bool AVCodecServiceStub::IsDeathListenerRegistered(pid_t pid)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return avCodecListenerMap_.find(pid) != avCodecListenerMap_.end();
+}
+
 int32_t AVCodecServiceStub::GetSystemAbility(MessageParcel &data, MessageParcel &reply)
 {
-    AVCodecSystemAbility id = static_cast<AVCodecSystemAbility>(data.ReadInt32());
+    pid_t pid = IPCSkeleton::GetCallingPid();
+    CHECK_AND_RETURN_RET_LOG(IsDeathListenerRegistered(pid), AVCS_ERR_INVALID_OPERATION,
+                             "Init must be called before GetSubSystemAbility, pid:%{public}d", pid);
 
+    AVCodecSystemAbility id = static_cast<AVCodecSystemAbility>(data.ReadInt32());
     sptr<IRemoteObject> stubObj = nullptr;
     int32_t ret = GetSubSystemAbility(id, stubObj);
+    if (ret == AVCS_ERR_OK && stubObj != nullptr && !IsDeathListenerRegistered(pid)) {
+        DestroyStub(id, stubObj);
+        stubObj = nullptr;
+        ret = AVCS_ERR_INVALID_OPERATION;
+    }
+
     (void)reply.WriteRemoteObject(stubObj);
     (void)reply.WriteInt32(ret);
 
