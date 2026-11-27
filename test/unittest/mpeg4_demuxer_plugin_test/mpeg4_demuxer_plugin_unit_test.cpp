@@ -7703,6 +7703,12 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacAlsConfig_001, TestSi
     AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
     ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
     EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+    int32_t outputChannels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    EXPECT_EQ(outputChannels, AAC_TEST_CHANNEL_COUNT);
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(outputLayout, AudioChannelLayout::STEREO);
     int32_t aacIsAdts = 0;
     EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_AAC_IS_ADTS>(aacIsAdts));
     int32_t samplesPerFrame = 0;
@@ -7739,6 +7745,12 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacMp3On4PsConfig_001, T
     AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
     ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
     EXPECT_EQ(layout, AudioChannelLayout::CH_5POINT1);
+    int32_t outputChannels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    EXPECT_EQ(outputChannels, AAC_TEST_PCE_CHANNEL_COUNT);
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(outputLayout, AudioChannelLayout::CH_5POINT1);
     int32_t aacIsAdts = 0;
     EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_AAC_IS_ADTS>(aacIsAdts));
     int32_t samplesPerFrame = 0;
@@ -7916,8 +7928,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AmrAudioAttributes_001, 
 
 /**
  * @tc.name: Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_001
- * @tc.desc: Verify a later frma box cannot overwrite a codec already resolved by the ASC,
- *           matching FFmpeg mov_read_frma's differing-codec guard.
+ * @tc.desc: Verify frma cannot overwrite an ASC-unsupported codec, while INVALID_TYPE that only
+ *           means unresolved can still be restored, matching FFmpeg mov_read_frma.
  * @tc.type: FUNC
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_001, TestSize.Level1)
@@ -7937,11 +7949,19 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_00
     Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
     ctx.dataOffset = 0;
 
-    context.parser.SetMime(MimeType::INVALID_TYPE);
+    ASSERT_TRUE(context.parser.ParseAACSpecificConfig(AAC_TEST_ALS_CONFIG, sizeof(AAC_TEST_ALS_CONFIG)));
+    EXPECT_TRUE(track->ascUnsupportedCodec);
     ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
     std::string mime;
     ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
     EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+
+    track->ascUnsupportedCodec = false;
+    context.parser.SetMime(MimeType::INVALID_TYPE);
+    ctx.offset = 0;
+    ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::AUDIO_AAC);
 
     context.parser.SetMime("");
     ctx.offset = 0;

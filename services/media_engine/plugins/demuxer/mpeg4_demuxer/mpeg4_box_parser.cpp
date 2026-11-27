@@ -3678,6 +3678,7 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
     // while only an actual old MP3-on-MP4 AOT 29 is reported as mp3on4.
     std::string unsupportedCodecName;
     const bool unsupportedAudio = GetUnsupportedAudioObjectTypeName(config.audioObjectType, unsupportedCodecName);
+    lastTrack_->ascUnsupportedCodec = unsupportedAudio;
     sampleRate = config.sampleRate;
     channels = config.channels;
     layout = config.layout;
@@ -3700,6 +3701,8 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
         if (channels > 0) {
             layout = MPEG4AudioParser::GetDefaultChannelLayout(static_cast<int32_t>(channels));
         }
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNELS>(static_cast<int32_t>(channels));
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
         SetMime(MimeType::INVALID_TYPE);
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::ORIGINAL_CODEC_NAME>(unsupportedCodecName);
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::INVALID_WIDTH);
@@ -5508,11 +5511,13 @@ Status MPEG4AtomParser::ParseFrma(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint32_t originalFormat = GetU32Value(info, sizeof(info));
     std::string originalFormatStr = FourccToString(originalFormat);
     MEDIA_LOG_D("Parsing frma atom with original format: " PUBLIC_LOG_S, originalFormatStr.c_str());
-    // FFmpeg mov_read_frma only applies the original format while codec_id is still unset;
-    // a codec already resolved by the sample entry or ASC takes precedence. INVALID_TYPE can
-    // mean the ASC explicitly classified the codec as unsupported, so it must be preserved.
-    if (lastTrack_ != nullptr && lastTrack_->sampleHelper != nullptr &&
-        lastTrack_->sampleHelper->mimeType_.empty()) {
+    // FFmpeg mov_read_frma only applies the original format while codec_id is still unset.
+    // INVALID_TYPE alone is also the unresolved sentinel, so only an ASC-explicit unsupported
+    // result blocks frma from restoring the original format.
+    const bool canApplyFrma = lastTrack_ != nullptr && lastTrack_->sampleHelper != nullptr &&
+        (lastTrack_->sampleHelper->mimeType_.empty() ||
+         (lastTrack_->sampleHelper->mimeType_ == MimeType::INVALID_TYPE && !lastTrack_->ascUnsupportedCodec));
+    if (canApplyFrma) {
         std::string mimeType = GetMimeType(originalFormat);
         if (mimeType != MimeType::INVALID_TYPE) {
             SetMime(mimeType);

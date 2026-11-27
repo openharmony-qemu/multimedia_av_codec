@@ -127,6 +127,8 @@ public:
         uint16_t audioSampleEntryCid = 0;
         uint8_t stsdVersion = 0;
         bool stsdParsed = false;
+        // ASC explicitly classified the codec as unsupported; keep INVALID_TYPE against later frma.
+        bool ascUnsupportedCodec = false;
         bool codecFrameRateParsed = false;
         uint32_t codecFrameRateNum = 0;
         uint32_t codecFrameRateDen = 0;
