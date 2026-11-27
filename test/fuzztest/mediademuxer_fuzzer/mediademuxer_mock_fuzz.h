@@ -322,7 +322,7 @@ public:
     {
         return Seekable::SEEKABLE;
     }
-    Status SeekTo(uint64_t offset) override
+    Status SeekTo(uint64_t offset, bool isManualSeek = false) override
     {
         return mapStatus_[name_];
     }
