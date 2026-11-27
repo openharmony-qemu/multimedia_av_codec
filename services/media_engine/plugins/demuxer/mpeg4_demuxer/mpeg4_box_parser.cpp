@@ -212,10 +212,17 @@ constexpr size_t DURATION_OFFSET_V1 = 24;
 constexpr size_t DIRECT_META_PATH_SIZE = 2;  // moov/meta 直接结构的路径大小
 constexpr uint8_t AOT_SBR = 5;
 constexpr uint8_t AOT_PS = 29;
+constexpr uint8_t AOT_MP3ON4_L1 = 32;  // MPEG-4 Layer 1 (MP3-on-MP4)
+constexpr uint8_t AOT_MP3ON4_L2 = 33;  // MPEG-4 Layer 2 (MP3-on-MP4)
+constexpr uint8_t AOT_MP3ON4_L3 = 34;  // MPEG-4 Layer 3 (MP3-on-MP4)
+constexpr uint8_t AOT_ALS = 36;        // MPEG-4 ALS (Audio Lossless Streaming)
 // FFmpeg ff_mpeg4audio_get_config_gb (libavcodec/mpeg4audio.c) implicit-PS probe
 // widths for the W6132 draft MP3onMP4 check: !(show_bits(gb,3) & 0x03 && !(show_bits(gb,9) & 0x3F)).
 constexpr uint8_t AAC_PS_IMPLICIT_LEADING_BITS = 3;
 constexpr uint8_t AAC_PS_IMPLICIT_TRAILING_BITS = 9;
+// FFmpeg ff_mpa_freq_tab[0..2] (libavcodec/mpegaudiodata.h): MPEG-1 layer frequencies used
+// by ff_mp4_read_dec_config_descr for AOT_PS (old MP3-on-MP4 draft) when sampling_index < 3.
+constexpr std::array<uint32_t, 3> MPEG1_LAYER_FREQUENCIES = { 44100, 48000, 32000 };
 constexpr uint8_t AOT_AAC_MAIN = 1;
 constexpr uint8_t AOT_AAC_LC = 2;
 constexpr uint8_t AOT_AAC_SSR = 3;
@@ -3451,15 +3458,31 @@ Status MPEG4AtomParser::ParseAudioAttributes(MPEG4Atom currentAtom, ParseContext
     return ret;
 }
 
-void MPEG4AtomParser::SetAmrAudioAttribute(std::string mime)
+void MPEG4AtomParser::SetAmrAudioAttribute(const std::string& mime)
 {
+    constexpr int32_t amrNbSampleRate = 8000;
+    constexpr int32_t amrWbSampleRate = 16000;
+    constexpr int32_t amrChannelCount = 1;
+    // FFmpeg mov_finalize_stsd_codec forces AMR to mono and the codec-native sample rate.
+    // AMR TOC carries no channel information, so the stsd values must not override them.
+    // It only does this for AV_CODEC_ID_AMR_NB / AV_CODEC_ID_AMR_WB, so never treat another
+    // mime as AMR-WB.
+    int32_t sampleRate = 0;
     if (mime == MimeType::AUDIO_AMR_NB) {
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+        sampleRate = amrNbSampleRate;
+    } else if (mime == MimeType::AUDIO_AMR_WB) {
+        sampleRate = amrWbSampleRate;
     } else {
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
-        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+        MEDIA_LOG_W("Skip AMR attributes for unsupported mime: " PUBLIC_LOG_S, mime.c_str());
+        return;
     }
+    auto& trackMeta = mediaInfo_.tracks[lastTrack_->trackIndex];
+    trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(sampleRate);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_COUNT>(amrChannelCount);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNELS>(amrChannelCount);
+    trackMeta.Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::MONO);
 }
 
 void MPEG4AtomParser::SetMpegAudioAttribute()
@@ -3634,6 +3657,26 @@ Status MPEG4AtomParser::ParseDecoderConfigDescriptor(const uint8_t* data, uint64
     return Status::OK;
 }
 
+// Aligned with FFmpeg libavformat/isom.c mp4_audio_types: after an OTI 0x40 track is
+// mapped to AAC, the ASC audioObjectType re-classifies ALS / MP3-on-MP4 to codecs the
+// MPEG4 demuxer reports as invalid instead of exposing them as AAC.
+static bool GetUnsupportedAudioObjectTypeName(uint8_t audioObjectType, std::string& codecName)
+{
+    switch (audioObjectType) {
+        case AOT_ALS:
+            codecName = "mp4als";
+            return true;
+        case AOT_PS:
+        case AOT_MP3ON4_L1:
+        case AOT_MP3ON4_L2:
+        case AOT_MP3ON4_L3:
+            codecName = "mp3on4";
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_t& sampleRate, uint32_t& channels,
     AudioChannelLayout &layout)
 {
@@ -3645,6 +3688,47 @@ bool MPEG4AtomParser::ParseAACConfig(const uint8_t* data, uint32_t size, uint32_
     AacConfigInfo config;
     FALSE_RETURN_V(ParseAacConfigHeader(bitReader, config), false);
     ParseAacConfigExtensions(bitReader, config);
+    // ff_mpeg4audio_get_config_gb replaces object_type with the extension's core object
+    // type when AOT_PS/AOT_SBR is followed by an explicit SBR/PS extension. FFmpeg then
+    // classifies the final cfg.object_type, so a regular HE-AACv2/PS stream must stay AAC
+    // while only an actual old MP3-on-MP4 AOT 29 is reported as mp3on4.
+    std::string unsupportedCodecName;
+    const bool unsupportedAudio = GetUnsupportedAudioObjectTypeName(config.audioObjectType, unsupportedCodecName);
+    lastTrack_->ascUnsupportedCodec = unsupportedAudio;
+    sampleRate = config.sampleRate;
+    channels = config.channels;
+    layout = config.layout;
+    if (unsupportedAudio) {
+        // FFmpeg reclassifies ALS / MP3-on-MP4 directly from the ASC and does not parse a
+        // GASpecificConfig for those object types. Resolve the unsupported track before the
+        // AAC-specific path so later parser changes cannot make it depend on GA parsing.
+        // Aligned with FFmpeg ff_mp4_read_dec_config_descr (libavformat/isom.c): an OTI
+        // 0x40 track resolves to AAC first, then the ASC audioObjectType re-classifies
+        // ALS / MP3-on-MP4 to codecs the MPEG4 demuxer reports as invalid. The parsed
+        // sample_rate / channel_count are still exported (FFmpeg does the same), and
+        // AOT_PS keeps the MPEG-1 layer frequency table for sampling_index < 3.
+        if (config.audioObjectType == AOT_PS && config.samplingFreqIndex < MPEG1_LAYER_FREQUENCIES.size()) {
+            sampleRate = MPEG1_LAYER_FREQUENCIES[config.samplingFreqIndex];
+        }
+        // FFmpeg reports ALS/MP3ON4 with an unspecified channel layout, so the
+        // channel count is resolved to the standard default layout (6ch -> CH_5POINT1).
+        // Keeping the AAC channel-config layout here would leak CH_5POINT1_BACK and
+        // mismatch FFmpeg.
+        if (channels > 0) {
+            layout = MPEG4AudioParser::GetDefaultChannelLayout(static_cast<int32_t>(channels));
+        }
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNELS>(static_cast<int32_t>(channels));
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
+        SetMime(MimeType::INVALID_TYPE);
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::ORIGINAL_CODEC_NAME>(unsupportedCodecName);
+        mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::INVALID_WIDTH);
+        MEDIA_LOG_W("Unsupported MPEG-4 audio object type " PUBLIC_LOG_U8 ", track " PUBLIC_LOG_U32
+            " reported as " PUBLIC_LOG_S, config.audioObjectType, lastTrack_->trackIndex,
+            unsupportedCodecName.c_str());
+        // ASC parsing succeeded; the unsupported codec state is carried by INVALID_TYPE so the
+        // track remains visible with the same non-playable attributes as FFmpeg.
+        return true;
+    }
     AacGaConfigInfo gaConfig;
     // A truncated GASpecificConfig must not leak half-parsed fields (e.g. a
     // frameLengthFlag without its PCE) into frame-size/channel computation.
@@ -3688,9 +3772,7 @@ bool MPEG4AtomParser::ParseAACSpecificConfig(const uint8_t* data, uint32_t size)
             layout = existingLayout;
         }
         if (channels > 0 && layout == AudioChannelLayout::UNKNOWN) {
-            auto audioParser = std::make_shared<MPEG4AudioParser>();
-            FALSE_RETURN_V_MSG_E(audioParser != nullptr, false, "Failed create audioParser");
-            layout = audioParser->GetDefaultChannelLayout(static_cast<int32_t>(channels));
+            layout = MPEG4AudioParser::GetDefaultChannelLayout(static_cast<int32_t>(channels));
         }
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_COUNT>(static_cast<int32_t>(channels));
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
@@ -5103,7 +5185,8 @@ bool MPEG4AtomParser::SetMetadataValue(const std::string& key, const std::string
         }
         return true;
     } else if (key == "location") {
-        ParseLocationString(trimmedValue);
+        locationString_ = trimmedValue;
+        locationSeen_ = true;
         return true;
     }
     return false;
@@ -5377,8 +5460,16 @@ Status MPEG4AtomParser::ParseLoci(MPEG4Atom currentAtom, int32_t depth, ParseCon
         locationStream << std::setprecision(ALTITUDE_PRECISION) << altitude;
     }
     std::string locationStr = locationStream.str();
-    ParseLocationString(locationStr);
+    locationString_ = locationStr;
+    locationSeen_ = true;
     return ret;
+}
+
+void MPEG4AtomParser::ApplyParsedLocation()
+{
+    if (locationSeen_) {
+        ParseLocationString(locationString_);
+    }
 }
 
 static const char* GetID3v1GenreString(uint8_t genreNumber)
@@ -5474,10 +5565,13 @@ Status MPEG4AtomParser::ParseFrma(MPEG4Atom currentAtom, int32_t depth, ParseCon
     uint32_t originalFormat = GetU32Value(info, sizeof(info));
     std::string originalFormatStr = FourccToString(originalFormat);
     MEDIA_LOG_D("Parsing frma atom with original format: " PUBLIC_LOG_S, originalFormatStr.c_str());
-    // For encrypted tracks (encv/enca), set mime type based on original format
-    if (lastTrack_ != nullptr && lastTrack_->sampleHelper != nullptr &&
+    // FFmpeg mov_read_frma only applies the original format while codec_id is still unset.
+    // INVALID_TYPE alone is also the unresolved sentinel, so only an ASC-explicit unsupported
+    // result blocks frma from restoring the original format.
+    const bool canApplyFrma = lastTrack_ != nullptr && lastTrack_->sampleHelper != nullptr &&
         (lastTrack_->sampleHelper->mimeType_.empty() ||
-         lastTrack_->sampleHelper->mimeType_ == MimeType::INVALID_TYPE)) {
+         (lastTrack_->sampleHelper->mimeType_ == MimeType::INVALID_TYPE && !lastTrack_->ascUnsupportedCodec));
+    if (canApplyFrma) {
         std::string mimeType = GetMimeType(originalFormat);
         if (mimeType != MimeType::INVALID_TYPE) {
             SetMime(mimeType);
@@ -6146,7 +6240,7 @@ Status MPEG4AtomParser::ParseChan(MPEG4Atom currentAtom, int32_t depth, ParseCon
             FALSE_RETURN_V_MSG_E(
                 mediaInfo_.tracks[lastTrack_->trackIndex].Get<Tag::AUDIO_CHANNEL_COUNT>(channelCount),
                 Status::ERROR_INVALID_DATA, "Channel count missed");
-            layout = audioParser->GetDefaultChannelLayout(channelCount);
+            layout = MPEG4AudioParser::GetDefaultChannelLayout(channelCount);
         }
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_CHANNEL_LAYOUT>(layout);
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(layout);
@@ -6174,6 +6268,8 @@ Status MPEG4AtomParser::MPEG4ParseHeader(const std::shared_ptr<DataSource>& sour
     seekable_ = seekable;
     demuxerMode_ = mode;
     pendingSampleTableStatus_ = Status::OK;
+    locationString_.clear();
+    locationSeen_ = false;
     dataReader_ = std::make_shared<DemuxerDataReader>();
     FALSE_RETURN_V_MSG_E(dataReader_ != nullptr, Status::ERROR_NO_MEMORY, "Failed create dataReader");
     dataReader_->SetDataReader(source);
@@ -6222,6 +6318,7 @@ Status MPEG4AtomParser::MPEG4ParseHeader(const std::shared_ptr<DataSource>& sour
     FALSE_RETURN_V_MSG_E(pendingSampleTableStatus_ == Status::OK, pendingSampleTableStatus_,
         "MPEG4 parse failed due to invalid sample tables");
     CalculateMPEG4Attributes();
+    ApplyParsedLocation();
     return ret;
 }
 

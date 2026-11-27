@@ -143,6 +143,12 @@ constexpr uint32_t AAC_TEST_AUDIO_OBJECT_TYPE_AAC_LC = 2;
 constexpr uint32_t AAC_TEST_AUDIO_OBJECT_TYPE_SBR = 5;
 constexpr uint8_t AAC_TEST_PS_CONFIG[] = {0xEC, 0x8B, 0x08, 0x00, 0x00};
 constexpr uint8_t AAC_TEST_EXPLICIT_STEREO_CONFIG[] = {0x11, 0x90};
+// id5_1.mp4 ASC: AOT=PS(29, old MP3-on-MP4 draft), samplingFreqIndex=0, channelConfiguration=6.
+constexpr uint8_t AAC_TEST_MP3ON4_PS_CONFIG[] = {0xE8, 0x35};
+// Synthetic ALS ASC: AOT=ALS(36 via 0x1F escape + 4), samplingFreqIndex=15 (the
+// ISO/IEC 14496-3 explicit 24-bit frequency escape), 48000 Hz, channelConfiguration=2.
+constexpr uint8_t AAC_TEST_ALS_CONFIG[] = {0xF8, 0x9E, 0x01, 0x77, 0x00, 0x40};
+constexpr int32_t AAC_TEST_MP3ON4_PS_SAMPLE_RATE = 44100;  // ff_mpa_freq_tab[0]
 constexpr uint8_t AAC_TEST_PCE_CONFIG[] = {
     0x11, 0x80, 0x04, 0xC8, 0x44,
     0x00, 0x20, 0x08, 0x84, 0x00,
@@ -1901,11 +1907,19 @@ struct AtomParserTestContext {
     }
 };
 
-std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
+std::vector<uint8_t> BuildMinimalMvhdBox()
 {
     // ftyp + moov{mvhd} is enough for MPEG4ParseHeader to mark moovFound_ and then scan to EOF,
     // where fewer than DEFAULT_HEAD_SIZE (8) trailing bytes must be tolerated like FFmpeg.
     auto mvhd = BuildMinimalMvhdAtom();
+    return mvhd;
+}
+
+std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
+{
+    // ftyp + moov{mvhd} is enough for MPEG4ParseHeader to mark moovFound_ and then scan to EOF,
+    // where fewer than DEFAULT_HEAD_SIZE (8) trailing bytes must be tolerated like FFmpeg.
+    auto mvhd = BuildMinimalMvhdBox();
     auto moov = BuildAtomHeader(mvhd.size(), Plugins::MPEG4::FourccType("moov"), false);
     moov.insert(moov.end(), mvhd.begin(), mvhd.end());
     auto ftyp = BuildFtypAtom();
@@ -1913,6 +1927,26 @@ std::vector<uint8_t> BuildMinimalMp4WithTrailingBytes(size_t trailingBytes)
     file.insert(file.end(), ftyp.begin(), ftyp.end());
     file.insert(file.end(), moov.begin(), moov.end());
     file.insert(file.end(), trailingBytes, 0x00);
+    return file;
+}
+
+std::vector<uint8_t> BuildMp4WithMoovChildren(const std::vector<std::vector<uint8_t>>& moovChildren)
+{
+    auto mvhd = BuildMinimalMvhdBox();
+    std::vector<uint8_t> moovPayload = mvhd;
+    for (const auto& child : moovChildren) {
+        moovPayload.insert(moovPayload.end(), child.begin(), child.end());
+    }
+    auto moov = BuildAtomHeader(moovPayload.size(), Plugins::MPEG4::FourccType("moov"), false);
+    moov.insert(moov.end(), moovPayload.begin(), moovPayload.end());
+    std::vector<uint8_t> ftypPayload;
+    AppendU32(ftypPayload, 0x69736F6D); // "isom"
+    AppendU32(ftypPayload, 0); // minor version
+    auto ftyp = BuildAtomHeader(ftypPayload.size(), Plugins::MPEG4::FourccType("ftyp"), false);
+    ftyp.insert(ftyp.end(), ftypPayload.begin(), ftypPayload.end());
+    std::vector<uint8_t> file;
+    file.insert(file.end(), ftyp.begin(), ftyp.end());
+    file.insert(file.end(), moov.begin(), moov.end());
     return file;
 }
 
@@ -7938,6 +7972,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPsConfig_001, TestSiz
     ASSERT_NE(track->sampleHelper, nullptr);
     parser.lastTrack_ = track;
     parser.mediaInfo_.tracks.resize(1);
+    parser.SetMime(MimeType::AUDIO_AAC);
 
     uint32_t sampleRate = 0;
     uint32_t channels = 0;
@@ -7946,6 +7981,99 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacPsConfig_001, TestSiz
     EXPECT_EQ(sampleRate, AAC_TEST_CORE_SAMPLE_RATE);
     EXPECT_EQ(channels, static_cast<uint32_t>(AAC_TEST_CHANNEL_COUNT));
     EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+    std::string mime;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::AUDIO_AAC);
+    std::string codecName;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    int32_t samplesPerFrame = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+    EXPECT_EQ(samplesPerFrame,
+        static_cast<int32_t>(AAC_TEST_CORE_SAMPLES_PER_FRAME * AAC_SBR_SAMPLE_RATE_MULTIPLIER));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacAlsConfig_001
+ * @tc.desc: Verify an ALS ASC (AOT 36) is reported as invalid with original codec mp4als,
+ *           keeps sample rate / channels, and exports no AAC-only keys, matching FFmpeg.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacAlsConfig_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_ALS_CONFIG, sizeof(AAC_TEST_ALS_CONFIG)));
+    std::string mime;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+    std::string codecName;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    EXPECT_EQ(codecName, "mp4als");
+    AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    EXPECT_EQ(sampleFormat, AudioSampleFormat::INVALID_WIDTH);
+    int32_t sampleRate = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, AAC_TEST_PCE_SAMPLE_RATE);
+    int32_t channels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+    int32_t outputChannels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    EXPECT_EQ(outputChannels, AAC_TEST_CHANNEL_COUNT);
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(outputLayout, AudioChannelLayout::STEREO);
+    int32_t aacIsAdts = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_AAC_IS_ADTS>(aacIsAdts));
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AacMp3On4PsConfig_001
+ * @tc.desc: Verify an AOT 29 (old MP3-on-MP4 draft) ASC is reported as invalid mp3on4,
+ *           uses the MPEG-1 layer frequency table, and exports no AAC-only keys.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacMp3On4PsConfig_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+
+    ASSERT_TRUE(parser.ParseAACSpecificConfig(AAC_TEST_MP3ON4_PS_CONFIG, sizeof(AAC_TEST_MP3ON4_PS_CONFIG)));
+    std::string mime;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+    std::string codecName;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::ORIGINAL_CODEC_NAME>(codecName));
+    EXPECT_EQ(codecName, "mp3on4");
+    AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    EXPECT_EQ(sampleFormat, AudioSampleFormat::INVALID_WIDTH);
+    int32_t sampleRate = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, AAC_TEST_MP3ON4_PS_SAMPLE_RATE);
+    int32_t channels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    EXPECT_EQ(channels, AAC_TEST_PCE_CHANNEL_COUNT);
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    EXPECT_EQ(layout, AudioChannelLayout::CH_5POINT1);
+    int32_t outputChannels = 0;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    EXPECT_EQ(outputChannels, AAC_TEST_PCE_CHANNEL_COUNT);
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(outputLayout, AudioChannelLayout::CH_5POINT1);
+    int32_t aacIsAdts = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_AAC_IS_ADTS>(aacIsAdts));
+    int32_t samplesPerFrame = 0;
+    EXPECT_FALSE(parser.mediaInfo_.tracks[0].Get<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame));
 }
 
 /**
@@ -8061,6 +8189,104 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AacExplicitChannelConfig
     EXPECT_EQ(channels, AAC_TEST_CHANNEL_COUNT);
     EXPECT_EQ(outputChannels, AAC_TEST_CHANNEL_COUNT);
     EXPECT_EQ(layout, AudioChannelLayout::STEREO);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_AmrAudioAttributes_001
+ * @tc.desc: Verify AMR ignores the stsd channel count and uses the codec-native mono layout
+ *           and sample rate, matching FFmpeg mov_finalize_stsd_codec; a non-AMR mime must
+ *           not be treated as AMR-WB.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_AmrAudioAttributes_001, TestSize.Level1)
+{
+    constexpr int32_t amrNbSampleRate = 8000;
+    constexpr int32_t amrWbSampleRate = 16000;
+    constexpr int32_t amrChannelCount = 1;
+    constexpr int32_t invalidStsdChannelCount = 2;
+    constexpr int32_t invalidStsdSampleRate = 44100;
+
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    ASSERT_NE(PrepareAacConfigTestParser(parser), nullptr);
+    auto& trackMeta = parser.mediaInfo_.tracks[0];
+    trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(invalidStsdSampleRate);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_COUNT>(invalidStsdChannelCount);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNELS>(invalidStsdChannelCount);
+    trackMeta.Set<Tag::AUDIO_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+    trackMeta.Set<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(AudioChannelLayout::STEREO);
+
+    parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AMR_NB));
+    int32_t sampleRate = 0;
+    int32_t channels = 0;
+    int32_t outputChannels = 0;
+    AudioSampleFormat sampleFormat = AudioSampleFormat::INVALID_WIDTH;
+    AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
+    AudioChannelLayout outputLayout = AudioChannelLayout::UNKNOWN;
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_CHANNEL_COUNT>(channels));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_OUTPUT_CHANNELS>(outputChannels));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_FORMAT>(sampleFormat));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_CHANNEL_LAYOUT>(layout));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_OUTPUT_CHANNEL_LAYOUT>(outputLayout));
+    EXPECT_EQ(sampleRate, amrNbSampleRate);
+    EXPECT_EQ(channels, amrChannelCount);
+    EXPECT_EQ(outputChannels, amrChannelCount);
+    EXPECT_EQ(sampleFormat, AudioSampleFormat::SAMPLE_F32P);
+    EXPECT_EQ(layout, AudioChannelLayout::MONO);
+    EXPECT_EQ(outputLayout, AudioChannelLayout::MONO);
+
+    parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AMR_WB));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, amrWbSampleRate);
+
+    trackMeta.Set<Tag::AUDIO_SAMPLE_RATE>(invalidStsdSampleRate);
+    parser.SetAmrAudioAttribute(std::string(MimeType::AUDIO_AAC));
+    ASSERT_TRUE(trackMeta.Get<Tag::AUDIO_SAMPLE_RATE>(sampleRate));
+    EXPECT_EQ(sampleRate, invalidStsdSampleRate);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_001
+ * @tc.desc: Verify frma cannot overwrite an ASC-unsupported codec, while INVALID_TYPE that only
+ *           means unresolved can still be restored, matching FFmpeg mov_read_frma.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_FrmaKeepsResolvedMime_001, TestSize.Level1)
+{
+    const std::vector<uint8_t> originalFormat = {'m', 'p', '4', 'a'};
+    AtomParserTestContext context(originalFormat);
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    ASSERT_NE(track, nullptr);
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    ASSERT_NE(track->sampleHelper, nullptr);
+    track->trackIndex = 0;
+    context.parser.lastTrack_ = track;
+    context.parser.mediaInfo_.tracks.resize(1);
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom {};
+    atom.size = MP4_ATOM_HEADER_SIZE + originalFormat.size();
+    atom.dataSize = originalFormat.size();
+    Plugins::MPEG4::MPEG4AtomParser::ParseContext ctx;
+    ctx.dataOffset = 0;
+
+    ASSERT_TRUE(context.parser.ParseAACSpecificConfig(AAC_TEST_ALS_CONFIG, sizeof(AAC_TEST_ALS_CONFIG)));
+    EXPECT_TRUE(track->ascUnsupportedCodec);
+    ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
+    std::string mime;
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::INVALID_TYPE);
+
+    track->ascUnsupportedCodec = false;
+    context.parser.SetMime(MimeType::INVALID_TYPE);
+    ctx.offset = 0;
+    ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::AUDIO_AAC);
+
+    context.parser.SetMime("");
+    ctx.offset = 0;
+    ASSERT_EQ(context.parser.ParseFrma(atom, 0, &ctx), Status::OK);
+    ASSERT_TRUE(context.parser.mediaInfo_.tracks[0].Get<Tag::MIME_TYPE>(mime));
+    EXPECT_EQ(mime, MimeType::AUDIO_AAC);
 }
 
 /**
@@ -14117,6 +14343,112 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetLocationMetaAltitude_
     float altitude = 0.0f;
     ASSERT_TRUE(format.Get<Tag::MEDIA_ALTITUDE>(altitude));
     EXPECT_FLOAT_EQ(altitude, altitudeValue);
+}
+
+std::vector<uint8_t> BuildItunesXyzBox(const std::string& value)
+{
+    std::vector<uint8_t> dataPayload;
+    AppendU32(dataPayload, 1); // dataType: UTF-8
+    AppendU32(dataPayload, 0); // reserved
+    dataPayload.insert(dataPayload.end(), value.begin(), value.end());
+    auto dataBox = BuildAtomHeader(dataPayload.size(), Plugins::MPEG4::FourccType("data"), false);
+    dataBox.insert(dataBox.end(), dataPayload.begin(), dataPayload.end());
+    auto ilstXyz = BuildAtomHeader(dataBox.size(), Plugins::MPEG4::FourccType("\xA9xyz"), false);
+    ilstXyz.insert(ilstXyz.end(), dataBox.begin(), dataBox.end());
+    auto ilst = BuildAtomHeader(ilstXyz.size(), Plugins::MPEG4::FourccType("ilst"), false);
+    ilst.insert(ilst.end(), ilstXyz.begin(), ilstXyz.end());
+    std::vector<uint8_t> metaPayload;
+    AppendU32(metaPayload, 0); // version/flags
+    metaPayload.insert(metaPayload.end(), ilst.begin(), ilst.end());
+    auto meta = BuildAtomHeader(metaPayload.size(), Plugins::MPEG4::FourccType("meta"), false);
+    meta.insert(meta.end(), metaPayload.begin(), metaPayload.end());
+    return meta;
+}
+
+std::vector<uint8_t> BuildRawXyzBox(const std::string& value)
+{
+    std::vector<uint8_t> rawPayload;
+    rawPayload.emplace_back(static_cast<uint8_t>(value.size() >> 8));
+    rawPayload.emplace_back(static_cast<uint8_t>(value.size()));
+    rawPayload.insert(rawPayload.end(), {0x00, 0x00}); // language
+    rawPayload.insert(rawPayload.end(), value.begin(), value.end());
+    auto rawXyz = BuildAtomHeader(rawPayload.size(), Plugins::MPEG4::FourccType("\xA9xyz"), false);
+    rawXyz.insert(rawXyz.end(), rawPayload.begin(), rawPayload.end());
+    return rawXyz;
+}
+
+std::vector<uint8_t> BuildLociBox()
+{
+    // Binary loci: version/flags + language + empty place + role + lon/lat/alt int32.
+    std::vector<uint8_t> lociPayload = {0x00, 0x00, 0x00, 0x00, 0x55, 0xC4, 0x00, 0x00,
+        0x00, 0x30, 0x1A, 0x7E, 0x00, 0x34, 0x7F, 0x60, 0x00, 0x3D, 0x00, 0x00};
+    auto loci = BuildAtomHeader(lociPayload.size(), Plugins::MPEG4::FourccType("loci"), false);
+    loci.insert(loci.end(), lociPayload.begin(), lociPayload.end());
+    return loci;
+}
+
+std::vector<uint8_t> BuildUdtaBox(const std::vector<std::vector<uint8_t>>& children)
+{
+    std::vector<uint8_t> udtaPayload;
+    for (const auto& child : children) {
+        udtaPayload.insert(udtaPayload.end(), child.begin(), child.end());
+    }
+    auto udta = BuildAtomHeader(udtaPayload.size(), Plugins::MPEG4::FourccType("udta"), false);
+    udta.insert(udta.end(), udtaPayload.begin(), udtaPayload.end());
+    return udta;
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_LocationLastBoxWins_001
+ * @tc.desc: Verify the last udta location box replaces earlier GPS values like FFmpeg's single
+ *           "location" metadata key: a later two-token ©xyz clears altitude, and a later
+ *           unparseable comma-format ©xyz clears all GPS keys (loci + ©xyz file).
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LocationLastBoxWins_001, TestSize.Level1)
+{
+    auto meta = BuildItunesXyzBox("+40.6892-074.0445+10.000/");
+    auto rawXyz = BuildRawXyzBox("+40.680-074.500/");
+    auto file = BuildMp4WithMoovChildren({BuildUdtaBox({meta, rawXyz})});
+    AtomParserTestContext context(file);
+    EXPECT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+
+    float latitude = 0.0f;
+    float longitude = 0.0f;
+    float altitude = 0.0f;
+    ASSERT_TRUE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(latitude));
+    ASSERT_TRUE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(longitude));
+    EXPECT_FLOAT_EQ(latitude, 40.68f);
+    EXPECT_FLOAT_EQ(longitude, -74.5f);
+    EXPECT_FALSE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_ALTITUDE>(altitude));
+
+    auto loci = BuildLociBox();
+    auto commaXyz = BuildRawXyzBox("+52,4976+48,1035/");
+    auto lociFile = BuildMp4WithMoovChildren({BuildUdtaBox({loci, commaXyz})});
+    AtomParserTestContext lociContext(lociFile);
+    EXPECT_EQ(lociContext.parser.MPEG4ParseHeader(lociContext.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(latitude));
+    EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(longitude));
+    EXPECT_FALSE(lociContext.parser.mediaInfo_.general.Get<Tag::MEDIA_ALTITUDE>(altitude));
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_LocationStateResetOnParse_001
+ * @tc.desc: Verify a new MPEG4ParseHeader call does not apply location state left by a previous parse.
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_LocationStateResetOnParse_001, TestSize.Level1)
+{
+    AtomParserTestContext context(BuildMinimalMp4WithTrailingBytes(0));
+    context.parser.locationString_ = "+40.6892-074.0445+10.000/";
+    context.parser.locationSeen_ = true;
+    ASSERT_EQ(context.parser.MPEG4ParseHeader(context.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    float coordinate = 0.0f;
+    EXPECT_FALSE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LATITUDE>(coordinate));
+    EXPECT_FALSE(context.parser.mediaInfo_.general.Get<Tag::MEDIA_LONGITUDE>(coordinate));
 }
 
 } // namespace Media

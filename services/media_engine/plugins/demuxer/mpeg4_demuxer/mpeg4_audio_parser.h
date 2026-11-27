@@ -27,7 +27,7 @@ public:
     explicit MPEG4AudioParser();
     ~MPEG4AudioParser();
     AudioChannelLayout FindValidChannelLayout(uint64_t layoutMask);
-    AudioChannelLayout GetDefaultChannelLayout(int32_t channels);
+    static AudioChannelLayout GetDefaultChannelLayout(int32_t channels);
     Status ParseAudioFrame(uint8_t* data, uint32_t size, std::string mime, uint32_t trackIndex, MediaInfo& mediaInfo);
     // True when the access unit carries an in-band SBR extension payload (implicit HE-AAC).
     static bool HasAacInbandSbr(const uint8_t* data, uint32_t size);

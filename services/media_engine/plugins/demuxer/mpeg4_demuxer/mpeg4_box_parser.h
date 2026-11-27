@@ -127,6 +127,8 @@ public:
         uint16_t audioSampleEntryCid = 0;
         uint8_t stsdVersion = 0;
         bool stsdParsed = false;
+        // ASC explicitly classified the codec as unsupported; keep INVALID_TYPE against later frma.
+        bool ascUnsupportedCodec = false;
         bool codecFrameRateParsed = false;
         uint32_t codecFrameRateNum = 0;
         uint32_t codecFrameRateDen = 0;
@@ -274,6 +276,11 @@ private:
     Plugins::DemuxerMode demuxerMode_ {Plugins::DemuxerMode::FULL_PARSE};
     int32_t movieTimeScale_ = 1;
     MediaInfo mediaInfo_;
+    // FFmpeg keeps one "location" metadata key: the last udta/loci box wins, and the value is
+    // parsed once after moov parsing. mpeg4 defers parsing the same way so a later location
+    // (including an unparseable one) replaces earlier GPS values instead of merging them.
+    std::string locationString_;
+    bool locationSeen_ = false;
     // Per-track flag: first AAC sample is reached by the FFmpeg probe window.
     std::vector<uint8_t> aacProbeReachedFlags_;
     Seekable seekable_;
@@ -332,6 +339,7 @@ private:
     std::string GetMetadataKey(uint32_t atomType, ParseContext* ctx);
     bool SetMetadataValue(const std::string& key, const std::string& value, bool isTrackMetadata = false);
     void ParseLocationString(const std::string& locationStr);
+    void ApplyParsedLocation();
     // 辅助轨相关辅助函数
     void InferTrackTypeFromMime(const std::string& mimeType);
     Status ProcessAuxiliaryHandler(MPEG4Atom currentAtom, ParseContext* parseCtx);
@@ -343,7 +351,7 @@ private:
     bool ParseAACConfig(const uint8_t* data, uint32_t size, uint32_t& sampleRate, uint32_t& channels,
         AudioChannelLayout &layout);
     bool ParseAACSpecificConfig(const uint8_t* data, uint32_t size);
-    void SetAmrAudioAttribute(std::string mime);
+    void SetAmrAudioAttribute(const std::string& mime);
     void SetMpegAudioAttribute();
     bool ParseJpegDimensions(const uint8_t* data, uint64_t size, int32_t& width, int32_t& height);
     struct AudioVersionInfoContext {
