@@ -1084,7 +1084,7 @@ int HlsPlayListDownloader::GetVideoHeight()
 
 bool HlsPlayListDownloader::IsLive()
 {
-    MEDIA_LOG_I("HlsPlayListDownloader IsLive enter.");
+    MEDIA_LOG_D("HlsPlayListDownloader IsLive enter.");
     auto master = GetThreadSafeMaster();
     if (!master) {
         return false;
