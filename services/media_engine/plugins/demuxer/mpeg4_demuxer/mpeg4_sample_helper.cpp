@@ -1389,16 +1389,20 @@ Status MPEG4SampleHelper::GetSampleDurationTicks(const std::vector<SampleIndexEn
 
 Status MPEG4SampleHelper::GetSampleDurationTicks(uint32_t sampleIndex, int64_t& duration) const
 {
-    if (sampleIndexState_.load(std::memory_order_acquire) != SampleIndexState::DENSE && sampleIndexEntry_.empty()) {
-        SampleIndexView view;
-        Status ret = GetSparseSampleIndexView(sampleIndex, view);
-        if (ret != Status::OK) {
-            return ret;
-        }
-        duration = view.duration;
-        return Status::OK;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    // State and container are decided in one critical section: a dense build that publishes the state
+    // between the two loads can no longer route this reader to a half-filled table.
+    if (!UseSparseIndex()) {
+        return GetSampleDurationTicks(sampleIndexEntry_, durationOverrides_, sampleIndex, duration);
     }
-    return GetSampleDurationTicks(sampleIndexEntry_, durationOverrides_, sampleIndex, duration);
+    lock.unlock();
+    SampleIndexView view;
+    Status ret = GetSparseSampleIndexView(sampleIndex, view);
+    if (ret != Status::OK) {
+        return ret;
+    }
+    duration = view.duration;
+    return Status::OK;
 }
 
 void MPEG4SampleHelper::ShiftDurationOverridesForInsert(uint32_t sampleIndex)

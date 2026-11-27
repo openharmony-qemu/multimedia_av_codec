@@ -3249,6 +3249,321 @@ public:
     uint32_t parserNalUnitsCalls = 0;
 };
 
+// A reference table at rest: the cursor is the end sentinel or inside the live table, and the pending
+// list only holds entries of the sync table, so a cleared table (size 0) has nothing pending either.
+void AssertReferenceParserTableSettled(const MPEG4DemuxerPlugin& plugin)
+{
+    const int32_t curGopId = plugin.refParserCurGopId_;
+    const size_t syncCount = plugin.syncSamplesIndex_.size();
+    EXPECT_TRUE(curGopId == -1 || (curGopId >= 0 && static_cast<size_t>(curGopId) < syncCount) ||
+        (syncCount == 0 && curGopId == 0)) << "curGopId=" << curGopId << " sync=" << syncCount;
+    const auto& sync = plugin.syncSamplesIndex_;
+    const auto& pending = plugin.processingSyncSamplesIndex_;
+    EXPECT_LE(pending.size(), syncCount);
+    for (uint32_t sampleIndex : pending) {
+        EXPECT_NE(std::find(sync.begin(), sync.end(), sampleIndex), sync.end())
+            << "pending sample " << sampleIndex << " is not in the sync table";
+    }
+}
+
+// A released table: both containers are empty together, the cursor is back at its reset value and the
+// parser object is detached.
+void AssertReferenceParserTableCleared(const MPEG4DemuxerPlugin& plugin)
+{
+    EXPECT_TRUE(plugin.syncSamplesIndex_.empty()) << "sync=" << plugin.syncSamplesIndex_.size();
+    EXPECT_TRUE(plugin.processingSyncSamplesIndex_.empty())
+        << "pending=" << plugin.processingSyncSamplesIndex_.size();
+    EXPECT_EQ(plugin.refParserCurGopId_, 0);
+    EXPECT_EQ(plugin.referenceParser_, nullptr);
+}
+
+// Runs every task on its own thread and aborts the process when they do not all finish in time. The
+// wrong failure mode of the reference-parser lock domain is a hang (double or missing unlock), and without
+// a watchdog that surfaces only as a gate timeout, indistinguishable from a slow machine.
+void RunConcurrentTasksWithWatchdog(const std::vector<std::function<void()>>& tasks, uint32_t timeoutMs,
+    const char* testName)
+{
+    std::atomic<uint32_t> remaining {static_cast<uint32_t>(tasks.size())};
+    std::mutex mutex;
+    std::condition_variable doneCondition;
+    std::vector<std::thread> threads;
+    threads.reserve(tasks.size());
+    for (auto task : tasks) {
+        threads.emplace_back([task, &remaining, &doneCondition]() {
+            task();
+            --remaining;
+            doneCondition.notify_all();
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        bool finished = doneCondition.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+            [&remaining]() { return remaining.load() == 0; });
+        if (!finished) {
+            std::cerr << testName << " watchdog timeout after " << timeoutMs << " ms" << std::endl;
+            std::abort();
+        }
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+}
+
+// One thread's share of the concurrent conversion probe: every call must stay in its documented result
+// set, the returned index must be inside the table, and the thread's own index->pts->index must agree.
+void RunPtsIndexConversionProbe(MPEG4DemuxerPlugin& plugin, uint32_t sampleCount, int32_t taskIndex,
+    std::atomic<uint32_t>& unexpectedResults)
+{
+    constexpr uint32_t roundsPerThread = 10000;
+    for (uint32_t round = 0; round < roundsPerThread; ++round) {
+        const uint64_t relativePts = static_cast<uint64_t>((round * 7 + taskIndex) % 4000);
+        uint32_t index = UINT32_MAX;
+        Status ret = plugin.GetIndexByRelativePresentationTimeUs(0, relativePts, index);
+        const bool retOk = ret == Status::OK || ret == Status::ERROR_INVALID_DATA ||
+            ret == Status::ERROR_UNKNOWN || ret == Status::ERROR_INVALID_PARAMETER;
+        if (!retOk || (ret == Status::OK && index >= sampleCount)) {
+            ++unexpectedResults;
+            continue;
+        }
+        if (ret != Status::OK) {
+            continue;
+        }
+        uint64_t convertedPts = 0;
+        if (plugin.GetRelativePresentationTimeUsByIndex(0, index, convertedPts) != Status::OK) {
+            continue;
+        }
+        uint32_t roundTripIndex = UINT32_MAX;
+        if (plugin.GetIndexByRelativePresentationTimeUs(0, convertedPts, roundTripIndex) != Status::OK ||
+            roundTripIndex != index) {
+            ++unexpectedResults;
+        }
+    }
+}
+
+// One reader thread of the Reset race: only documented codes may come back from the three entry points.
+void RunDts2FrameIdLookupProbe(MPEG4DemuxerPlugin& plugin, const std::atomic<bool>& stop,
+    std::atomic<bool>& unexpectedStatus)
+{
+    std::shared_ptr<MediaAVBuffer> videoSample = MediaAVBuffer::CreateAVBuffer();
+    FrameLayerInfo frameLayerInfo;
+    while (!stop.load()) {
+        uint32_t frameId = 0;
+        Status ret = plugin.Dts2FrameId(0, frameId);
+        int64_t seekMs = 0;
+        Status seekRet = ret == Status::OK ? plugin.FrameId2SeekMs(frameId, seekMs) : ret;
+        Status layerRet = plugin.GetFrameLayerInfo(videoSample, frameLayerInfo);
+        const bool okStatus = ret == Status::OK || ret == Status::ERROR_AGAIN ||
+            ret == Status::ERROR_OUT_OF_RANGE || ret == Status::ERROR_NULL_POINTER ||
+            ret == Status::ERROR_INVALID_DATA || ret == Status::ERROR_UNSUPPORTED_FORMAT;
+        const bool okSeekStatus = seekRet == Status::OK || seekRet == Status::ERROR_AGAIN ||
+            seekRet == Status::ERROR_OUT_OF_RANGE || seekRet == Status::ERROR_NULL_POINTER ||
+            seekRet == Status::ERROR_INVALID_DATA || seekRet == Status::ERROR_UNKNOWN;
+        const bool okLayerStatus = layerRet == Status::OK || layerRet == Status::ERROR_AGAIN ||
+            layerRet == Status::ERROR_NULL_POINTER;
+        if (!okStatus || !okSeekStatus || !okLayerStatus) {
+            unexpectedStatus = true;
+        }
+    }
+}
+
+// Reader side of the dense-build race: a half-published table must never be visible, so both a low and
+// the tail index have to answer exactly like the finished table does.
+void RunDenseIndexReaderProbe(Plugins::MPEG4::MPEG4SampleHelper& helper,
+    const std::atomic<bool>& buildStarted, const std::atomic<bool>& buildFinished,
+    std::atomic<uint32_t>& badResults, std::atomic<uint64_t>& reads, uint32_t sampleCount)
+{
+    while (!buildStarted.load()) {
+        std::this_thread::yield();
+    }
+    while (!buildFinished.load()) {
+        int64_t duration = -1;
+        if (helper.GetSampleDurationTicks(0, duration) != Status::OK || duration != 10) {
+            ++badResults;
+        }
+        Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
+        if (helper.GetSampleIndexView(0, view) != Status::OK || view.duration != 10) {
+            ++badResults;
+        }
+        int64_t pts = -1;
+        if (helper.GetSamplePts(0, pts) != Status::OK) {
+            ++badResults;
+        }
+        // The tail index is only answerable once the build published the whole table.
+        int64_t tailDuration = -1;
+        const uint32_t tailIndex = sampleCount - 1;
+        if (helper.GetSampleDurationTicks(tailIndex, tailDuration) != Status::OK || tailDuration != 10) {
+            ++badResults;
+        }
+        if (helper.GetSampleDts(tailIndex, pts) != Status::OK || pts != static_cast<int64_t>(tailIndex) * 10) {
+            ++badResults;
+        }
+        ++reads;
+    }
+}
+
+// Reader side of the sparse->dense switch: the duration of a fixed sample and the sample count must not
+// change while the state machine migrates.
+void RunSparseDenseSwitchReaderProbe(Plugins::MPEG4::MPEG4SampleHelper& helper,
+    const std::atomic<bool>& buildFinished, std::atomic<uint32_t>& badResults, uint32_t sampleCount)
+{
+    while (!buildFinished.load()) {
+        int64_t currentDuration = -1;
+        if (helper.GetSampleDurationTicks(0, currentDuration) != Status::OK || currentDuration != 10) {
+            ++badResults;
+        }
+        if (helper.GetSampleCount() != sampleCount) {
+            ++badResults;
+        }
+    }
+}
+
+// Reader-only pass used to detect a self-lock: any path that re-acquires indexMutex_ inside a locked
+// callee would park here until the watchdog aborts.
+void RunSampleIndexReaderPass(Plugins::MPEG4::MPEG4SampleHelper& helper)
+{
+    for (uint32_t round = 0; round < 2; ++round) {
+        for (uint32_t index = 0; index < 16; ++index) {
+            Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
+            (void)helper.GetSampleIndexView(index, view);
+            int64_t duration = 0;
+            (void)helper.GetSampleDurationTicks(index, duration);
+            int64_t pts = 0;
+            (void)helper.GetSamplePts(index, pts);
+            int32_t size = 0;
+            (void)helper.GetSampleSize(index, size);
+            (void)helper.IsSyncSample(index);
+            (void)helper.IsDiscardSample(index);
+            (void)helper.GetSampleDescriptionIndex(index);
+        }
+        (void)helper.EstimateVideoDelay();
+        (void)helper.EnsureDenseIndex();
+    }
+}
+
+// Blocks inside the .so call until the test releases it, so a concurrent Reset() can be observed waiting
+// for the shared side of refStateMutex_ instead of racing with it.
+class BlockingGopLayerInfoParser final : public RefParser {
+public:
+    Status RefParserInit(std::vector<uint32_t>&) override
+    {
+        return Status::OK;
+    }
+    Status ParserNalUnits(uint8_t*, int32_t, uint32_t, int64_t) override
+    {
+        return Status::OK;
+    }
+    Status ParserExtraData(uint8_t*, int32_t) override
+    {
+        return Status::OK;
+    }
+    Status ParserSdtpData(uint8_t*, int32_t) override
+    {
+        return Status::OK;
+    }
+    Status GetFrameLayerInfo(uint32_t, FrameLayerInfo&) override
+    {
+        return Status::ERROR_AGAIN;
+    }
+    Status GetFrameLayerInfo(int64_t, FrameLayerInfo&) override
+    {
+        return Status::ERROR_AGAIN;
+    }
+    Status GetGopLayerInfo(uint32_t, GopLayerInfo&) override
+    {
+        {
+            std::lock_guard<std::mutex> enterLock(enterMutex_);
+            entered_ = true;
+        }
+        enterCondition_.notify_all();
+        std::unique_lock<std::mutex> releaseLock(releaseMutex_);
+        releaseCondition_.wait_for(releaseLock, std::chrono::seconds(5), [this]() { return released_; });
+        return Status::ERROR_AGAIN;
+    }
+    void WaitEntered()
+    {
+        std::unique_lock<std::mutex> enterLock(enterMutex_);
+        enterCondition_.wait_for(enterLock, std::chrono::seconds(5), [this]() { return entered_; });
+    }
+    void Release()
+    {
+        {
+            std::lock_guard<std::mutex> releaseLock(releaseMutex_);
+            released_ = true;
+        }
+        releaseCondition_.notify_all();
+    }
+
+private:
+    std::mutex enterMutex_;
+    std::condition_variable enterCondition_;
+    bool entered_ = false;
+    std::mutex releaseMutex_;
+    std::condition_variable releaseCondition_;
+    bool released_ = false;
+};
+
+// Blocks inside ParserNalUnits() until released, so ReleaseReferenceParserState() can be observed
+// waiting for the parser task instead of detaching the parser while the .so call is still running.
+class BlockingNalUnitsParser final : public RefParser {
+public:
+    Status RefParserInit(std::vector<uint32_t>&) override
+    {
+        return Status::OK;
+    }
+    Status ParserNalUnits(uint8_t*, int32_t, uint32_t, int64_t) override
+    {
+        {
+            std::lock_guard<std::mutex> enterLock(enterMutex_);
+            entered_ = true;
+        }
+        enterCondition_.notify_all();
+        std::unique_lock<std::mutex> releaseLock(releaseMutex_);
+        releaseCondition_.wait_for(releaseLock, std::chrono::seconds(5), [this]() { return released_; });
+        return Status::OK;
+    }
+    Status ParserExtraData(uint8_t*, int32_t) override
+    {
+        return Status::OK;
+    }
+    Status ParserSdtpData(uint8_t*, int32_t) override
+    {
+        return Status::OK;
+    }
+    Status GetFrameLayerInfo(uint32_t, FrameLayerInfo&) override
+    {
+        return Status::ERROR_AGAIN;
+    }
+    Status GetFrameLayerInfo(int64_t, FrameLayerInfo&) override
+    {
+        return Status::ERROR_AGAIN;
+    }
+    Status GetGopLayerInfo(uint32_t, GopLayerInfo&) override
+    {
+        return Status::ERROR_AGAIN;
+    }
+    void WaitEntered()
+    {
+        std::unique_lock<std::mutex> enterLock(enterMutex_);
+        enterCondition_.wait_for(enterLock, std::chrono::seconds(5), [this]() { return entered_; });
+    }
+    void Release()
+    {
+        {
+            std::lock_guard<std::mutex> releaseLock(releaseMutex_);
+            released_ = true;
+        }
+        releaseCondition_.notify_all();
+    }
+
+private:
+    std::mutex enterMutex_;
+    std::condition_variable enterCondition_;
+    bool entered_ = false;
+    std::mutex releaseMutex_;
+    std::condition_variable releaseCondition_;
+    bool released_ = false;
+};
+
 void WriteU32(std::vector<uint8_t>& data, size_t offset, uint32_t value)
 {
     constexpr size_t byteIndex0 = 0;
@@ -10135,8 +10450,269 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest,
     EXPECT_EQ(plugin->ParserRefInfo(), Status::ERROR_UNKNOWN);
     EXPECT_EQ(parserPtr->parserNalUnitsCalls, 1U);
     EXPECT_EQ(track->currentSampleIndex, playbackSampleIndex);
+    // A Reset() interleaved with the parser task must not leave a live cursor over a cleared table.
+    (void)plugin->Reset();
+    Status afterReset = plugin->ParserRefInfo();
+    EXPECT_TRUE(afterReset == Status::ERROR_UNKNOWN || afterReset == Status::ERROR_AGAIN ||
+        afterReset == Status::ERROR_NULL_POINTER || afterReset == Status::ERROR_INVALID_DATA);
     parserManager->referenceParser_ = nullptr;
     plugin->referenceParser_.reset();
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ReferenceParserGetDuringReset_001
+ * @tc.desc: A getter holding the shared side of refStateMutex_ keeps the parser alive; Reset() waits for
+ *           it instead of swapping the object underneath and destroying it while in use
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReferenceParserGetDuringReset_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    mpeg4Plugin_ = plugin;
+    ASSERT_NE(plugin, nullptr);
+    InitPlugin(TEST_MP4_PATH_H264_B, mpeg4Plugin_, mpeg4Fd_, mpeg4MediaInfo_);
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_GT(plugin->syncSamplesIndex_.size(), 0U);
+
+    auto parserManager = std::make_shared<ReferenceParserManager>();
+    auto parser = std::make_unique<BlockingGopLayerInfoParser>();
+    ASSERT_NE(parserManager, nullptr);
+    ASSERT_NE(parser, nullptr);
+    auto parserPtr = parser.get();
+    parserManager->referenceParser_ = parserPtr;
+    plugin->referenceParser_ = parserManager;
+    plugin->isInit_ = true;
+
+    std::atomic<bool> getterReturned {false};
+    std::atomic<bool> resetReturned {false};
+    RunConcurrentTasksWithWatchdog({
+        [&plugin, &getterReturned]() {
+            GopLayerInfo gopLayerInfo;
+            EXPECT_EQ(plugin->GetGopLayerInfo(0, gopLayerInfo), Status::ERROR_AGAIN);
+            getterReturned = true;
+        },
+        [&plugin, &parserPtr, &resetReturned]() {
+            parserPtr->WaitEntered();
+            std::thread resetThread([&plugin, &resetReturned]() {
+                (void)plugin->Reset();
+                resetReturned = true;
+            });
+            // Reset() needs the exclusive side, so it must still be blocked while the getter runs.
+            for (int i = 0; i < 50 && !resetReturned.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            EXPECT_FALSE(resetReturned.load()) << "Reset() finished while the getter still held the parser";
+            parserPtr->Release();
+            resetThread.join();
+        },
+    }, 30000, "ReferenceParserGetDuringReset");
+
+    EXPECT_TRUE(getterReturned.load());
+    EXPECT_TRUE(resetReturned.load());
+    EXPECT_EQ(plugin->referenceParser_, nullptr);
+    parserManager->referenceParser_ = nullptr;
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ReferenceParserResetRace_001
+ * @tc.desc: Reset() racing the reference-parsing task neither corrupts the sync-sample containers nor
+ *           deadlocks: the cursor stays in range, the settled table is consistent and both are cleared
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReferenceParserResetRace_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    mpeg4Plugin_ = plugin;
+    ASSERT_NE(plugin, nullptr);
+    InitPlugin(TEST_MP4_PATH_H264_B, mpeg4Plugin_, mpeg4Fd_, mpeg4MediaInfo_);
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_GT(plugin->syncSamplesIndex_.size(), 1U);
+
+    std::atomic<bool> stop {false};
+    std::atomic<uint64_t> parseRounds {0};
+    RunConcurrentTasksWithWatchdog({
+        [&plugin, &stop, &parseRounds]() {
+            while (!stop.load()) {
+                (void)plugin->ParserRefInfo();
+                ++parseRounds;
+            }
+        },
+        [&plugin, &stop]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                // ReleaseReferenceParserState() is what Reset() uses to detach the parser and both sync
+                // containers; unlike Reset() it keeps mediaInfo_, so the parsing task re-enters
+                // ParserRefInfoLoop and the swap keeps racing a live parse instead of a cleared plugin.
+                plugin->ReleaseReferenceParserState();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1 + (std::rand() % 5)));
+            }
+            stop = true;
+        },
+    }, 30000, "ReferenceParserResetRace");
+
+    EXPECT_GT(parseRounds.load(), 0U);
+    // The last round may run after the last release and parse to the end of the file, which empties the
+    // pending list; that settled state is as legal as a cleared one.
+    AssertReferenceParserTableSettled(*plugin);
+    // Both tasks are joined, so nothing can re-initialize: a release must clear the containers together.
+    plugin->ReleaseReferenceParserState();
+    AssertReferenceParserTableCleared(*plugin);
+    // The settled state may already be empty, which would make the check above vacuous: refill both
+    // containers the way RefParserInit() does and release again.
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_FALSE(plugin->syncSamplesIndex_.empty());
+    plugin->processingSyncSamplesIndex_.assign(plugin->syncSamplesIndex_.begin(), plugin->syncSamplesIndex_.end());
+    ASSERT_EQ(plugin->processingSyncSamplesIndex_.size(), plugin->syncSamplesIndex_.size());
+    plugin->ReleaseReferenceParserState();
+    AssertReferenceParserTableCleared(*plugin);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParserNalUnitsDuringRelease_001
+ * @tc.desc: The parser task holds refStateMutex_ across ParserNalUnits() and the cursor update, so
+ *           ReleaseReferenceParserState() waits for it instead of detaching the parser in the middle
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParserNalUnitsDuringRelease_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    mpeg4Plugin_ = plugin;
+    ASSERT_NE(plugin, nullptr);
+    InitPlugin(TEST_MP4_PATH_H264_B, mpeg4Plugin_, mpeg4Fd_, mpeg4MediaInfo_);
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_GT(plugin->syncSamplesIndex_.size(), 1U);
+
+    auto parserManager = std::make_shared<ReferenceParserManager>();
+    auto parser = std::make_unique<BlockingNalUnitsParser>();
+    ASSERT_NE(parserManager, nullptr);
+    ASSERT_NE(parser, nullptr);
+    auto parserPtr = parser.get();
+    parserManager->referenceParser_ = parserPtr;
+    plugin->referenceParser_ = parserManager;
+    plugin->isInit_ = true;
+    plugin->refParserCurGopId_ = 0;
+    for (uint32_t syncSampleIndex : plugin->syncSamplesIndex_) {
+        plugin->processingSyncSamplesIndex_.push_back(syncSampleIndex);
+    }
+
+    std::shared_ptr<Plugins::MPEG4::Sample> sample = std::make_shared<Plugins::MPEG4::Sample>();
+    ASSERT_NE(sample, nullptr);
+    sample->data = std::make_unique<uint8_t[]>(16);
+    sample->size = 16;
+    std::atomic<bool> loopReturned {false};
+    std::atomic<bool> releaseReturned {false};
+    RunConcurrentTasksWithWatchdog({
+        [&plugin, &sample, &loopReturned]() {
+            (void)plugin->ParserRefInfoLoop(sample, 0);
+            loopReturned = true;
+        },
+        [&plugin, &parserPtr, &releaseReturned]() {
+            parserPtr->WaitEntered();
+            std::thread releaseThread([&plugin, &releaseReturned]() {
+                plugin->ReleaseReferenceParserState();
+                releaseReturned = true;
+            });
+            // Release() needs the exclusive side, so the in-flight ParserNalUnits() must still block it.
+            for (int i = 0; i < 50 && !releaseReturned.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            EXPECT_FALSE(releaseReturned.load()) << "Release() finished while ParserNalUnits was in flight";
+            parserPtr->Release();
+            releaseThread.join();
+        },
+    }, 30000, "ParserNalUnitsDuringRelease");
+
+    EXPECT_TRUE(loopReturned.load());
+    EXPECT_TRUE(releaseReturned.load());
+    EXPECT_EQ(plugin->referenceParser_, nullptr);
+    parserManager->referenceParser_ = nullptr;
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ParserRefUpdatePosConsumeOnce_001
+ * @tc.desc: A pending seek target is consumed exactly once and cleared, a later write survives until the
+ *           next round, and the gop layer check only records a pending seek when the gop actually differs
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ParserRefUpdatePosConsumeOnce_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    mpeg4Plugin_ = plugin;
+    ASSERT_NE(plugin, nullptr);
+    InitPlugin(TEST_MP4_PATH_H264_B, mpeg4Plugin_, mpeg4Fd_, mpeg4MediaInfo_);
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+    ASSERT_GT(plugin->syncSamplesIndex_.size(), 1U);
+
+    auto parserManager = std::make_shared<ReferenceParserManager>();
+    auto parser = std::make_unique<InvalidDataReferenceParser>();
+    ASSERT_NE(parserManager, nullptr);
+    ASSERT_NE(parser, nullptr);
+    parserManager->referenceParser_ = parser.get();
+    plugin->referenceParser_ = parserManager;
+    plugin->isInit_ = true;
+
+    const int64_t seekMs = 2000;
+    int32_t targetGop = -1;
+    ASSERT_EQ(plugin->GetGopIdFromSeekPos(seekMs, targetGop), Status::OK);
+    ASSERT_GE(targetGop, 0);
+
+    // One write, one consumption: the pending target is cleared by the round that uses it.
+    plugin->refParserPendingSeekMsTime_ = seekMs;
+    plugin->refParserCurGopId_ = 0;
+    ASSERT_EQ(plugin->SelectProGopId(), Status::OK);
+    EXPECT_EQ(plugin->refParserPendingSeekMsTime_, -1);
+    EXPECT_EQ(plugin->refParserCurGopId_, targetGop);
+
+    // A write that arrives after that consumption is kept for the next round instead of being dropped.
+    plugin->refParserPendingSeekMsTime_ = seekMs;
+    EXPECT_EQ(plugin->refParserPendingSeekMsTime_, seekMs);
+    ASSERT_EQ(plugin->SelectProGopId(), Status::OK);
+    EXPECT_EQ(plugin->refParserPendingSeekMsTime_, -1);
+
+    // ParserRefUpdatePos records a pending seek only when the computed gop differs from the current one.
+    plugin->refParserPendingSeekMsTime_ = -1;
+    plugin->refParserCurGopId_ = targetGop;
+    EXPECT_EQ(plugin->ParserRefUpdatePos(seekMs, true), Status::OK);
+    EXPECT_EQ(plugin->refParserPendingSeekMsTime_, -1);
+    const int32_t syncCount = static_cast<int32_t>(plugin->syncSamplesIndex_.size());
+    plugin->refParserCurGopId_ = (targetGop + 1) % syncCount;
+    EXPECT_EQ(plugin->ParserRefUpdatePos(seekMs, true), Status::OK);
+    EXPECT_EQ(plugin->refParserPendingSeekMsTime_, seekMs);
+    parserManager->referenceParser_ = nullptr;
+    plugin->referenceParser_.reset();
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_Dts2FrameIdDuringReset_001
+ * @tc.desc: Dts2FrameId/FrameId2SeekMs and the frame-layer getter survive a concurrent Reset(): they may
+ *           only report documented codes and never dereference the cleared trackOfRefParser_
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_Dts2FrameIdDuringReset_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    mpeg4Plugin_ = plugin;
+    ASSERT_NE(plugin, nullptr);
+    InitPlugin(TEST_MP4_PATH_H264_B, mpeg4Plugin_, mpeg4Fd_, mpeg4MediaInfo_);
+    ASSERT_EQ(plugin->EnsureReferenceParserPrepared(), Status::OK);
+
+    std::atomic<bool> stop {false};
+    std::atomic<bool> unexpectedStatus {false};
+    RunConcurrentTasksWithWatchdog({
+        [&plugin, &stop, &unexpectedStatus]() {
+            RunDts2FrameIdLookupProbe(*plugin, stop, unexpectedStatus);
+        },
+        [&plugin, &stop]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                (void)plugin->Reset();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1 + (std::rand() % 5)));
+            }
+            stop = true;
+        },
+    }, 30000, "Dts2FrameIdDuringReset");
+
+    EXPECT_FALSE(unexpectedStatus.load());
 }
 
 /**
@@ -10286,6 +10862,33 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_GetIndexByRelativePresen
         static_cast<uint64_t>(INT64_MAX), index), Status::ERROR_INVALID_DATA);
     EXPECT_EQ(index, UINT32_MAX);
 }
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_PtsIndexConversionConcurrent_001
+ * @tc.desc: Concurrent PTS<->index conversion on one plugin keeps an exclusive critical section, so
+ *           indexes stay in range and each thread's index/pts round trip stays consistent
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_PtsIndexConversionConcurrent_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    plugin->firstTrack_ = BuildWideCttsOffsetTrack();
+    ASSERT_NE(plugin->firstTrack_, nullptr);
+    const uint32_t sampleCount = plugin->GetSampleCount(0);
+    ASSERT_GT(sampleCount, 0U);
+
+    constexpr int32_t threadCount = 3;
+    std::atomic<uint32_t> unexpectedResults {0};
+    std::vector<std::function<void()>> tasks;
+    for (int32_t taskIndex = 0; taskIndex < threadCount; ++taskIndex) {
+        tasks.push_back([&plugin, &unexpectedResults, sampleCount, taskIndex]() {
+            RunPtsIndexConversionProbe(*plugin, sampleCount, taskIndex, unexpectedResults);
+        });
+    }
+    RunConcurrentTasksWithWatchdog(tasks, 60000, "PtsIndexConversionConcurrent");
+    EXPECT_EQ(unexpectedResults.load(), 0U);
+}
+
 
 /**
  * @tc.name: Mpeg4DemuxerPlugin_CttsOffsetNormalization_0001
@@ -11934,6 +12537,112 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleIndexDurationOverr
     EXPECT_TRUE(helper.IsAtOrBeyondLastSampleEnd(140));
 }
 
+namespace {
+constexpr uint32_t SAMPLE_INDEX_RACE_SAMPLE_COUNT = 262144;
+
+void PrepareDenseBuildableHelper(Plugins::MPEG4::MPEG4SampleHelper& helper, uint32_t sampleCount)
+{
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.mimeType_ = Plugins::MimeType::VIDEO_AVC;
+    helper.sttsEntry_ = {{sampleCount, 10}};
+    helper.stscEntry_ = {{0, sampleCount, 1}};
+    helper.sampleSizes_ = {1};
+    helper.hasDefaultStszSize_ = true;
+    helper.sampleSizeCount_ = sampleCount;
+    helper.chunkOffsets_ = {100};
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SampleIndexBuildReadRace_001
+ * @tc.desc: A dense index build and readers of the same helper never observe a half-published table
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleIndexBuildReadRace_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareDenseBuildableHelper(helper, SAMPLE_INDEX_RACE_SAMPLE_COUNT);
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+
+    std::atomic<bool> buildStarted {false};
+    std::atomic<bool> buildFinished {false};
+    std::atomic<uint32_t> badResults {0};
+    std::atomic<uint64_t> reads {0};
+    RunConcurrentTasksWithWatchdog({
+        [&helper, &buildStarted, &buildFinished]() {
+            buildStarted = true;
+            (void)helper.EnsureDenseIndex();
+            buildFinished = true;
+        },
+        [&helper, &buildStarted, &buildFinished, &badResults, &reads]() {
+            RunDenseIndexReaderProbe(helper, buildStarted, buildFinished, badResults, reads,
+                SAMPLE_INDEX_RACE_SAMPLE_COUNT);
+        },
+    }, 60000, "SampleIndexBuildReadRace");
+
+    EXPECT_EQ(badResults.load(), 0U);
+    EXPECT_GT(reads.load(), 0U);
+    EXPECT_EQ(helper.sampleIndexState_, Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::DENSE);
+    EXPECT_EQ(helper.GetSampleCount(), SAMPLE_INDEX_RACE_SAMPLE_COUNT);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SampleIndexSparseDenseSwitch_001
+ * @tc.desc: A reader that started on the sparse index keeps reading a consistent duration while the
+ *           state machine switches to the dense index, and the sample count never changes
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleIndexSparseDenseSwitch_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareDenseBuildableHelper(helper, SAMPLE_INDEX_RACE_SAMPLE_COUNT);
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+
+    int64_t duration = 0;
+    ASSERT_EQ(helper.GetSampleDurationTicks(0, duration), Status::OK);
+    ASSERT_EQ(duration, 10);
+    ASSERT_EQ(helper.sampleIndexState_, Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::SPARSE);
+
+    std::atomic<bool> buildFinished {false};
+    std::atomic<uint32_t> badResults {0};
+    RunConcurrentTasksWithWatchdog({
+        [&helper, &buildFinished]() {
+            (void)helper.EnsureDenseIndex();
+            buildFinished = true;
+        },
+        [&helper, &buildFinished, &badResults]() {
+            RunSparseDenseSwitchReaderProbe(helper, buildFinished, badResults,
+                SAMPLE_INDEX_RACE_SAMPLE_COUNT);
+        },
+    }, 60000, "SampleIndexSparseDenseSwitch");
+
+    EXPECT_EQ(badResults.load(), 0U);
+    EXPECT_EQ(helper.sampleIndexState_, Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::DENSE);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SampleIndexNoDeadlock_001
+ * @tc.desc: Readers, the projection estimate and the dense build run in one pass without re-acquiring
+ *           indexMutex_ (a self-lock would trip the 30 s watchdog instead of a gate timeout)
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleIndexNoDeadlock_001, TestSize.Level1)
+{
+    constexpr uint32_t sampleCount = 1024;
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    PrepareDenseBuildableHelper(helper, sampleCount);
+    helper.cttsEntry_ = {{sampleCount, 0}};
+    ASSERT_EQ(helper.FinalizeSampleTables(), Status::OK);
+
+    RunConcurrentTasksWithWatchdog({
+        [&helper]() {
+            RunSampleIndexReaderPass(helper);
+        },
+    }, 30000, "SampleIndexNoDeadlock");
+
+    EXPECT_EQ(helper.sampleIndexState_, Plugins::MPEG4::MPEG4SampleHelper::SampleIndexState::DENSE);
+}
+
 /**
  * @tc.name: Mpeg4DemuxerPlugin_SampleIndexZeroDurationOverride_001
  * @tc.desc: Verify zero-duration samples remain valid after dense sample index construction
@@ -12268,6 +12977,9 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SttsSingleHugeCountRejec
  */
 HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleDescriptionPositionsBounded_001, TestSize.Level1)
 {
+    // The position table really is built up to MAX_TIMING_TABLE_SAMPLE_COUNT (4,194,304) before the ceiling
+    // rejects it, so this case peaks at about 4M x 16 B = 64 MiB per helper; it asserts that the failure
+    // releases that capacity instead of leaving it resident for the lifetime of the track.
     constexpr uint32_t longSampleCount = 5 * 1024 * 1024 + 1024;
     Plugins::MPEG4::MPEG4SampleHelper helper;
     helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
@@ -12280,6 +12992,22 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleDescriptionPositio
     helper.chunkOffsets_ = {100, 50};
     EXPECT_EQ(helper.FinalizeSampleTables(), Status::OK);
     EXPECT_TRUE(helper.sampleDescriptionPositions_.empty());
+    EXPECT_EQ(helper.sampleDescriptionPositions_.capacity(), 0U);
+
+    // A second track (its own helper) must fail the same way without accumulating on top of the first one.
+    Plugins::MPEG4::MPEG4SampleHelper secondHelper;
+    secondHelper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    secondHelper.mimeType_ = Plugins::MimeType::VIDEO_AVC;
+    secondHelper.sttsEntry_ = {{longSampleCount, 10}};
+    secondHelper.stscEntry_ = {{0, longSampleCount, 1}, {1, 1, 2}};
+    secondHelper.sampleSizes_ = {1};
+    secondHelper.hasDefaultStszSize_ = true;
+    secondHelper.sampleSizeCount_ = longSampleCount;
+    secondHelper.chunkOffsets_ = {100, 50};
+    EXPECT_EQ(secondHelper.FinalizeSampleTables(), Status::OK);
+    EXPECT_TRUE(secondHelper.sampleDescriptionPositions_.empty());
+    EXPECT_EQ(secondHelper.sampleDescriptionPositions_.capacity(), 0U);
+    EXPECT_EQ(helper.sampleDescriptionPositions_.capacity(), 0U);
 }
 
 /**

@@ -2278,27 +2278,36 @@ void MPEG4DemuxerPlugin::Dump(const DumpParam &dumpParam)
 
 void MPEG4DemuxerPlugin::ReleaseReferenceParserState()
 {
-    std::lock_guard<std::mutex> lock(refPrepareMutex_);
-    referenceParser_ = nullptr;
-    isInit_ = false;
-    refPrepareAttempted_ = false;
-    refPrepareStatus_ = Status::OK;
-    std::vector<uint32_t>().swap(refPtsOrder_);
-    refPtsOrderReady_ = false;
-    refParserTrackIdx_ = -1;
-    trackOfRefParser_.reset();
-    std::vector<uint32_t>().swap(syncSamplesIndex_);
-    refParserStartTime_ = -1;
-    refParserPendingSeekMsTime_ = -1;
-    refParserCurGopId_ = 0;
-    refParserIsForward_ = true;
-    refParserTerminalError_.store(false, std::memory_order_release);
-    std::list<uint32_t>().swap(processingSyncSamplesIndex_);
-    mimeTypeOfVideoStream_ = MimeType::INVALID_TYPE;
-    startPts_ = 0;
-    updatePosIsForward_ = true;
-    isSdtpExist_ = false;
-    refParserState_.store(true, std::memory_order_release);
+    // Detach the state under the lock and destroy the old objects after unlocking: the parser and the
+    // containers own external destructors (the .so loader) and must not run inside the critical section.
+    std::shared_ptr<ReferenceParserManager> oldParser;
+    std::shared_ptr<MPEG4AtomParser::Track> oldTrack;
+    std::vector<uint32_t> oldPtsOrder;
+    std::vector<uint32_t> oldSyncSamples;
+    std::list<uint32_t> oldProcessingSyncSamples;
+    {
+        std::unique_lock<std::shared_mutex> lock(refStateMutex_);
+        oldParser = std::move(referenceParser_);
+        oldTrack = std::move(trackOfRefParser_);
+        oldPtsOrder = std::move(refPtsOrder_);
+        oldSyncSamples = std::move(syncSamplesIndex_);
+        oldProcessingSyncSamples = std::move(processingSyncSamplesIndex_);
+        isInit_ = false;
+        refPrepareAttempted_ = false;
+        refPrepareStatus_ = Status::OK;
+        refPtsOrderReady_ = false;
+        refParserTrackIdx_ = -1;
+        refParserStartTime_ = -1;
+        refParserPendingSeekMsTime_ = -1;
+        refParserCurGopId_ = 0;
+        refParserIsForward_ = true;
+        refParserTerminalError_.store(false, std::memory_order_release);
+        mimeTypeOfVideoStream_ = MimeType::INVALID_TYPE;
+        startPts_ = 0;
+        updatePosIsForward_ = true;
+        isSdtpExist_ = false;
+        refParserState_.store(true, std::memory_order_release);
+    }
 }
 
 void MPEG4DemuxerPlugin::ResetParam()

@@ -170,6 +170,11 @@ bool MPEG4SampleHelper::UseSparseIndex() const
 
 size_t MPEG4SampleHelper::GetSampleCount() const
 {
+    return GetSampleCountLocked();
+}
+
+size_t MPEG4SampleHelper::GetSampleCountLocked() const
+{
     return UseSparseIndex() ? sampleTableSummary_.logicalSampleCount : sampleIndexEntry_.size();
 }
 
@@ -185,58 +190,67 @@ bool MPEG4SampleHelper::IsSampleIndexEmpty() const
 
 Status MPEG4SampleHelper::GetSamplePts(uint32_t sampleIndex, int64_t& pts) const
 {
-    if (UseSparseIndex()) {
-        SampleIndexView view;
-        Status ret = GetSparseSampleIndexView(sampleIndex, view);
-        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
-        pts = view.pts;
-        return Status::OK;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
+        return sampleIndexEntry_[sampleIndex].GetPts(pts) ? Status::OK : Status::ERROR_INVALID_DATA;
     }
-    FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
-    return sampleIndexEntry_[sampleIndex].GetPts(pts) ? Status::OK : Status::ERROR_INVALID_DATA;
+    // The sparse path takes indexMutex_ itself, so it must be reached without holding it.
+    lock.unlock();
+    SampleIndexView view;
+    Status ret = GetSparseSampleIndexView(sampleIndex, view);
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
+    pts = view.pts;
+    return Status::OK;
 }
 
 Status MPEG4SampleHelper::GetSampleDts(uint32_t sampleIndex, int64_t& dts) const
 {
-    if (UseSparseIndex()) {
-        SampleIndexView view;
-        Status ret = GetSparseSampleIndexView(sampleIndex, view);
-        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
-        dts = view.dts;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
+        dts = sampleIndexEntry_[sampleIndex].dts;
         return Status::OK;
     }
-    FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
-    dts = sampleIndexEntry_[sampleIndex].dts;
+    lock.unlock();
+    SampleIndexView view;
+    Status ret = GetSparseSampleIndexView(sampleIndex, view);
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
+    dts = view.dts;
     return Status::OK;
 }
 
 Status MPEG4SampleHelper::GetSampleSize(uint32_t sampleIndex, int32_t& size) const
 {
-    if (UseSparseIndex()) {
-        SampleIndexView view;
-        Status ret = GetSparseSampleIndexView(sampleIndex, view);
-        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
-        size = view.size;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
+        size = sampleIndexEntry_[sampleIndex].GetSize();
         return Status::OK;
     }
-    FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
-    size = sampleIndexEntry_[sampleIndex].GetSize();
+    lock.unlock();
+    SampleIndexView view;
+    Status ret = GetSparseSampleIndexView(sampleIndex, view);
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
+    size = view.size;
     return Status::OK;
 }
 
 Status MPEG4SampleHelper::GetSampleRange(uint32_t sampleIndex, int64_t& pos, int32_t& size) const
 {
-    if (UseSparseIndex()) {
-        SampleIndexView view;
-        Status ret = GetSparseSampleIndexView(sampleIndex, view);
-        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
-        pos = view.pos;
-        size = view.size;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
+        pos = sampleIndexEntry_[sampleIndex].pos;
+        size = sampleIndexEntry_[sampleIndex].GetSize();
         return Status::OK;
     }
-    FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
-    pos = sampleIndexEntry_[sampleIndex].pos;
-    size = sampleIndexEntry_[sampleIndex].GetSize();
+    lock.unlock();
+    SampleIndexView view;
+    Status ret = GetSparseSampleIndexView(sampleIndex, view);
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
+    pos = view.pos;
+    size = view.size;
     return Status::OK;
 }
 
@@ -293,42 +307,51 @@ uint32_t MPEG4SampleHelper::FindSampleDescriptionIndexByPosition(int64_t positio
 
 Status MPEG4SampleHelper::GetSampleIndexView(uint32_t sampleIndex, SampleIndexView& view) const
 {
-    if (UseSparseIndex()) {
-        return GetSparseSampleIndexView(sampleIndex, view);
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
+        const auto& entry = sampleIndexEntry_[sampleIndex];
+        view.pos = entry.pos;
+        view.dts = entry.dts;
+        view.size = entry.GetSize();
+        FALSE_RETURN_V_NOLOG(entry.GetPts(view.pts), Status::ERROR_INVALID_DATA);
+        // Static leaves only: the public overloads take indexMutex_ and would self-deadlock here.
+        FALSE_RETURN_V_NOLOG(GetSampleDurationTicks(sampleIndexEntry_, durationOverrides_, sampleIndex,
+            view.duration) == Status::OK, Status::ERROR_INVALID_DATA);
+        view.flag = IsSyncSample(stssEntry_, allSamplesSync_, sampleIndex) ?
+            Sample::SampleFlag::SYNC_FRAME : Sample::SampleFlag::NONE;
+        if (entry.IsDiscard()) {
+            view.flag |= Sample::SampleFlag::DISCARD;
+        }
+        return Status::OK;
     }
-    FALSE_RETURN_V_NOLOG(sampleIndex < sampleIndexEntry_.size(), Status::ERROR_INVALID_PARAMETER);
-    const auto& entry = sampleIndexEntry_[sampleIndex];
-    view.pos = entry.pos;
-    view.dts = entry.dts;
-    view.size = entry.GetSize();
-    FALSE_RETURN_V_NOLOG(entry.GetPts(view.pts), Status::ERROR_INVALID_DATA);
-    FALSE_RETURN_V_NOLOG(GetSampleDurationTicks(sampleIndex, view.duration) == Status::OK,
-        Status::ERROR_INVALID_DATA);
-    view.flag = IsSyncSample(sampleIndex) ? Sample::SampleFlag::SYNC_FRAME : Sample::SampleFlag::NONE;
-    if (entry.IsDiscard()) {
-        view.flag |= Sample::SampleFlag::DISCARD;
-    }
-    return Status::OK;
+    lock.unlock();
+    return GetSparseSampleIndexView(sampleIndex, view);
 }
 
 bool MPEG4SampleHelper::IsDiscardSample(uint32_t sampleIndex) const
 {
-    if (UseSparseIndex()) {
-        SampleIndexView view;
-        return GetSampleIndexView(sampleIndex, view) == Status::OK &&
-            (view.flag & Sample::SampleFlag::DISCARD) != 0;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        return sampleIndex < sampleIndexEntry_.size() && sampleIndexEntry_[sampleIndex].IsDiscard();
     }
-    return sampleIndex < sampleIndexEntry_.size() && sampleIndexEntry_[sampleIndex].IsDiscard();
+    lock.unlock();
+    SampleIndexView view;
+    return GetSampleIndexView(sampleIndex, view) == Status::OK &&
+        (view.flag & Sample::SampleFlag::DISCARD) != 0;
 }
 
 bool MPEG4SampleHelper::IsSyncSample(uint32_t sampleIndex) const
 {
-    if (UseSparseIndex()) {
-        SampleIndexView view;
-        return GetSampleIndexView(sampleIndex, view) == Status::OK &&
-            (view.flag & Sample::SampleFlag::SYNC_FRAME) != 0;
+    std::unique_lock<std::mutex> lock(indexMutex_);
+    if (!UseSparseIndex()) {
+        return sampleIndex < sampleIndexEntry_.size() &&
+            IsSyncSample(stssEntry_, allSamplesSync_, sampleIndex);
     }
-    return sampleIndex < sampleIndexEntry_.size() && IsSyncSample(stssEntry_, allSamplesSync_, sampleIndex);
+    lock.unlock();
+    SampleIndexView view;
+    return GetSampleIndexView(sampleIndex, view) == Status::OK &&
+        (view.flag & Sample::SampleFlag::SYNC_FRAME) != 0;
 }
 
 Status MPEG4SampleHelper::FindSampleIndexByPosition(int64_t position, uint32_t& sampleIndex) const
@@ -484,7 +507,8 @@ uint32_t MPEG4SampleHelper::EstimateSparseProjectedVideoDelay() const
     ptsBuffer.fill(INT64_MIN);
     uint32_t bufferStart = 0;
     uint32_t videoDelay = 0;
-    uint32_t sampleCount = GetSampleCount();
+    // This function holds indexMutex_, so it must read the count through the locking-free leaf.
+    uint32_t sampleCount = static_cast<uint32_t>(GetSampleCountLocked());
     for (uint32_t index = 0; index < sampleCount; ++index) {
         uint32_t rawIndex = static_cast<uint32_t>(cursor.processedRawSamples);
         SampleIndexView view;
@@ -1274,7 +1298,9 @@ void MPEG4SampleHelper::BuildSampleDescriptionPositions()
             ++stscIndex;
         }
         if (stscIndex >= stscEntry_.size()) {
-            sampleDescriptionPositions_.clear();
+            // Failure returns give the capacity back: the helper outlives moov parsing and every trak
+            // builds its own table, so a retained 64 MiB table per track would accumulate to OOM.
+            std::vector<SampleDescriptionPosition>().swap(sampleDescriptionPositions_);
             return;
         }
         const auto& entry = stscEntry_[stscIndex];
@@ -1282,19 +1308,19 @@ void MPEG4SampleHelper::BuildSampleDescriptionPositions()
         for (uint32_t sampleInChunk = 0; sampleInChunk < entry.count; ++sampleInChunk) {
             size_t sizeIndex = hasDefaultStszSize_ ? 0 : static_cast<size_t>(sampleIndex);
             if (sizeIndex >= sampleSizes_.size() || sampleSizes_[sizeIndex] < 0) {
-                sampleDescriptionPositions_.clear();
+                std::vector<SampleDescriptionPosition>().swap(sampleDescriptionPositions_);
                 return;
             }
             // One position entry is stored per sample; keep the vector bounded to the pre-existing
             // sample-table envelope (4M) so a long stream cannot allocate gigabytes here.
             if (sampleDescriptionPositions_.size() >= MAX_TIMING_TABLE_SAMPLE_COUNT) {
-                sampleDescriptionPositions_.clear();
+                std::vector<SampleDescriptionPosition>().swap(sampleDescriptionPositions_);
                 return;
             }
             sampleDescriptionPositions_.push_back({samplePosition, entry.id});
             if (__builtin_add_overflow(samplePosition, static_cast<int64_t>(sampleSizes_[sizeIndex]),
                 &samplePosition)) {
-                sampleDescriptionPositions_.clear();
+                std::vector<SampleDescriptionPosition>().swap(sampleDescriptionPositions_);
                 return;
             }
             ++sampleIndex;
