@@ -45,7 +45,7 @@ namespace MediaAVCodec {
 namespace {
 /* ------------------------------- fuzz limits ------------------------------- */
 
-constexpr int32_t RECLAIM_WAIT_TIMEOUT_MS = 500;
+constexpr int32_t RECLAIM_WAIT_MAX_POLLS = 500;
 constexpr int32_t RECLAIM_WAIT_SLICE_US = 1000;
 constexpr int32_t MAX_OP_COUNT = 12;
 constexpr int32_t MAX_THREAD_COUNT = 4;
@@ -289,13 +289,14 @@ OH_AVFormat *ConsumeFormat(FuzzedDataProvider &fdp)
     return format;
 }
 
-void WaitForCallback(const std::shared_ptr<std::atomic<int32_t>> &counter, int32_t expectAtLeast)
+void WaitForCallback(FuzzedDataProvider &fdp, const std::shared_ptr<std::atomic<int32_t>> &counter,
+                     int32_t expectAtLeast)
 {
     if (counter == nullptr) {
         return;
     }
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(RECLAIM_WAIT_TIMEOUT_MS);
-    while (counter->load() < expectAtLeast && std::chrono::steady_clock::now() < deadline) {
+    auto maxPolls = fdp.ConsumeIntegralInRange<int32_t>(0, RECLAIM_WAIT_MAX_POLLS);
+    for (int32_t i = 0; i < maxPolls && counter->load() < expectAtLeast; ++i) {
         std::this_thread::sleep_for(std::chrono::microseconds(RECLAIM_WAIT_SLICE_US));
     }
 }
@@ -480,7 +481,7 @@ void RunInnerReclaimScenario(FuzzedDataProvider &fdp)
 
     ExerciseNormalInterfaces(*decoder);
     decoder->OnReclaim();
-    WaitForCallback(counter, 1);
+    WaitForCallback(fdp, counter, 1);
     CheckReclaimedInterfaces(*decoder);
     RunReclaimNotifications(*decoder, fdp);
     (void)decoder->Release();
@@ -720,11 +721,11 @@ void RunInnerReclaimWithoutOwner(FuzzedDataProvider &fdp)
     if (ret == AVCS_ERR_OK) {
         ExerciseNormalInterfaces(decoder);
         decoder.OnReclaim();
-        WaitForCallback(counter, 1);
+        WaitForCallback(fdp, counter, 1);
         CheckReclaimedInterfaces(decoder);
     } else {
         decoder.OnReclaim();
-        WaitForCallback(counter, 1);
+        WaitForCallback(fdp, counter, 1);
     }
     (void)decoder.Release();
 }
