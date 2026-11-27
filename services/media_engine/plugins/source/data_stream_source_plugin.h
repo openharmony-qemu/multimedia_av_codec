@@ -35,7 +35,7 @@ public:
     Status Read(std::shared_ptr<Plugins::Buffer>& buffer, uint64_t offset, size_t expectedLen) override;
     Status GetSize(uint64_t& size) override;
     Plugins::Seekable GetSeekable() override;
-    Status SeekTo(uint64_t offset) override;
+    Status SeekTo(uint64_t offset, bool isManualSeek = false) override;
     Status Pause() override;
     Status Resume() override;
     Status Reset() override;

@@ -47,7 +47,7 @@ public:
     Seekable GetSeekable() override;
     Status SetMediaDuration(int64_t mediaDuration) override;
     std::vector<SeekRange> GetSeekableRanges() const override;
-    Status SeekTo(uint64_t offset) override;
+    Status SeekTo(uint64_t offset, bool isManualSeek = false) override;
     Status Reset() override;
     Status Stop() override;
     void SetDemuxerState(int32_t streamId) override;

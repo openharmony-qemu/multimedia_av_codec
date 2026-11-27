@@ -743,6 +743,15 @@ void DownloadMonitor::InjectDownloader(std::shared_ptr<Downloader> downloader)
     }
 }
 
+void DownloadMonitor::InheritHeaderInfo(const HeaderInfoSnapshot& snapshot)
+{
+    // Pass-through to the inner MediaDownloader; without this the base-class default would
+    // silently drop the inherited header snapshot before HttpMediaDownloader could pre-seed it.
+    if (downloader_ != nullptr) {
+        downloader_->InheritHeaderInfo(snapshot);
+    }
+}
+
 bool DownloadMonitor::IsHlsEnd(int32_t streamId)
 {
     FALSE_RETURN_V_MSG_E(downloader_ != nullptr, false, "downloader_ is nullptr");

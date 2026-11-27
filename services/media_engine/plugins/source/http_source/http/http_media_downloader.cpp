@@ -225,14 +225,9 @@ void HttpMediaDownloader::SetDefaultStreamId(int32_t &videoStreamId, int32_t &au
     }
 }
 
-bool HttpMediaDownloader::Open(const std::string& url, const std::map<std::string, std::string>& httpHeader)
+std::shared_ptr<DownloadRequest> HttpMediaDownloader::CreateMediaDataRequest(const std::string& url,
+    const std::map<std::string, std::string>& httpHeader)
 {
-    MEDIA_LOG_I("HTTP Open download in");
-    url_ = url;
-    httpHeader_ = httpHeader;
-    dualBuffer_->SetUrlAndHeader(url_, httpHeader_);
-    isDownloadFinish_.store(false);
-    openTime_.store(steadyClock_.ElapsedMilliseconds());
     auto weakDownloader = weak_from_this();
     auto saveData = [weakDownloader] (uint8_t*&& data, uint32_t&& len, bool&& notBlock) -> uint32_t {
         auto shareDownloader = weakDownloader.lock();
@@ -240,7 +235,6 @@ bool HttpMediaDownloader::Open(const std::string& url, const std::map<std::strin
         return shareDownloader->SaveData(std::forward<decltype(data)>(data), std::forward<decltype(len)>(len),
             std::forward<decltype(notBlock)>(notBlock));
     };
-    FALSE_RETURN_V(statusCallback_ != nullptr, false);
     auto downloadDoneCallback = [weakDownloader] (const std::string &url, const std::string& location) {
         auto shareDownloader = weakDownloader.lock();
         FALSE_RETURN_MSG(shareDownloader != nullptr, "downloadDoneCb, Http Media Downloader already destructed.");
@@ -254,17 +248,41 @@ bool HttpMediaDownloader::Open(const std::string& url, const std::map<std::strin
     downloadRequest->SetDownloadDoneCb(downloadDoneCallback);
     downloadRequest->SetRequestType(RequestType::HTTP_MEDIA_DATA);
     downloadRequest->SetIsFlv(isFlvContent_);
+    return downloadRequest;
+}
+
+bool HttpMediaDownloader::Open(const std::string& url, const std::map<std::string, std::string>& httpHeader)
+{
+    MEDIA_LOG_I("HTTP Open download in");
+    url_ = url;
+    httpHeader_ = httpHeader;
+    dualBuffer_->SetUrlAndHeader(url_, httpHeader_);
+    isDownloadFinish_.store(false);
+    openTime_.store(steadyClock_.ElapsedMilliseconds());
+    FALSE_RETURN_V(statusCallback_ != nullptr, false);
+    auto downloadRequest = CreateMediaDataRequest(url, httpHeader);
+    if (hasInheritedHeader_)
+    {
+        // Stash the probe session's header snapshot on the formal request. It is applied only
+        // when body data proves this session is headerless (legacy MediaSourceLoader demo:
+        // RespondData without RespondHeader); a session that receives its own header keeps the
+        // stash dormant, so real headers are never blocked or distorted.
+        downloadRequest->PreSeedHeaderInfo(inheritedHeaderSnapshot_);
+    }
     auto downloader = GetDownloader();
-    if (downloader) {
+    if (downloader)
+    {
         downloader->Download(downloadRequest, -1); // -1
     }
     SetDownloadRequest(downloadRequest);
-    if (isRingBuffer_) {
+    if (isRingBuffer_)
+    {
         ringBuffer_->SetMediaOffset(0);
     }
 
     writeBitrateCaculator_->StartClock();
-    if (downloader) {
+    if (downloader)
+    {
         downloader->Start();
     }
     return true;
@@ -2468,6 +2486,17 @@ std::shared_ptr<Downloader> HttpMediaDownloader::GetDownloader() const
 {
     std::shared_lock<std::shared_mutex> lock(downloaderMutex_);
     return downloader_;
+}
+
+void HttpMediaDownloader::InheritHeaderInfo(const HeaderInfoSnapshot& snapshot)
+{
+    if (hasInheritedHeader_ || snapshot.fileContentLen <= 0) {
+        return;
+    }
+    inheritedHeaderSnapshot_ = snapshot;
+    hasInheritedHeader_ = true;
+    MEDIA_LOG_I("media=%{public}" PRIu64 " event=header_snapshot_inherited fileContentLen=" PUBLIC_LOG_D64,
+        avcodecUniqueId_, snapshot.fileContentLen);
 }
 
 void HttpMediaDownloader::SetDownloadRequest(std::shared_ptr<DownloadRequest> downloadRequest)

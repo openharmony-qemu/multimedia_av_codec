@@ -67,6 +67,12 @@ public:
     // After this call SnifferCoordinator no longer holds the Downloader; Finalize/destruction
     // will skip ForceClose. Returns nullptr if already taken or never created.
     std::shared_ptr<Downloader> TakeDownloader();
+    // Take a value snapshot of the probe Downloader's parsed response header. Valid after a
+    // successful classification (WaitResult returned true), independent of TakeDownloader.
+    // Returns a zero snapshot when no request was ever started. Used for header inheritance:
+    // legacy MediaSourceLoader loaders respond headers only on the first loading request,
+    // which the probe consumes; the formal session inherits this snapshot as a fallback.
+    HeaderInfoSnapshot TakeHeaderInfo();
     void Stop();
     ProbeFailure GetFailure() const;
     uint64_t GetRouteId() const { return routeId_; }
@@ -149,6 +155,11 @@ private:
     bool finalized_ {false};
     int32_t lastError_ {0};
     int32_t lastServerError_ {0};
+    // Cached header snapshot taken in Finalize before sniffer_ is reset. App-loader backends
+    // (keepForHandover=false) destroy sniffer_ during Finalize, which runs before the plugin
+    // calls TakeHeaderInfo; without this cache the snapshot would be permanently zero for
+    // exactly the backend that needs header inheritance. Guarded by readyMutex_.
+    HeaderInfoSnapshot lastHeaderSnapshot_ {};
     mutable std::mutex readyMutex_;
     std::condition_variable readyCv_;
     std::mutex finalizeMutex_;

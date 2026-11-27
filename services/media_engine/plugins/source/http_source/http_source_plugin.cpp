@@ -553,6 +553,12 @@ std::shared_ptr<SniffResult> HttpSourcePlugin::ProbeSource(int32_t appUid)
         sniffer->CancelCurrentRequest();
         pendingSnifferDownloader_ = sniffer->TakeDownloader();
     }
+    if (ok && !localManifest) {
+        // Header snapshot is taken for both backends: app-loader loaders only respond headers on
+        // the first loading request (consumed by the probe), so the formal session may carry no
+        // headers and needs this fallback (see InheritHeaderInfo).
+        pendingSnifferHeaderSnapshot_ = sniffer->TakeHeaderInfo();
+    }
     SetActiveSniffer(nullptr);
     // Finalize released the probe's prefix storage; on success the Downloader transport itself
     // was kept alive (Finalize skips ForceClose) and taken above for session reuse.
@@ -564,6 +570,7 @@ std::shared_ptr<SniffResult> HttpSourcePlugin::ProbeSource(int32_t appUid)
         LogRoute("probe_vetoed", !ok ? "probe_unsuccessful" : "closed_or_interrupted", "probe");
         // Release the taken sniffer Downloader promptly; its session will not be reused.
         pendingSnifferDownloader_.reset();
+        pendingSnifferHeaderSnapshot_ = {};
         return nullptr;
     }
     return result;
@@ -614,6 +621,13 @@ void HttpSourcePlugin::SetDownloaderBySource(std::shared_ptr<MediaSource> source
     if (pendingSnifferDownloader_ != nullptr) {
         downloader->InjectDownloader(pendingSnifferDownloader_);
         pendingSnifferDownloader_.reset();
+    }
+    // Inherit the probe session's parsed header as a missing-field fallback for the formal
+    // session (headerless app-loader sessions derive isChunked=true from contentLen=0 and
+    // hit a premature EOS). Must happen before Open().
+    if (pendingSnifferHeaderSnapshot_.fileContentLen > 0) {
+        downloader->InheritHeaderInfo(pendingSnifferHeaderSnapshot_);
+        pendingSnifferHeaderSnapshot_ = {};
     }
     protocolType_.store(result->type);
     if (!SetDownloader(downloader)) {
@@ -839,6 +853,9 @@ void HttpSourcePlugin::CloseUri(bool isAsync)
     if (!isAsync) {
         SetDownloader(nullptr);
     }
+    // Drop any pending sniffer handover state; this source will not reach SetDownloaderBySource.
+    pendingSnifferDownloader_.reset();
+    pendingSnifferHeaderSnapshot_ = {};
     uri_.clear();
     protocolType_.store(StreamProtocolType::HTTP);
 }

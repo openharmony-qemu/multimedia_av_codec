@@ -526,6 +526,16 @@ void SnifferCoordinator::Finalize()
     auto started = Clock::now();
     LogEvent("cleanup_begin");
     if (sniffer_ != nullptr) {
+        // Cache the parsed header before any close/reset below: TakeHeaderInfo is called by the
+        // plugin only after WaitResult (i.e. after this Finalize). For app-loader backends
+        // sniffer_ is reset here, so the cached snapshot is the only remaining source.
+        {
+            std::lock_guard<std::mutex> lock(readyMutex_);
+            lastHeaderSnapshot_ = sniffer_->GetHeaderInfoSnapshot();
+            MEDIA_LOG_I("route=%{public}" PRIu64 " event=header_snapshot_cached fileContentLen=%{public}" PRId64
+                " contentLen=%{public}" PRId64, routeId_, static_cast<int64_t>(lastHeaderSnapshot_.fileContentLen),
+                static_cast<int64_t>(lastHeaderSnapshot_.contentLen));
+        }
         // Keep the Downloader (and its live RCP session) when classification succeeded without
         // interruption; TakeDownloader hands it over to a media downloader. Every other path
         // force-closes as before. Handover applies to the network backend only: an app loader's
@@ -601,6 +611,14 @@ std::shared_ptr<Downloader> SnifferCoordinator::TakeDownloader()
 {
     std::lock_guard<std::mutex> lock(readyMutex_);
     return std::move(sniffer_); // Transfer ownership; Finalize sees nullptr and skips ForceClose.
+}
+
+HeaderInfoSnapshot SnifferCoordinator::TakeHeaderInfo()
+{
+    std::lock_guard<std::mutex> lock(readyMutex_);
+    // sniffer_ is null after Finalize reset it (app-loader backend); fall back to the snapshot
+    // cached in Finalize before the reset.
+    return sniffer_ != nullptr ? sniffer_->GetHeaderInfoSnapshot() : lastHeaderSnapshot_;
 }
 
 void SnifferCoordinator::Stop()

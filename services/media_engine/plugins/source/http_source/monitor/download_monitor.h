@@ -119,6 +119,9 @@ public:
     std::string GetMaskUrlByReadIndex(int32_t streamId) override;
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) override;
     void InjectDownloader(std::shared_ptr<Downloader> downloader) override;
+    // Forward header inheritance to the wrapped downloader (e.g. HttpMediaDownloader); the
+    // base-class default would silently drop the snapshot.
+    void InheritHeaderInfo(const HeaderInfoSnapshot& snapshot) override;
 
 private:
     int64_t HttpMonitorLoop();

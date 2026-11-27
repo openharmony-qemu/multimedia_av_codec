@@ -128,9 +128,15 @@ public:
     Status GetStreamInfo(std::vector<StreamInfo>& streams, bool isUpdate = false) override;
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) override;
     void InjectDownloader(std::shared_ptr<Downloader> downloader) override;
+    void InheritHeaderInfo(const HeaderInfoSnapshot& snapshot) override;
 
 private:
     uint32_t SaveData(uint8_t* data, uint32_t len, bool notBlock);
+    // Build the formal HTTP_MEDIA_DATA download request: weak-ref guarded callbacks (saveData /
+    // statusCallback / downloadDone), RequestInfo assembly and per-request attributes. Pure factory:
+    // does not enqueue or start anything, callers keep the download orchestration in Open.
+    std::shared_ptr<DownloadRequest> CreateMediaDataRequest(const std::string& url,
+        const std::map<std::string, std::string>& httpHeader);
     bool EnsureCacheBufferInited();
     uint32_t SaveCacheBufferData(uint8_t* data, uint32_t len, bool notBlock);
     bool WaitForCacheBufferWritable();
@@ -200,6 +206,8 @@ private:
     std::shared_ptr<CacheMediaChunkBufferImpl> cacheMediaBuffer_;
     std::shared_ptr<Downloader> downloader_;
     std::shared_ptr<Downloader> selfDownloader_; // saved during InjectDownloader for fallback
+    HeaderInfoSnapshot inheritedHeaderSnapshot_ {}; // probe session's parsed header, headerless-session fallback
+    bool hasInheritedHeader_ {false}; // valid when inheritedHeaderSnapshot_ carries a usable file length
     std::shared_ptr<DownloadRequest> downloadRequest_;
     Mutex mutex_;
     mutable std::shared_mutex downloaderMutex_;

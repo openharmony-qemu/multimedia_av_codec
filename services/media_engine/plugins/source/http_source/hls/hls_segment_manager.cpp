@@ -951,7 +951,7 @@ bool HlsSegmentManager::IsCurrentTsFinished()
 
 bool HlsSegmentManager::CheckCanReadOneSeconds(uint64_t wantReadLength)
 {
-    MEDIA_LOG_I("HLS CheckCanReadOneSeconds in, type: %{public}d", type_);
+    MEDIA_LOG_D("HLS CheckCanReadOneSeconds in, type: %{public}d", type_);
     uint64_t len = isFirstFrameArrived_ ? 1 : wantReadLength;
     std::unique_lock<std::mutex> lock(canReadMutex_);
     canReadCond_.wait_for(lock, std::chrono::milliseconds(ONE_SECONDS), [this, len]() {

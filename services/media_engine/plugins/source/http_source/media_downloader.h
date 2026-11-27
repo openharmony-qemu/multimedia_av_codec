@@ -260,6 +260,12 @@ public:
     // Inject an externally established Downloader (with a live RCP session) to reuse the probe
     // connection. Must be called before Open(). Passing nullptr falls back to self-built downloader.
     virtual void InjectDownloader(std::shared_ptr<Downloader> downloader) { (void)downloader; }
+
+    // Inherit a value snapshot of the probe session's parsed response header. Applied at the
+    // next Open() as a missing-field fallback for sessions that carry no headers (legacy
+    // MediaSourceLoader loaders only respond headers on the first loading request, which the
+    // probe consumes). Real response headers, when they arrive, still take precedence.
+    virtual void InheritHeaderInfo(const HeaderInfoSnapshot& snapshot) { (void)snapshot; }
 };
 }
 }

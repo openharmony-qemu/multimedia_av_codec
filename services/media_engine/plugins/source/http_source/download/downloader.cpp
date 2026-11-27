@@ -184,6 +184,64 @@ void DownloadRequest::SaveHeader(const HeaderInfo* header)
     isHeaderUpdated_ = true;
 }
 
+HeaderInfoSnapshot DownloadRequest::GetHeaderInfoSnapshot() const
+{
+    HeaderInfoSnapshot snapshot;
+    NZERO_LOG(memcpy_s(snapshot.contentType, sizeof(snapshot.contentType),
+        headerInfo_.contentType, sizeof(headerInfo_.contentType)));
+    snapshot.fileContentLen = headerInfo_.fileContentLen;
+    snapshot.contentLen = headerInfo_.contentLen;
+    snapshot.isServerAcceptRange = headerInfo_.isServerAcceptRange;
+    return snapshot;
+}
+
+void DownloadRequest::PreSeedHeaderInfo(const HeaderInfoSnapshot& inherited)
+{
+    // Stash only: headerInfo_ is intentionally untouched here. The sniffer snapshot is applied
+    // exclusively by ApplyInheritedHeaderIfHeaderless when body data proves this session is
+    // headerless, so inherited values can never block a real header (HandleContentRange /
+    // HandleFileContentLen only write fileContentLen when it is 0) nor leak into sessions that
+    // received their own header.
+    inheritedHeaderSnapshot_ = inherited;
+    hasInheritedHeader_ = true;
+    MEDIA_LOG_I("request=%{public}s event=inherit_header_stashed inheritedFileContentLen=" PUBLIC_LOG_D64
+        " inheritedContentLen=" PUBLIC_LOG_D64 " inheritedAcceptRange=%{public}d", url_.c_str(),
+        inherited.fileContentLen, inherited.contentLen, static_cast<int>(inherited.isServerAcceptRange));
+}
+
+bool DownloadRequest::ApplyInheritedHeaderIfHeaderless()
+{
+    if (isHeaderUpdated_ || rxHeaderSeen_ || !hasInheritedHeader_) {
+        return false;
+    }
+    bool seeded = false;
+    if (headerInfo_.fileContentLen == 0 && inheritedHeaderSnapshot_.fileContentLen > 0) {
+        headerInfo_.fileContentLen = inheritedHeaderSnapshot_.fileContentLen;
+        seeded = true;
+    }
+    if (headerInfo_.contentLen == 0 && inheritedHeaderSnapshot_.contentLen > 0) {
+        headerInfo_.contentLen = inheritedHeaderSnapshot_.contentLen;
+        seeded = true;
+    }
+    if (headerInfo_.contentType[0] == '\0' && inheritedHeaderSnapshot_.contentType[0] != '\0') {
+        NZERO_LOG(memcpy_s(headerInfo_.contentType, sizeof(headerInfo_.contentType),
+            inheritedHeaderSnapshot_.contentType, sizeof(inheritedHeaderSnapshot_.contentType)));
+        seeded = true;
+    }
+    if (!headerInfo_.isServerAcceptRange && inheritedHeaderSnapshot_.isServerAcceptRange) {
+        // The probe session observed "accept-ranges: bytes"; without this flag the formal session
+        // skips range re-download on backward seek (SeekCacheBuffer/CheckDownloadPos gates) and the
+        // demuxer reads a stale EOF window as EOS.
+        headerInfo_.isServerAcceptRange = true;
+        seeded = true;
+    }
+    MEDIA_LOG_I("request=%{public}s event=inherit_header_applied headerless=%{public}d seeded=%{public}d "
+        "inheritedFileContentLen=" PUBLIC_LOG_D64 " inheritedAcceptRange=%{public}d", url_.c_str(), 1,
+        static_cast<int>(seeded), inheritedHeaderSnapshot_.fileContentLen,
+        static_cast<int>(inheritedHeaderSnapshot_.isServerAcceptRange));
+    return seeded;
+}
+
 void DownloadRequest::ResetHeaderState()
 {
     headerInfo_.fileContentLen = 0;
@@ -1019,6 +1077,10 @@ void Downloader::HandleRetOK()
         currentRequest_->retryTimes_.store(0);
     }
     if (currentRequest_->headerInfo_.isChunked && requestQue_->Empty()) {
+        MEDIA_LOG_I("chunked request done, set eos. url: " PUBLIC_LOG_S ", startPos_ " PUBLIC_LOG_D64
+            ", recv " PUBLIC_LOG_D64 ", contentLen " PUBLIC_LOG_D64, currentRequest_->url_.c_str(),
+            currentRequest_->startPos_, currentRequest_->realRecvContentLen_,
+            currentRequest_->headerInfo_.contentLen);
         currentRequest_->isEos_.store(true);
         PauseLoop(true);
         return;
@@ -1052,6 +1114,14 @@ void Downloader::UpdateHeaderInfo(Downloader* mediaDownloader)
         return;
     }
     MEDIA_LOG_I("UpdateHeaderInfo enter.");
+    // First-body fallback for a genuinely headerless session (legacy MediaSourceLoader demo:
+    // RespondData arrives but RespondHeader never does). If this session never observed any
+    // response header, fill the still-zero headerInfo_ fields from the stashed sniffer snapshot
+    // before the isChunked derivation below — otherwise contentLen==0 would derive isChunked=true
+    // and HandleRetOK would silently mark EOS after the first read block. A session that received
+    // its own header returns above or keeps hasInheritedHeader_ dormant, so inherited values can
+    // never block or distort a real header (e.g. FLV live fileContentLen==0 semantics).
+    (void)mediaDownloader->currentRequest_->ApplyInheritedHeaderIfHeaderless();
     HeaderInfo* info = &(mediaDownloader->currentRequest_->headerInfo_);
     if (info->contentLen > 0 && info->contentLen < LIVE_CONTENT_LENGTH) {
         info->isChunked = false;
@@ -1445,6 +1515,10 @@ size_t Downloader::RxHeaderData(void* buffer, size_t size, size_t nitems, void* 
     if (mediaDownloader->currentRequest_->isHeaderUpdated_) {
         return size * nitems;
     }
+    // A real response header is being delivered for this session: from now on the headerless
+    // fallback (ApplyInheritedHeaderIfHeaderless) must stay dormant — real headers take
+    // precedence over any stashed sniffer snapshot.
+    mediaDownloader->currentRequest_->rxHeaderSeen_ = true;
     if (size != 0 && nitems > std::numeric_limits<size_t>::max() / size) {
         MEDIA_LOG_E("RxHeaderData: size * nitems overflow");
         return 0;
@@ -1530,6 +1604,13 @@ void Downloader::SetAppUid(int32_t appUid)
 const std::shared_ptr<DownloadRequest>& Downloader::GetCurrentRequest()
 {
     return currentRequest_;
+}
+
+HeaderInfoSnapshot Downloader::GetHeaderInfoSnapshot() const
+{
+    // Same serialization contract as GetCurrentRequest: valid once a request is in flight;
+    // reads stable value fields of the request's parsed header only.
+    return currentRequest_ != nullptr ? currentRequest_->GetHeaderInfoSnapshot() : HeaderInfoSnapshot {};
 }
 
 void Downloader::SetInterruptState(bool isInterruptNeeded)

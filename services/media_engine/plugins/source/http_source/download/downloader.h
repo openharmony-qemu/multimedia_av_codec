@@ -73,6 +73,18 @@ struct HeaderInfo {
     }
 };
 
+// Value snapshot of the parsed response header, used for cross-session header inheritance:
+// the probe session's parsed header (fileContentLen/contentLen) is transferred to the formal
+// downloader as a missing-field fallback, so a headerless second session (legacy
+// MediaSourceLoader loaders only respond headers on the first loading request) does not
+// fall into the chunked premature-EOS path. Pure value type, no lifetime coupling.
+struct HeaderInfoSnapshot {
+    char contentType[32] = {}; // 32 chars
+    int64_t fileContentLen {0};
+    int64_t contentLen {0};
+    bool isServerAcceptRange {false};
+};
+
 // uint8_t* : the data should save
 // uint32_t : length
 using DataSaveFunc = std::function<uint32_t(uint8_t*, uint32_t, bool)>;
@@ -116,6 +128,19 @@ public:
     int64_t GetFileContentLength() const;
     int64_t GetFileContentLengthNoWait() const;
     void SaveHeader(const HeaderInfo* header);
+    // Take a value snapshot of the currently parsed header. Safe to call cross-thread once the
+    // request is in flight; fields are read as plain values.
+    HeaderInfoSnapshot GetHeaderInfoSnapshot() const;
+    // Stash the sniffer session's header snapshot for later fallback. Does NOT write headerInfo_:
+    // the values are applied only by ApplyInheritedHeaderIfHeaderless, i.e. strictly when body
+    // data arrives without this session having observed any response header. A real header keeps
+    // the stash dormant forever, so inherited values can never block or leak into real headers.
+    void PreSeedHeaderInfo(const HeaderInfoSnapshot& inherited);
+    // Header-inheritance fallback trigger, called from the first-body path (UpdateHeaderInfo):
+    // if this session received no header at all (no RxHeaderData commit and no SaveHeader) but a
+    // sniffer snapshot was stashed, fill the still-zero headerInfo_ fields from it. Returns
+    // whether any field was filled. No LIVE-length guard by design decision.
+    bool ApplyInheritedHeaderIfHeaderless();
     // 重试发请求前复位响应头状态，使新响应头可被重新解析：
     // HandleContentRange 仅在 fileContentLen==0 时更新，且 isHeaderUpdated_ 为 true 时
     // RxHeaderData/UpdateHeaderInfo 会早退（响应头整体丢弃）。
@@ -190,6 +215,11 @@ private:
     DownloadDoneCbFunc downloadDoneCallback_;
     mutable std::atomic<bool> isHeaderUpdating_ {false};
     HeaderInfo headerInfo_;
+    // Header-inheritance fallback state: snapshot stashed by PreSeedHeaderInfo, applied once by
+    // ApplyInheritedHeaderIfHeaderless only for a genuinely headerless session.
+    HeaderInfoSnapshot inheritedHeaderSnapshot_ {};
+    bool hasInheritedHeader_ {false};
+    bool rxHeaderSeen_ {false}; // any response header line received (RxHeaderData commit)
     std::map<std::string, std::string> httpHeader_;
     RequestInfo requestInfo_ {};
     std::atomic<bool> isEos_ {false}; // file download finished
@@ -250,6 +280,9 @@ public:
     void GetIp(std::string &ip);
     void SetAppUid(int32_t appUid);
     const std::shared_ptr<DownloadRequest>& GetCurrentRequest();
+    // Snapshot of the current request's parsed header (zero snapshot if no request started).
+    // Same serialization contract as GetCurrentRequest; reads stable value fields only.
+    HeaderInfoSnapshot GetHeaderInfoSnapshot() const;
     void SetInterruptState(bool isInterruptNeeded);
     void SetAppState(bool isAppBackground);
     void StopBufferring();

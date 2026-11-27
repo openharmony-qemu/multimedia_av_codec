@@ -247,7 +247,7 @@ std::vector<SeekRange> FileSourcePlugin::GetSeekableRanges() const
     return {{0, durationHst}};
 }
 
-Status FileSourcePlugin::SeekTo(uint64_t offset)
+Status FileSourcePlugin::SeekTo(uint64_t offset, bool isManualSeek)
 {
     if (!fp_ || (offset > fileSize_) || (position_ == offset)) {
         MEDIA_LOG_E("Invalid operation");

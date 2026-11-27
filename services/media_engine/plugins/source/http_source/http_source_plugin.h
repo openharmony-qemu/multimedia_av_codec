@@ -137,6 +137,9 @@ private:
     // Downloader transferred from the sniffer after successful classification, pending injection
     // into the MediaDownloader created by CreateDownloader. Holds a live RCP session.
     std::shared_ptr<Downloader> pendingSnifferDownloader_;
+    // Value snapshot of the probe session's parsed response header, pending inheritance into the
+    // MediaDownloader as a missing-field fallback for headerless formal sessions.
+    HeaderInfoSnapshot pendingSnifferHeaderSnapshot_ {};
     mutable std::shared_mutex downloaderMutex_ {};
     bool delayReady_ {true};
     std::atomic<bool> sourceClosed_ {false};

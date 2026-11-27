@@ -2137,6 +2137,7 @@ Status MediaDemuxer::SeekTo(int64_t seekTime, Plugins::SeekMode mode, int64_t& r
         Plugins::Ms2HstTime(seekTime, realSeekTime);
     } else {
         MEDIA_LOG_I("Demuxer seek");
+        if (streamDemuxer_) { streamDemuxer_->SetManualSeek(true); }
         if (mode == SeekMode::SEEK_CLOSEST_INNER) {
             ScopedTimer timer("seek closest local", SEEKCLOSEST_LOCAL_WARNING_MS);
             ret = demuxerPluginManager_->SeekTo(seekTime, SeekMode::SEEK_PREVIOUS_SYNC, realSeekTime);
@@ -2200,6 +2201,7 @@ Status MediaDemuxer::SeekToStart(int64_t seekTime, Plugins::SeekMode mode, int64
         Plugins::Ms2HstTime(seekTime, realSeekTime);
     } else {
         MEDIA_LOG_I("Demuxer seek");
+        if (streamDemuxer_) { streamDemuxer_->SetManualSeek(true); }
         ScopedTimer timer("SeekToStart", SEEK_LOCAL_WARNING_MS);
         ret = demuxerPluginManager_->SeekToStart(seekTime, realSeekTime);
         if (!IsLocalFd()) {
@@ -2239,7 +2241,7 @@ Status MediaDemuxer::SeekToKeyFrame(int64_t seekTime, Plugins::SeekMode mode,
     isSeekError_.store(false);
     lastAudioPts_ = seekTime * US_TO_MS;
     if (source_ != nullptr && source_->IsSeekToTimeSupported()) {
-        MEDIA_LOG_I("Source seek time: %{public}" PRId64, seekTime);
+        MEDIA_LOG_I("Source seek time: " PUBLIC_LOG_D64, seekTime);
         if (mode == SeekMode::SEEK_CLOSEST_INNER) {
             ScopedTimer timer("seek closest online", SEEKCLOSEST_ONLINE_WARNING_MS);
             ret = source_->SeekToTime(seekTime, SeekMode::SEEK_PREVIOUS_SYNC);
@@ -2247,39 +2249,24 @@ Status MediaDemuxer::SeekToKeyFrame(int64_t seekTime, Plugins::SeekMode mode,
             ScopedTimer timer("seek online", SEEK_ONLINE_WARNING_MS);
             ret = source_->SeekToTime(seekTime, SeekMode::SEEK_CLOSEST_SYNC);
         }
-        if (subtitleSource_) {
+        if (subStreamDemuxer_) {
             demuxerPluginManager_->localSubtitleSeekTo(seekTime);
         }
         HandleSeekToTime(seekTime);
         Plugins::Ms2HstTime(seekTime, realSeekTime);
     } else {
         MEDIA_LOG_I("Demuxer seek");
+        if (streamDemuxer_) { streamDemuxer_->SetManualSeek(true); }
         ScopedTimer timer("seek closest", SEEK_LOCAL_WARNING_MS);
         ret = demuxerPluginManager_->SeekToKeyFrame(seekTime, mode, realSeekTime, callerType);
         if (!IsLocalFd()) {
             ResetSampleQueueStatus(seekTime);
         }
     }
-    isSeeked_ = true;
-    if (isVideoMuted_ || needRestore_) {
-        if (sampleQueueMap_[videoTrackId_] != nullptr) {
-            sampleQueueMap_[videoTrackId_]->Clear();
-        }
-        lastVideoPts_ = -1;
+    ResetAfterSeek(ret);
+    if (ret != Status::OK && callerType != DemuxerCallerType::PLAYER) {
+        isSeekError_.store(false);
     }
-    lastSubtitlePtsMap_.clear();
-    for (auto item : eosMap_) {
-        eosMap_[item.first] = false;
-    }
-    ResetSegmentEosMap();
-    for (auto item : requestBufferErrorCountMap_) {
-        requestBufferErrorCountMap_[item.first] = 0;
-    }
-    if (ret != Status::OK && callerType == DemuxerCallerType::PLAYER) {
-        isSeekError_.store(true);
-    }
-    isFirstFrameAfterSeek_.store(true);
-    convertErrorTime_.store(0);
     MEDIA_LOG_D("Out");
     return ret;
 }
