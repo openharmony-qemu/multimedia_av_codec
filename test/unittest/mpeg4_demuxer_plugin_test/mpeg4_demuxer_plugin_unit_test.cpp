@@ -41,6 +41,8 @@
 #include "plugin/cached_plugin_package.h"
 #include "plugin/plugin_list.h"
 #include "file_server_demo.h"
+#include "event_info_extented_key.h"
+#include "statistics_event_reporter.h"
 #include "avc_parser_impl.h"
 #include "mpeg4_audio_parser.h"
 #include "mpeg4_demuxer_plugin_internal.h"
@@ -64,6 +66,55 @@ Status ConvertTimeScaleRoundToTimeBase(int64_t multiplicand, int64_t multiplier,
 } // namespace MPEG4
 } // namespace Plugins
 } // namespace Media
+} // namespace OHOS
+
+namespace {
+// Stand-in state of StatisticsEventReporter for this test target, which links neither the shared mock nor the
+// real reporter: every CONTAINER_FORMAT_INFO event is kept with the id of the thread that reported it.
+std::mutex g_reportedFormatsMutex;
+std::vector<std::pair<pid_t, std::string>> g_reportedFormats;
+
+void ClearReportedFormats()
+{
+    std::lock_guard<std::mutex> lock(g_reportedFormatsMutex);
+    g_reportedFormats.clear();
+}
+
+// Demuxer formats of the CONTAINER_FORMAT_INFO events the calling thread reported since the last clear.
+std::vector<std::string> GetFormatsReportedByThisThread()
+{
+    std::lock_guard<std::mutex> lock(g_reportedFormatsMutex);
+    std::vector<std::string> formats;
+    for (const auto& item : g_reportedFormats) {
+        if (item.first == gettid()) {
+            formats.push_back(item.second);
+        }
+    }
+    return formats;
+}
+} // namespace
+
+namespace OHOS {
+namespace MediaAVCodec {
+void StatisticsEventReporter::Report(StatisticsEventType type, Media::Meta &meta)
+{
+    if (type != StatisticsEventType::CONTAINER_FORMAT_INFO) {
+        return;
+    }
+    std::string format;
+    if (!meta.GetData(EventInfoExtentedKey::DEMUXER_FORMAT.data(), format)) {
+        format.clear();
+    }
+    std::lock_guard<std::mutex> lock(g_reportedFormatsMutex);
+    g_reportedFormats.emplace_back(gettid(), format);
+}
+
+void StatisticsEventReporter::Report(StatisticsEventType type, const Media::Meta &meta)
+{
+    Media::Meta metaCopy = meta;
+    Report(type, metaCopy);
+}
+} // namespace MediaAVCodec
 } // namespace OHOS
 
 namespace {
@@ -14732,6 +14783,268 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_PrefetchTimeoutScopeRest
     plugin.readStartTimeMs_.store(4321, std::memory_order_release);
     (void)plugin.PrefetchSeekSampleWithTimeout(track, 0, plugin.NowMs(), 0);
     EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), 4321);
+}
+
+
+namespace {
+// Runs the production selection path (Source plugin + StreamDemuxer sniff) for 'uri'. 'reportedSourceType',
+// when set, replaces the type MediaSource reports, for a type whose source link the test cannot build.
+bool SniffUriWithStreamDemuxer(const std::string& uri, std::string& pluginName, bool& preferFfmpeg,
+    const Plugins::SourceType* reportedSourceType = nullptr)
+{
+    auto mediaSource = std::make_shared<MediaSource>(uri);
+    auto streamDemuxer = std::make_shared<StreamDemuxer>();
+    auto source = std::make_shared<Source>();
+    auto demuxerPluginManager = std::make_shared<DemuxerPluginManager>();
+    source->SetCallback(std::make_shared<Mpeg4SourceCallback>(demuxerPluginManager));
+    if (source->SetSource(mediaSource) != Status::OK) {
+        return false;
+    }
+    const Plugins::SourceType sourceType =
+        reportedSourceType != nullptr ? *reportedSourceType : mediaSource->GetSourceType();
+    streamDemuxer->SetSourceType(sourceType);
+    streamDemuxer->SetSource(source);
+    if (streamDemuxer->Init(uri) != Status::OK) {
+        return false;
+    }
+    preferFfmpeg = streamDemuxer->PreferFfmpegMpeg4();
+    StreamInfo streamInfo;
+    streamInfo.streamId = 0;
+    streamInfo.type = StreamType::VIDEO;
+    pluginName = streamDemuxer->SnifferMediaType(streamInfo);
+    return true;
+}
+// Sniffs 'uri' and checks every CONTAINER_FORMAT_INFO event the calling thread reports meanwhile names
+// 'expectedFormat'; late reports of other tests' threads are not counted.
+void ExpectSniffedPluginAndReportedFormat(const std::string& uri, const std::string& expectedPluginName,
+    const std::string& expectedFormat)
+{
+    ClearReportedFormats();
+    std::string pluginName;
+    bool preferFfmpeg = false;
+    ASSERT_TRUE(SniffUriWithStreamDemuxer(uri, pluginName, preferFfmpeg));
+    EXPECT_EQ(pluginName, expectedPluginName);
+    std::vector<std::string> formats = GetFormatsReportedByThisThread();
+    ASSERT_FALSE(formats.empty());
+    for (const auto& format : formats) {
+        EXPECT_EQ(format, expectedFormat);
+    }
+    ClearReportedFormats();
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SourceRouting_Policy_001
+ * @tc.desc: Verify the MP4 routing policy: only a local (non cloud) fd keeps the native demuxer, given either as
+ *           type FD or as a URI with the fd scheme; every other source goes to the FFmpeg mov family
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_Policy_001, TestSize.Level1)
+{
+    using Plugins::SourceType;
+    constexpr bool cloudFd = true;
+    constexpr bool localFd = false;
+    // Only an fd that IsCloudFd() does not report as a cloud file is served by the native demuxer. An fd
+    // arrives either as type FD or as a URI with the fd scheme.
+    EXPECT_FALSE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_FD, "fd", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_FD, "fd", cloudFd));
+    EXPECT_FALSE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "fd", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "fd", cloudFd));
+    // Every other URI goes to FFmpeg: HTTP(S), HLS/DASH, file://, an unknown or an empty scheme alike.
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "http", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "https", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "file", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "rtsp", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_URI, "", localFd));
+    // App callbacks (stream://), with or without a size, and unknown source types, whatever the protocol.
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_STREAM, "stream",
+        localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType::SOURCE_TYPE_STREAM, "stream",
+        cloudFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(static_cast<SourceType>(-1), "fd", localFd));
+    EXPECT_TRUE(BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(static_cast<SourceType>(99), "fd", cloudFd));
+
+    // Only the native MP4 name is rewritten; other containers and a non-preferred source are left alone.
+    const std::string movFamily = "avdemux_mov,mp4,m4a,3gp,3g2,mj2";
+    EXPECT_EQ(TypeFinder::RouteMpeg4PluginName("avdemux_mpeg4", true), movFamily);
+    EXPECT_EQ(TypeFinder::RouteMpeg4PluginName("avdemux_mpeg4", false), "avdemux_mpeg4");
+    EXPECT_EQ(TypeFinder::RouteMpeg4PluginName("avdemux_mpegts", true), "avdemux_mpegts");
+    EXPECT_EQ(TypeFinder::RouteMpeg4PluginName("avdemux_ogg", true), "avdemux_ogg");
+    EXPECT_EQ(TypeFinder::RouteMpeg4PluginName("", true), "");
+    // Without a source nothing proves a local fd, so FFmpeg is preferred, whatever the source type says.
+    auto streamDemuxer = std::make_shared<StreamDemuxer>();
+    EXPECT_TRUE(streamDemuxer->PreferFfmpegMpeg4());
+    streamDemuxer->SetSourceType(SourceType::SOURCE_TYPE_URI);
+    EXPECT_TRUE(streamDemuxer->PreferFfmpegMpeg4());
+    streamDemuxer->SetSourceType(SourceType::SOURCE_TYPE_FD);
+    EXPECT_TRUE(streamDemuxer->PreferFfmpegMpeg4());
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SourceRouting_Sniff_001
+ * @tc.desc: Verify the same MP4 file is sniffed as the native demuxer over a local fd and as the FFmpeg mov
+ *           family over HTTP and a file:// path
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_Sniff_001, TestSize.Level1)
+{
+    struct stat fileStatus {};
+    ASSERT_EQ(stat(TEST_MP4_PATH_H264_B.c_str(), &fileStatus), 0);
+    int fd = open(TEST_MP4_PATH_H264_B.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    const std::string fdUri = "fd://" + std::to_string(fd) + "?offset=0&size=" + std::to_string(fileStatus.st_size);
+    std::string pluginName;
+    bool preferFfmpeg = true;
+    ASSERT_TRUE(SniffUriWithStreamDemuxer(fdUri, pluginName, preferFfmpeg));
+    close(fd);
+    // Local fd: the native demuxer keeps the candidate it wins by sniff score.
+    EXPECT_FALSE(preferFfmpeg);
+    EXPECT_EQ(pluginName, MPEG4_PLUGIN_NAME);
+
+    // HTTP progressive download of the same bytes: routed to the FFmpeg mov family.
+    preferFfmpeg = false;
+    ASSERT_TRUE(SniffUriWithStreamDemuxer(TEST_URI_PATH + "test_264_B_Gop25_4sec_cover.mp4", pluginName,
+        preferFfmpeg));
+    EXPECT_TRUE(preferFfmpeg);
+    EXPECT_EQ(pluginName, FFMPEG_MP4_PLUGIN_NAME);
+
+    // A file:// path reads local bytes too, but it is not an fd, so it goes to FFmpeg as well.
+    preferFfmpeg = false;
+    ASSERT_TRUE(SniffUriWithStreamDemuxer("file://" + TEST_MP4_PATH_H264_B, pluginName, preferFfmpeg));
+    EXPECT_TRUE(preferFfmpeg);
+    EXPECT_EQ(pluginName, FFMPEG_MP4_PLUGIN_NAME);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SourceRouting_Sniff_BySourceType_001
+ * @tc.desc: Verify the routing follows the source type and protocol alone. A stream:// callback has no source
+ *           link in this test tree, so the types are simulated over the bytes of a local fd: stream:// and
+ *           an unknown type are served by the FFmpeg mov family, a URI with the fd scheme keeps the native
+ *           demuxer, which is how a real fd arrives
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_Sniff_BySourceType_001, TestSize.Level1)
+{
+    struct stat fileStatus {};
+    ASSERT_EQ(stat(TEST_MP4_PATH_H264_B.c_str(), &fileStatus), 0);
+    int fd = open(TEST_MP4_PATH_H264_B.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    const std::string fdUri = "fd://" + std::to_string(fd) + "?offset=0&size=" +
+        std::to_string(fileStatus.st_size);
+    const std::vector<std::pair<Plugins::SourceType, bool>> cases = {
+        {Plugins::SourceType::SOURCE_TYPE_STREAM, true},
+        {static_cast<Plugins::SourceType>(99), true},
+        {Plugins::SourceType::SOURCE_TYPE_URI, false}};
+    for (const auto& item : cases) {
+        SCOPED_TRACE(static_cast<int32_t>(item.first));
+        std::string pluginName;
+        bool preferFfmpeg = false;
+        ASSERT_TRUE(SniffUriWithStreamDemuxer(fdUri, pluginName, preferFfmpeg, &item.first));
+        EXPECT_EQ(preferFfmpeg, item.second);
+        EXPECT_EQ(pluginName, item.second ? FFMPEG_MP4_PLUGIN_NAME : MPEG4_PLUGIN_NAME);
+    }
+    close(fd);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SourceRouting_ReportFormat_001
+ * @tc.desc: Verify the container format reported to statistics is the demuxer that really runs: the native
+ *           one for a local fd, the FFmpeg mov family once the sniff hit is routed away
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_ReportFormat_001, TestSize.Level1)
+{
+    struct stat fileStatus {};
+    ASSERT_EQ(stat(TEST_MP4_PATH_H264_B.c_str(), &fileStatus), 0);
+    int fd = open(TEST_MP4_PATH_H264_B.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    const std::string fdUri = "fd://" + std::to_string(fd) + "?offset=0&size=" +
+        std::to_string(fileStatus.st_size);
+    ExpectSniffedPluginAndReportedFormat(fdUri, MPEG4_PLUGIN_NAME, "mpeg4");
+    close(fd);
+
+    const std::string movFamily = "mov,mp4,m4a,3gp,3g2,mj2";
+    ExpectSniffedPluginAndReportedFormat("file://" + TEST_MP4_PATH_H264_B, FFMPEG_MP4_PLUGIN_NAME,
+        movFamily);
+    ExpectSniffedPluginAndReportedFormat(TEST_URI_PATH + "test_264_B_Gop25_4sec_cover.mp4",
+        FFMPEG_MP4_PLUGIN_NAME, movFamily);
+}
+
+namespace {
+// Runs the production plugin selection of MediaDemuxer::SetDataSource()/InnerPrepare() over 'uri':
+// Source plugin, stream demuxer and DemuxerPluginManager::LoadCurrentAllPlugin().
+Status LoadAllPluginsForUri(const std::string& uri, std::shared_ptr<StreamDemuxer>& streamDemuxer,
+    std::shared_ptr<DemuxerPluginManager>& manager, MediaInfo& mediaInfo)
+{
+    auto mediaSource = std::make_shared<MediaSource>(uri);
+    streamDemuxer = std::make_shared<StreamDemuxer>();
+    auto source = std::make_shared<Source>();
+    manager = std::make_shared<DemuxerPluginManager>();
+    source->SetCallback(std::make_shared<Mpeg4SourceCallback>(manager));
+    Status ret = source->SetSource(mediaSource);
+    if (ret != Status::OK) {
+        return ret;
+    }
+    std::vector<StreamInfo> streams;
+    source->GetStreamInfo(streams);
+    manager->InitDefaultPlay(streams);
+    streamDemuxer->SetSourceType(mediaSource->GetSourceType());
+    streamDemuxer->SetInterruptState(false);
+    streamDemuxer->SetSource(source);
+    ret = streamDemuxer->Init(uri);
+    if (ret != Status::OK) {
+        return ret;
+    }
+    return manager->LoadCurrentAllPlugin(streamDemuxer, mediaInfo);
+}
+
+// RebootPlugin() keeps the stored plugin name when it has one; clearing it makes the reboot sniff
+// again, which is the branch the routing has to survive. Returns the name selected by the reboot.
+std::string RebootWithResniff(const std::shared_ptr<DemuxerPluginManager>& manager,
+    const std::shared_ptr<StreamDemuxer>& streamDemuxer)
+{
+    const int32_t streamId = manager->curVideoStreamID_;
+    manager->streamInfoMap_[streamId].pluginName.clear();
+    bool isRebooted = false;
+    EXPECT_EQ(manager->RebootPlugin(streamId, TrackType::TRACK_VIDEO, streamDemuxer, isRebooted), Status::OK);
+    EXPECT_TRUE(isRebooted);
+    EXPECT_NE(manager->GetPluginByStreamID(streamId), nullptr);
+    std::string pluginName;
+    EXPECT_TRUE(manager->GetPluginName(pluginName));
+    return pluginName;
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SourceRouting_LoadAndReboot_001
+ * @tc.desc: Verify the plugin manager loads the native demuxer for a local fd and the FFmpeg mov family over
+ *           HTTP, and a RebootPlugin re-selection keeps each choice
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_LoadAndReboot_001, TestSize.Level1)
+{
+    struct stat fileStatus {};
+    ASSERT_EQ(stat(TEST_MP4_PATH_H264_B.c_str(), &fileStatus), 0);
+    int fd = open(TEST_MP4_PATH_H264_B.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    const std::string fdUri = "fd://" + std::to_string(fd) + "?offset=0&size=" + std::to_string(fileStatus.st_size);
+    std::shared_ptr<StreamDemuxer> streamDemuxer;
+    std::shared_ptr<DemuxerPluginManager> manager;
+    MediaInfo mediaInfo;
+    Status ret = LoadAllPluginsForUri(fdUri, streamDemuxer, manager, mediaInfo);
+    ASSERT_EQ(ret, Status::OK);
+    std::string pluginName;
+    ASSERT_TRUE(manager->GetPluginName(pluginName));
+    EXPECT_EQ(pluginName, MPEG4_PLUGIN_NAME);
+    EXPECT_EQ(RebootWithResniff(manager, streamDemuxer), MPEG4_PLUGIN_NAME);
+    close(fd);
+
+    ret = LoadAllPluginsForUri(TEST_URI_PATH + "test_264_B_Gop25_4sec_cover.mp4", streamDemuxer, manager,
+        mediaInfo);
+    ASSERT_EQ(ret, Status::OK);
+    ASSERT_TRUE(manager->GetPluginName(pluginName));
+    EXPECT_EQ(pluginName, FFMPEG_MP4_PLUGIN_NAME);
+    EXPECT_EQ(RebootWithResniff(manager, streamDemuxer), FFMPEG_MP4_PLUGIN_NAME);
 }
 
 } // namespace OHOS

@@ -589,6 +589,11 @@ bool Source::IsLocalFd()
     return plugin_->IsLocalFd();
 }
 
+std::string Source::GetProtocol()
+{
+    return protocol_;
+}
+
 int64_t Source::GetDuration()
 {
     FALSE_RETURN_V_MSG_W(seekToTimeFlag_, Plugins::HST_TIME_NONE, "Source GetDuration return -1 for isHls false");

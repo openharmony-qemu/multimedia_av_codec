@@ -128,6 +128,12 @@ public:
     virtual bool SetSourceInitialBufferSize(int32_t offset, int32_t size);
     void SetSourceType(SourceType type);
     bool GetIsDataSrcNoSeek();
+    // MP4 demuxer routing by data source. The native demuxer only serves a local (non cloud) fd, given either
+    // as type FD or as a URI with the fd scheme; a cloud fd and every other source, known or not, go to the
+    // FFmpeg mov family, see TypeFinder::RouteMpeg4PluginName.
+    static bool IsFfmpegPreferredMpeg4Source(SourceType sourceType, const std::string& protocol,
+        bool isCloudFd);
+    bool PreferFfmpegMpeg4() const;
     inline bool GetIsDataSrc() const { return isDataSrc_; }
     bool IsPlayerMode();
     void SetPlayerMode(bool isPlayerMode);

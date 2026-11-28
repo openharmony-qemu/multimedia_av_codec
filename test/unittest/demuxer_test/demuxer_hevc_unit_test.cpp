@@ -26,6 +26,7 @@
 #include "media_description.h"
 #include "file_server_demo.h"
 #include "demuxer_unit_test.h"
+#include "syspara/parameters.h"
 #include "test_http_port.h"
 
 #define LOCAL true
@@ -96,6 +97,10 @@ std::map<std::string, std::vector<int32_t>> discardFrameIndexMap = {
 void DemuxerUnitTest::InitResource(const std::string &path, bool local)
 {
     printf("---- %s ------\n", path.c_str());
+    // The native MP4 demuxer serves a local fd only; a URI source is demuxed by FFmpeg whatever
+    // Mpeg4DemuxerPlugin.skip says, so pick the expected values of the demuxer that really runs.
+    bool mpeg4Enabled = OHOS::system::GetParameter("Mpeg4DemuxerPlugin.skip", "0") != "1";
+    useMpeg4_ = local && mpeg4Enabled;
     if (local) {
         fd_ = OpenFile(path);
         int64_t size = GetFileSize(path);

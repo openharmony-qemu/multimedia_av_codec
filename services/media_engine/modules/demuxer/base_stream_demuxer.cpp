@@ -75,13 +75,31 @@ void BaseStreamDemuxer::SetSourceType(SourceType type)
     sourceType_ = type;
 }
 
+bool BaseStreamDemuxer::IsFfmpegPreferredMpeg4Source(SourceType sourceType, const std::string& protocol,
+    bool isCloudFd)
+{
+    // A URI with the fd scheme is an fd as well: that is how an fd reaches the demuxer. Only an fd that
+    // IsCloudFd() does not report as a cloud file keeps the native demuxer; an fd is never guessed to be a
+    // cloud file from its seekability.
+    const bool isFd = sourceType == SourceType::SOURCE_TYPE_FD ||
+        (sourceType == SourceType::SOURCE_TYPE_URI && protocol == "fd");
+    return !isFd || isCloudFd;
+}
+
+bool BaseStreamDemuxer::PreferFfmpegMpeg4() const
+{
+    // Without a source nothing proves a local fd, so the native demuxer is not preferred.
+    FALSE_RETURN_V_MSG_W(source_ != nullptr, true, "PreferFfmpegMpeg4 source is nullptr");
+    return IsFfmpegPreferredMpeg4Source(sourceType_, source_->GetProtocol(), source_->IsCloudFd());
+}
+
 std::string BaseStreamDemuxer::SnifferMediaType(const StreamInfo& streamInfo)
 {
     MediaAVCodec::AVCodecTrace trace("BaseStreamDemuxer::SnifferMediaType");
     MEDIA_LOG_D("BaseStreamDemuxer::SnifferMediaType called");
     typeFinder_ = std::make_shared<TypeFinder>();
     typeFinder_->Init(uri_, mediaDataSize_, checkRange_, peekRange_,
-        TypeFinder::StreamContext {streamInfo.streamId, seekable_});
+        TypeFinder::StreamContext {streamInfo.streamId, seekable_, PreferFfmpegMpeg4()});
     typeFinder_->SetSniffSize(streamInfo.sniffSize);
     std::string type = typeFinder_->FindMediaType();
     std::unique_lock<std::mutex> lock(typeFinderMutex_);

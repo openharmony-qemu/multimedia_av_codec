@@ -87,6 +87,7 @@ void TypeFinder::Init(std::string uri, uint64_t mediaDataSize,
 {
     streamID_ = streamContext.streamId;
     seekable_ = streamContext.seekable;
+    preferFfmpegMpeg4_ = streamContext.preferFfmpegMpeg4;
     mediaDataSize_ = mediaDataSize;
     checkRange_ = std::move(checkRange);
     peekRange_ = std::move(peekRange);
@@ -178,7 +179,10 @@ std::string TypeFinder::SniffMediaType()
     size_t getDataSize = 0;
     Status ret = ReadSniffData(buffer, expectSize, getDataSize);
     FALSE_RETURN_V_MSG_E(ret == Status::OK && getDataSize > 0, "", "Not data for sniff " PUBLIC_LOG_ZU, getDataSize);
-    auto pluginName = Plugins::PluginManagerV2::Instance().SnifferPlugin(PluginType::DEMUXER, shared_from_this());
+    // The routing is applied before the report, so the statistics name the demuxer that really runs.
+    auto pluginName = RouteMpeg4PluginName(
+        Plugins::PluginManagerV2::Instance().SnifferPlugin(PluginType::DEMUXER, shared_from_this()),
+        preferFfmpegMpeg4_);
     ReportDemuxerFormat(pluginName);
     return pluginName;
 }
@@ -212,6 +216,11 @@ Status TypeFinder::ReadSniffData(std::shared_ptr<Buffer> &buffer, size_t expectS
         ++tryCnt;
     }
     return ret;
+}
+
+std::string TypeFinder::RouteMpeg4PluginName(const std::string& pluginName, bool preferFfmpegMpeg4)
+{
+    return preferFfmpegMpeg4 && pluginName == "avdemux_mpeg4" ? "avdemux_mov,mp4,m4a,3gp,3g2,mj2" : pluginName;
 }
 
 void TypeFinder::ReportDemuxerFormat(const std::string &pluginName)
