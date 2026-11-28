@@ -76,6 +76,11 @@ int32_t HEncoder::ConfigureBaseParams(const Format &format, std::optional<double
     }
     ConfigureProtocol(format, frameRate);
 
+    int32_t ignoreRoi = 0;
+    if (format.GetIntValue(OHOS::Media::Tag::VIDEO_ENCODER_IGNORE_ROI_PARAMS, ignoreRoi)) {
+        ignoreRoiFromSurfaceBuffer_ = static_cast<bool>(ignoreRoi);
+    }
+
     (void)ConfigureOutputBitrate(format);
     (void)SetColorAspects(format);
     (void)SetCodecScenario(format);
@@ -1911,7 +1916,7 @@ void HEncoder::SubmitOneBuffer(InSurfaceBufferEntry& entry, BufferInfo &info)
         NotifyUserToFillThisInBuffer(info);
     } else {
         string roiStr;
-        if (GetROIBySurfaceBuffer(info.surfaceBuffer, roiStr)) {
+        if (!ignoreRoiFromSurfaceBuffer_ && GetROIBySurfaceBuffer(info.surfaceBuffer, roiStr)) {
             info.omxBuffer->alongParam.clear();
             ParseRoiStringValid(roiStr, info.omxBuffer);
             ReportROIUsageEvent();
@@ -2006,6 +2011,7 @@ void HEncoder::OnEnterUninitializedState()
     enableLTR_ = false;
     enableTSVC_ = false;
     enableQPMap_ = false;
+    ignoreRoiFromSurfaceBuffer_ = false;
     repeatUs_ = 0;
     repeatMaxCnt_ = 10;  // default repeat 10 times. <0 means repeat forever. =0 means nothing.
     currGeneration_ = 0;
