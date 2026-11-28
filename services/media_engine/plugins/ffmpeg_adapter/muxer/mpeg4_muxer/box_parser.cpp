@@ -112,7 +112,7 @@ void BoxParser::AddMoovUdtaMetaBox()
     FALSE_RETURN_MSG(moov_ != nullptr, "moov box is empty");
     auto udtaBox = moov_->GetChild("udta");
     FALSE_RETURN_MSG(udtaBox != nullptr, "udta box is empty");
-    std::shared_ptr<FullBox> metaBox = std::make_shared<FullBox>(0, "meta");
+    std::shared_ptr<BasicBox> metaBox = std::make_shared<BasicBox>(0, "meta");
     std::shared_ptr<HdlrBox> hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");
     hdlrBox->handlerType_ = 'mdir';
     hdlrBox->reserved_[0] = 'ohav';
@@ -343,7 +343,7 @@ void BoxParser::AddUserMetaBox(const std::shared_ptr<Meta> &userMeta, std::strin
         FALSE_RETURN_MSG(parentBox != nullptr, "%{public}s box is empty", path.data());
     }
     // generate meta box
-    std::shared_ptr<FullBox> metaBox = std::make_shared<FullBox>(0, "meta");
+    std::shared_ptr<BasicBox> metaBox = std::make_shared<BasicBox>(0, "meta");
     std::shared_ptr<HdlrBox> hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");
     hdlrBox->handlerType_ = 'mdta';
 
