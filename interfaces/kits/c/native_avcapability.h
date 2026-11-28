@@ -154,7 +154,6 @@ typedef enum OH_AVCapabilityFeature {
     /**
      * @brief Feature for querying whether the video encoder supports ROI encoding.
      *
-     
      * @since 26.1.0
      */
     VIDEO_ENCODER_ROI = 13,
