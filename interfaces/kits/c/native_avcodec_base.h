@@ -791,6 +791,27 @@ extern const char *OH_MD_KEY_AUDIO_VIVID_METADATA;
  * @since 12
  */
 extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_LTR_FRAME_COUNT;
+
+/**
+ * @brief Key for querying the maximum ROI count supported by the video encoder. The value type is int32_t.
+ * This key supports only querying and cannot be set. To configure ROI regions,
+ * use {@link OH_MD_KEY_VIDEO_ENCODER_ROI_PARAMS}.
+ *
+ * The steps to obtain the value of this key are as follows:
+ * 1. Query {@link VIDEO_ENCODER_ROI} through {@link OH_AVCapability_IsFeatureSupported}. If true is returned,
+ *    ROI encoding is supported, and you can continue to step 2. If false is returned, ROI encoding is not
+ *    supported, and the query ends.
+ * 2. Use {@link VIDEO_ENCODER_ROI} as the input parameter and obtain {@link OH_AVFormat} through
+ *    {@link OH_AVCapability_GetFeatureProperties}.
+ * 3. Read the value of this key through {@link OH_AVFormat_GetIntValue}. If true is returned, the value is
+ *    obtained successfully, and the maximum ROI count is written to the output parameter. If false is returned,
+ *    the value fails to be obtained, and the output parameter is not modified. It is recommended to initialize
+ *    the output parameter to 0.
+ *
+ * @since 26.1.0
+ */
+extern const char *OH_FEATURE_PROPERTY_KEY_VIDEO_ENCODER_MAX_ROI_COUNT;
+
 /**
  * @brief Key for enable the temporal scalability mode, value type is int32_t (0 or 1): 1 is enabled, 0 otherwise.
  * The default value is 0. To query supported, you should use the interface {@link OH_AVCapability_IsFeatureSupported}
