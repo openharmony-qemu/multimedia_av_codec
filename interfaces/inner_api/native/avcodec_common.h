@@ -254,6 +254,19 @@ public:
     {
         (void)dmaSize;
     }
+
+    /**
+     * Called when the decoder drops an input frame.
+     *
+     * This callback takes effect only when the decoder is configured to decode I frames only
+     * (see {@link OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME}); it is not reported in any other mode.
+     * @param pts Presentation timestamp of the dropped frame in microseconds.
+     * @since 26.1.0
+     */
+    virtual void OnFrameDropped(int64_t pts)
+    {
+        (void)pts;
+    }
 };
 
 class MediaCodecParameterCallback {
