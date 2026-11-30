@@ -149,7 +149,13 @@ public:
     DashMpdGetRet GetNextSegmentByStreamId(int streamId, std::shared_ptr<DashSegment> &seg);
     DashMpdGetRet GetBreakPointSegment(int streamId, int64_t breakpoint, std::shared_ptr<DashSegment> &seg);
     DashMpdGetRet GetNextVideoStream(DashMpdBitrateParam &param, int &streamId);
+    void SelectNearestBandwidthStream(uint32_t bitrate,
+        std::shared_ptr<DashStreamDescription> &currentStream, std::shared_ptr<DashStreamDescription> &destStream);
     DashMpdGetRet GetNextTrackStream(DashMpdTrackParam &param);
+    void SelectTrackStreamByParam(const DashMpdTrackParam &param,
+        std::shared_ptr<DashStreamDescription> &currentStream, std::shared_ptr<DashStreamDescription> &destStream);
+    void AlignTrackSequence(const std::shared_ptr<DashStreamDescription> &destStream,
+        const std::shared_ptr<DashStreamDescription> &currentStream, DashMpdTrackParam &param);
     Status GetStreamInfo(std::vector<StreamInfo> &streams);
     std::shared_ptr<DashStreamDescription> GetStreamByStreamId(int streamId);
     std::shared_ptr<DashStreamDescription> GetStreamByPeriodIndex(uint32_t periodIndex,
@@ -162,13 +168,15 @@ public:
     }
     void SetCurrentPeriodIndex(uint32_t index)
     {
+        std::lock_guard<std::mutex> lock(mpdInfoMutex_);
         if (mpdInfo_ != nullptr && index < mpdInfo_->periodInfoList_.size()) {
             currentPeriodIndex_.store(index);
         }
     }
-    DashMpdInfo* GetMpdInfo() const
+    uint32_t GetPeriodCount() const
     {
-        return mpdInfo_;
+        std::lock_guard<std::mutex> lock(mpdInfoMutex_);
+        return (mpdInfo_ != nullptr) ? static_cast<uint32_t>(mpdInfo_->periodInfoList_.size()) : 0;
     }
     void SetCurrentNumberSeqByStreamId(int streamId, int64_t numberSeq);
     void UpdateCurrentNumberSeqByTime(const std::shared_ptr<DashStreamDescription> &streamDesc, uint64_t nextSegTime);
@@ -181,7 +189,10 @@ public:
     void SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback);
     void SetCallback(const std::shared_ptr<Callback>& cb);
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId);
-    DashList<DashEventStreamInfo *> GetCurrentPeriodEventStreams() const;
+    // Inject an externally established Downloader to reuse the sniffer's RCP session.
+    // Replaces the self-built downloader_ used for MPD downloads.
+    void InjectDownloader(std::shared_ptr<Downloader> downloader);
+    std::vector<std::shared_ptr<MediaAVCodec::AVTimedMetaData>> GetCurrentPeriodTimedMetadata() const;
     static std::vector<MpdStreamResource> ParseMpdResources(const uint8_t* data, size_t size,
         const std::string& rootUrl);
 
@@ -195,6 +206,7 @@ private:
         uint64_t startTime = 0;
     };
     void ParseManifest();
+    DashMpdInfo* ParseMpdContentUnderLock(const std::string &content);
     void ParseSidx();
     void NotifyParseSidxResult();
     void OpenStream(std::shared_ptr<DashStreamDescription> stream);
@@ -216,6 +228,10 @@ private:
     bool IsLangMatch(const std::string &lang, MediaAVCodec::MediaType type);
     bool ChooseStreamToPlay(MediaAVCodec::MediaType type, int32_t streamId);
     bool ChooseStreamToPlay(MediaAVCodec::MediaType type);
+    std::shared_ptr<DashStreamDescription> ChooseStreamInLock(MediaAVCodec::MediaType type);
+    // 调用方须持有 streamDescriptionsMutex_
+    void UpdateCurrentNumberSeqByTimeInLock(const std::shared_ptr<DashStreamDescription> &streamDesc,
+        uint64_t nextSegTime);
     uint64_t GetSegTimeBySeq(const std::vector<std::shared_ptr<DashSegment>> &segments, int64_t segSeq);
     uint64_t GetSegTimeByStream(const std::shared_ptr<DashStreamDescription> &streamDesc, int64_t segSeq);
     DashSegmentInitValue GetSegmentsInMpd(std::shared_ptr<DashStreamDescription> streamDesc);
@@ -271,9 +287,12 @@ private:
     bool PutStreamToDownload();
     void GetDrmInfos(std::vector<DashDrmInfo>& drmInfos);
     void ProcessDrmInfos();
+    void ProcessSingleDrmInfo(const DashDrmInfo &drmInfo,
+        std::multimap<std::string, std::vector<uint8_t>> &drmInfoMap);
     void GetDrmInfos(const std::string &drmId, const DashList<DashDescriptor *> &contentProtections,
                      std::vector<DashDrmInfo> &drmInfoList);
-    void BuildSidxEntries(std::list<std::shared_ptr<SubSegmentIndex>> &subSegIndexList) const;
+    void BuildSidxEntries(std::list<std::shared_ptr<SubSegmentIndex>> &subSegIndexList,
+                          const std::shared_ptr<DashStreamDescription>& streamDesc) const;
     bool AppendSidxEntry(const std::shared_ptr<SubSegmentIndex> &subSegIndex, const std::string &segUrl,
                          uint64_t &segDurSum, uint64_t &segAddDuration, int64_t &segSeq) const;
     bool ComputeNextSegmentIndex(const std::shared_ptr<DashStreamDescription> &streamDesc,
@@ -289,6 +308,7 @@ private:
     std::shared_ptr<DownloadRequest> GetDownloadRequest();
     std::string GetMimeType(const std::string &mimeType, StreamType type);
     StreamInfo AssignStreamInfo(unsigned int index);
+    void FillStreamInfoType(StreamInfo& info, const std::shared_ptr<DashStreamDescription>& desc);
     void DfxAudioCntIncrease();
     void DfxSubtitleCntIncrease();
     bool ContainsNonDigit(const std::string& str);
@@ -320,6 +340,7 @@ private:
     std::string defaultSubtitleLang_ {};
     std::weak_ptr<DashMpdCallback> callback_;
     std::shared_ptr<Downloader> downloader_ {nullptr};
+    std::shared_ptr<Downloader> selfDownloader_ {nullptr}; // saved during InjectDownloader for fallback
     std::shared_ptr<DownloadRequest> downloadRequest_ {nullptr};
     std::shared_ptr<DashMpdParser> mpdParser_ {nullptr};
     std::shared_ptr<DashMpdManager> mpdManager_ {nullptr};
@@ -349,6 +370,13 @@ private:
     std::atomic<uint32_t> currentPeriodIndex_ {0};
     mutable std::mutex seekRangeMutex_ {};
     std::vector<SeekRange> seekRanges_ {};
+
+    // protects streamDescriptions_ and the shared DashStreamDescription objects inside
+    mutable std::mutex streamDescriptionsMutex_ {};
+    // protects mpdInfo_ pointer and its pointee during MPD (re)parse / Clear
+    mutable std::mutex mpdInfoMutex_ {};
+    // protects currentDownloadStream_ handed over between OpenStream and ParseSidx
+    std::mutex currentDownloadStreamMutex_ {};
 };
 }
 }

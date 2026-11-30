@@ -275,7 +275,7 @@ Plugins::Seekable DataStreamSourcePlugin::GetSeekable()
     return seekable_;
 }
 
-Status DataStreamSourcePlugin::SeekTo(uint64_t offset)
+Status DataStreamSourcePlugin::SeekTo(uint64_t offset, bool isManualSeek)
 {
     if (seekable_ == Plugins::Seekable::UNSEEKABLE) {
         MEDIA_LOG_E("source is unseekable!");

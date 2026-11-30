@@ -54,7 +54,7 @@ public:
     Seekable GetSeekable() override;
     Status SetMediaDuration(int64_t mediaDuration) override;
     std::vector<SeekRange> GetSeekableRanges() const override;
-    Status SeekTo(uint64_t offset) override;
+    Status SeekTo(uint64_t offset, bool isManualSeek = false) override;
     bool IsLocalFd() override;
     Status GetDownloadInfo(DownloadInfo& downloadInfo) override;
 

@@ -32,7 +32,10 @@
 #include "storage_usage_util.h"
 #include "meta/meta_key.h"
 #include "utils/time_utils.h"
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <utility>
 
 namespace OHOS {
 namespace Media {
@@ -45,6 +48,55 @@ constexpr std::string_view FD_URI_PREFIX = "fd://";
 constexpr auto UNALLOWED_PROTOCOLS = std::array{
     std::string_view{"file://"},
 };
+
+// Preserve the pre-sniff URL rules only as request-mode hints, never as protocol decisions.
+constexpr char LEGACY_HLS_KEYWORD[] = "m3u8";
+constexpr char LEGACY_HLS_PARAMETER[] = "=m3u8";
+constexpr char LEGACY_DASH_SUFFIX[] = ".mpd";
+constexpr char LEGACY_DASH_PARAMETER[] = "type=mpd";
+
+std::pair<std::string, std::string> SplitLegacyProbeUri(const std::string& url)
+{
+    // Retain the old query-before-fragment split order, including its compatibility quirks.
+    auto pos = url.find('?');
+    if (pos != std::string::npos) {
+        return {url.substr(0, pos), url.substr(pos + 1)};
+    }
+    pos = url.find('#');
+    return {url.substr(0, pos), ""};
+}
+
+bool MatchesLegacyDashUri(const std::string& url)
+{
+    return url.find(LEGACY_DASH_SUFFIX) != std::string::npos ||
+        url.find(LEGACY_DASH_PARAMETER) != std::string::npos;
+}
+
+bool MatchesLegacyHlsUri(const std::string& url)
+{
+    std::string uri = url;
+    std::transform(uri.begin(), uri.end(), uri.begin(), [](unsigned char value) {
+        return static_cast<char>(std::tolower(value));
+    });
+    const auto parts = SplitLegacyProbeUri(uri);
+    auto pos = parts.first.rfind('/'); // Historical rules inspect the final path component.
+    if (pos == std::string::npos) {
+        return false;
+    }
+    const auto leaf = parts.first.substr(pos + 1);
+    pos = leaf.rfind('.'); // Only extensionless paths use the legacy full-URI substring fallback.
+    if (pos == std::string::npos) {
+        return uri.find(LEGACY_HLS_KEYWORD) != std::string::npos;
+    }
+    return leaf.substr(pos + 1) == LEGACY_HLS_KEYWORD ||
+        parts.second.find(LEGACY_HLS_PARAMETER) != std::string::npos;
+}
+
+SnifferCoordinator::RequestMode ChooseProbeRequestMode(const std::string& url, const std::string& mimeType)
+{
+    return mimeType == AVMimeTypes::APPLICATION_M3U8 || MatchesLegacyDashUri(url) || MatchesLegacyHlsUri(url) ?
+        SnifferCoordinator::RequestMode::WHOLE_FILE : SnifferCoordinator::RequestMode::RANGE;
+}
 
 std::string LogResource(const std::string& url)
 {
@@ -351,6 +403,14 @@ Status HttpSourcePlugin::InitSourcePlugin(const std::shared_ptr<MediaSource>& so
     LogRoute("formal_open_begin", "submit", "formal");
     bool opened = downloader->Open(uri_, httpHeader_);
     LogRoute("formal_open_end", opened ? "accepted" : "rejected", "formal");
+    if (!opened) {
+        // Open may fail if the injected sniffer session was actually broken. Fall back to the
+        // self-built downloader (InjectDownloader(nullptr) restores it) and retry once.
+        LogRoute("formal_open_fallback", "retry_self_built", "formal");
+        downloader->InjectDownloader(nullptr);
+        opened = downloader->Open(uri_, httpHeader_);
+        LogRoute("formal_open_retry", opened ? "accepted" : "rejected", "formal");
+    }
     FALSE_RETURN_V(opened, Status::ERROR_UNKNOWN);
     MEDIA_LOG_I("InitSourcePlugin open finished, uri: " PUBLIC_LOG_S, uri_.c_str());
     auto uuid = source->GetAppUid();
@@ -473,7 +533,7 @@ std::shared_ptr<SniffResult> HttpSourcePlugin::ProbeSource(int32_t appUid)
     auto snifferLoader = loaderCombinations_ != nullptr && loaderCombinations_->loader_ != nullptr ?
         loaderCombinations_ : nullptr;
     auto sniffer = std::make_shared<SnifferCoordinator>(snifferLoader,
-        SnifferCoordinator::DownloaderFactory {}, routeId_.load());
+        SnifferCoordinator::DownloaderFactory {}, routeId_.load(), ChooseProbeRequestMode(probeUrl, mimeType_));
     if (!SetActiveSniffer(sniffer)) {
         LogRoute("probe_rejected", "closed_or_interrupted", "probe");
         return nullptr;
@@ -484,14 +544,33 @@ std::shared_ptr<SniffResult> HttpSourcePlugin::ProbeSource(int32_t appUid)
     bool ok = sniffer->WaitResult(result);
     auto failure = sniffer->GetFailure();
     LogRoute("probe_result", ok ? "classified" : "not_accepted", "probe");
+    // On success, transfer the sniffer's Downloader (with its live RCP session) before resetting
+    // the coordinator. CancelCurrentRequest preserves the session; TakeDownloader moves ownership
+    // so Finalize/destruction skips ForceClose. Skipped for local fd manifests (no network session)
+    // and for app-loader backends: their loader uuid lifecycle ends at FinishLoading, so an
+    // injected downloader would hang the formal RequestData forever.
+    if (ok && !localManifest && snifferLoader == nullptr) {
+        sniffer->CancelCurrentRequest();
+        pendingSnifferDownloader_ = sniffer->TakeDownloader();
+    }
+    if (ok && !localManifest) {
+        // Header snapshot is taken for both backends: app-loader loaders only respond headers on
+        // the first loading request (consumed by the probe), so the formal session may carry no
+        // headers and needs this fallback (see InheritHeaderInfo).
+        pendingSnifferHeaderSnapshot_ = sniffer->TakeHeaderInfo();
+    }
     SetActiveSniffer(nullptr);
-    // WaitResult quiesced the transport; release its prefix storage before creating a media parser.
+    // Finalize released the probe's prefix storage; on success the Downloader transport itself
+    // was kept alive (Finalize skips ForceClose) and taken above for session reuse.
     sniffer.reset();
     if (!ok) {
         SaveProbeFailure(failure, probeUrl, localManifest);
     }
     if (!ok || isInterruptNeeded_.load() || sourceClosed_.load()) {
         LogRoute("probe_vetoed", !ok ? "probe_unsuccessful" : "closed_or_interrupted", "probe");
+        // Release the taken sniffer Downloader promptly; its session will not be reused.
+        pendingSnifferDownloader_.reset();
+        pendingSnifferHeaderSnapshot_ = {};
         return nullptr;
     }
     return result;
@@ -537,6 +616,19 @@ void HttpSourcePlugin::SetDownloaderBySource(std::shared_ptr<MediaSource> source
         "created=%{public}d media=%{public}" PRIu64, routeId_.load(), static_cast<int32_t>(result->type), result->isFlv,
         downloader != nullptr, downloader != nullptr ? downloader->GetLogId() : 0);
     FALSE_RETURN_MSG(downloader != nullptr, "create downloader failed");
+    // Inject the sniffer's Downloader (live RCP session) into the newly created MediaDownloader.
+    // Must happen before Open() so the first media request reuses the probe's TCP/TLS connection.
+    if (pendingSnifferDownloader_ != nullptr) {
+        downloader->InjectDownloader(pendingSnifferDownloader_);
+        pendingSnifferDownloader_.reset();
+    }
+    // Inherit the probe session's parsed header as a missing-field fallback for the formal
+    // session (headerless app-loader sessions derive isChunked=true from contentLen=0 and
+    // hit a premature EOS). Must happen before Open().
+    if (pendingSnifferHeaderSnapshot_.fileContentLen > 0) {
+        downloader->InheritHeaderInfo(pendingSnifferHeaderSnapshot_);
+        pendingSnifferHeaderSnapshot_ = {};
+    }
     protocolType_.store(result->type);
     if (!SetDownloader(downloader)) {
         protocolType_.store(StreamProtocolType::HTTP);
@@ -686,12 +778,12 @@ void HttpSourcePlugin::SetInterruptState(bool isInterruptNeeded)
     }
 }
 
-Status HttpSourcePlugin::SeekTo(uint64_t offset)
+Status HttpSourcePlugin::SeekTo(uint64_t offset, bool isManualSeek)
 {
     auto downloader = GetDownloader();
     FALSE_RETURN_V(downloader != nullptr, Status::ERROR_NULL_POINTER);
     MediaAVCodec::AVCodecTrace trace("HttpSourcePlugin::SeekTo");
-    MEDIA_LOG_I("SeekTo enter, offset = " PUBLIC_LOG_U64, offset);
+    MEDIA_LOG_I("SeekTo enter, offset = " PUBLIC_LOG_U64 ", isManualSeek = %{public}d", offset, isManualSeek);
     MEDIA_LOG_I("SeekTo enter, content length = " PUBLIC_LOG_ZU, downloader->GetContentLength());
     FALSE_RETURN_V(downloader->GetSeekable() == Seekable::SEEKABLE, Status::ERROR_INVALID_OPERATION);
     if (offset > downloader->GetContentLength() && downloader->GetContentLength() != 0) {
@@ -708,7 +800,7 @@ Status HttpSourcePlugin::SeekTo(uint64_t offset)
         FALSE_RETURN_V(offset <= downloader->GetContentLength(), Status::ERROR_INVALID_PARAMETER);
     }
     bool isSeekHit = false;
-    FALSE_RETURN_V(downloader->SeekToPos(offset, isSeekHit), Status::ERROR_UNKNOWN);
+    FALSE_RETURN_V(downloader->SeekToPos(offset, isSeekHit, isManualSeek), Status::ERROR_UNKNOWN);
     return Status::OK;
 }
 
@@ -761,6 +853,9 @@ void HttpSourcePlugin::CloseUri(bool isAsync)
     if (!isAsync) {
         SetDownloader(nullptr);
     }
+    // Drop any pending sniffer handover state; this source will not reach SetDownloaderBySource.
+    pendingSnifferDownloader_.reset();
+    pendingSnifferHeaderSnapshot_ = {};
     uri_.clear();
     protocolType_.store(StreamProtocolType::HTTP);
 }

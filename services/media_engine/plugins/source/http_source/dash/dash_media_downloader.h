@@ -62,6 +62,7 @@ public:
     std::vector<SeekRange> GetSeekableRanges() const override;
     void SetCallback(const std::shared_ptr<Callback>& cb) override;
     void SetStatusCallback(StatusCallbackFunc cb) override;
+    bool GetStartedStatus() override;
     std::vector<uint32_t> GetBitRates() override;
     bool SelectBitRate(uint32_t bitrate) override;
     Status SelectStream(int32_t streamId) override;
@@ -81,6 +82,7 @@ public:
     void GetPlaybackInfo(PlaybackInfo& playbackInfo) override;
     uint64_t GetBufferSize() const override;
     bool GetPlayable() override;
+    bool GetBufferingTimeOut() override;
     void SetAppUid(int32_t appUid) override;
     void NotifyInitSuccess() override;
     uint64_t GetMemorySize() override;
@@ -88,11 +90,17 @@ public:
     Status StopBufferring(bool isAppBackground) override;
     void GetDownloadInfo(DownloadInfo& downloadInfo) override;
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) override;
+    void InjectDownloader(std::shared_ptr<Downloader> downloader) override;
 
 private:
     void ReceiveMpdStreamInitEvent();
     void ReceiveMpdParseOkEvent();
+    void PostBufferingEvent(int streamId, BufferingInfoType type);
+    void PostBufferingPercentEvent();
+    void UpdateBufferingFlag(const std::shared_ptr<DashStreamDescription>& streamDesc, BufferingInfoType type);
     void VideoSegmentDownloadFinished(int streamId);
+    bool FinishPendingSwitchSegment(int& downloadStreamId);
+    bool TryAutoSelectBitrate(int streamId);
     void GetSegmentToDownload(int downloadStreamId, bool streamSwitchFlag);
     bool FindNextDownloadableSegment(const std::shared_ptr<DashSegmentDownloader> &segmentDownloader,
         int32_t downloadStreamId, std::shared_ptr<DashSegment> &segment, DashMpdGetRet &ret);
@@ -154,7 +162,7 @@ private:
     ThreadSafeContainer<std::vector<std::shared_ptr<DashSegmentDownloader>>> segmentDownloaders_;
 
     std::atomic<bool> isInterruptNeeded_{false};
-    bool isAutoSelectBitrate_ {false};
+    std::atomic<bool> isAutoSelectBitrate_ {false};
     std::atomic<bool> downloadErrorState_ {false};
     std::atomic<bool> downloadErrorHandled_ {false};
     int64_t breakpoint_ {0};
@@ -172,6 +180,11 @@ private:
     PendingPeriodSwitch pendingAudioSwitch_;
     std::mutex parseSidxMutex_;
     uint64_t expectDuration_{0};
+    std::mutex bufferingMutex_;
+    uint32_t bufferingFlag_{0};
+    std::atomic<uint32_t> lastBufferingPercent_{0};
+    double bufferDurationForPlaying_ {0};
+
     std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader_ {nullptr};
     std::shared_ptr<DownloadMetricsInfo> downloadMetricsInfo_ {nullptr};
     std::shared_ptr<OHOS::MediaAVCodec::SourceStatisticsReportInfo> reportInfo_ {nullptr};

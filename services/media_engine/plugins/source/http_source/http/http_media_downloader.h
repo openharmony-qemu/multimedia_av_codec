@@ -23,6 +23,7 @@
 #include <mutex>
 #include <unistd.h>
 #include <shared_mutex>
+#include <deque>
 #include "avcodec_dfx_component.h"
 #include "timer.h"
 #include "osal/utils/ring_buffer.h"
@@ -36,6 +37,8 @@
 #include "osal/task/mutex.h"
 #include "osal/task/condition_variable.h"
 #include "download/download_metrics_info.h"
+#include "http/secondary_buffer.h"
+#include "http/dual_buffer_controller.h"
 
 namespace OHOS {
 namespace Media {
@@ -56,7 +59,7 @@ public:
     void Pause() override;
     void Resume() override;
     Status Read(unsigned char* buff, ReadDataInfo& readDataInfo) override;
-    bool SeekToPos(int64_t offset, bool& isSeekHit) override;
+    bool SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek = false) override;
     size_t GetContentLength() const override;
     int64_t GetDuration() const override;
     Seekable GetSeekable() const override;
@@ -64,6 +67,7 @@ public:
     void SetMediaDuration(int64_t duration) override;
     void SetCallback(const std::shared_ptr<Callback>& cb) override;
     void SetStatusCallback(StatusCallbackFunc cb) override;
+    bool GetStartedStatus() override;
     void SetReadBlockingFlag(bool isReadBlockingAllowed) override;
     void SetDemuxerState(int32_t streamId) override;
     void SetDownloadErrorState() override;
@@ -74,13 +78,16 @@ public:
     RingBuffer& GetBuffer();
     bool GetReadFrame();
     bool GetDownloadErrorState();
+    bool HasAppSourceLoader() const { return sourceLoader_ != nullptr; }
     StatusCallbackFunc GetStatusCallbackFunc();
     std::pair<int32_t, int32_t> GetDownloadRateAndSpeed();
     void OnWriteBuffer(uint32_t len);
     void DownloadReport();
     Status SetCurrentBitRate(int32_t bitRate, int32_t streamID) override;
+    void UpdateCachedPercent(BufferingInfoType infoType);
     uint64_t GetBufferSize() const override;
     bool GetPlayable() override;
+    bool GetBufferingTimeOut() override;
     bool GetReadTimeOut(bool isDelay) override;
     void SetAppUid(int32_t appUid) override;
     Status StopBufferring(bool isAppBackground) override;
@@ -120,13 +127,23 @@ public:
     std::string GetCurUrl() override;
     Status GetStreamInfo(std::vector<StreamInfo>& streams, bool isUpdate = false) override;
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) override;
+    void InjectDownloader(std::shared_ptr<Downloader> downloader) override;
+    void InheritHeaderInfo(const HeaderInfoSnapshot& snapshot) override;
 
 private:
     uint32_t SaveData(uint8_t* data, uint32_t len, bool notBlock);
+    // Build the formal HTTP_MEDIA_DATA download request: weak-ref guarded callbacks (saveData /
+    // statusCallback / downloadDone), RequestInfo assembly and per-request attributes. Pure factory:
+    // does not enqueue or start anything, callers keep the download orchestration in Open.
+    std::shared_ptr<DownloadRequest> CreateMediaDataRequest(const std::string& url,
+        const std::map<std::string, std::string>& httpHeader);
     bool EnsureCacheBufferInited();
     uint32_t SaveCacheBufferData(uint8_t* data, uint32_t len, bool notBlock);
+    bool WaitForCacheBufferWritable();
+    bool ShouldDropDataDuringSeek() const;
     Status ReadDelegate(unsigned char* buff, ReadDataInfo& readDataInfo);
     uint32_t SaveRingBufferData(uint8_t* data, uint32_t len);
+    void OnClientErrorEvent();
     Status CheckIsEosRingBuffer(unsigned char* buff, ReadDataInfo& readDataInfo);
     Status CheckIsEosCacheBuffer(unsigned char* buff, ReadDataInfo& readDataInfo);
     bool HandleSeekHit(int64_t offset);
@@ -141,26 +158,43 @@ private:
     Status HandleRingBuffer(unsigned char* buff, ReadDataInfo& readDataInfo);
     Status HandleCacheBuffer(unsigned char* buff, ReadDataInfo& readDataInfo);
 
+    bool HandleBuffering();
+    bool StartBuffering(unsigned int& wantReadLength);
     uint64_t GetCurrentBufferSize() const;
+    bool HandleBreak();
     bool ChangeDownloadPos(bool isSeekHit);
+    void UpdateWaterLineAbove();
+    size_t CalcWaterLineAbove();
+    void ClampWaterLineAbove();
     void HandleCachedDuration();
+    bool CheckBufferingOneSeconds();
     double CalculateCurrentDownloadSpeed();
+    float GetCacheDuration(float ratio);
     void HandleDownloadWaterLine();
     void UpdateMinAndMaxReadOffset();
     void UpdateOffsetThresholds(uint64_t readOffsetTmp);
+    bool IsStartDurationOfFlvMultiStream();
+    bool StartBufferingCheck(unsigned int& wantReadLength);
+    bool CheckFirstFrameBuffering(unsigned int& wantReadLength);
+    size_t CalcCacheWaterLine(unsigned int wantReadLength);
     bool ClearHasReadBuffer();
     void ClearCacheBuffer();
     void CheckDownloadPos(unsigned int wantReadLength);
+    void HandleWaterline();
     bool CacheBufferFullLoop();
-    bool HandleCacheBufferFull();
+    bool IsNeedBufferForPlaying();
     uint32_t SaveCacheBufferDataNotblock(uint8_t* data, uint32_t len);
     void AddParamForUrl(std::string& url, const std::string& key, const std::string& value);
     void ChooseStreamByResolution();
     bool CheckLoopTimeout(int64_t startLoopTime);
+    bool CheckAutoSelectBitrate();
+    uint64_t CalcAverageSpeed();
+    uint32_t CalcDesiredBitRate(uint64_t aveSpeed);
     void ReportBitRate();
     bool IsAutoSelectConditionOk();
     void WaitCacheBufferInit();
     void UpdateDownloadFinished(const std::string &url, const std::string& location);
+    StatusCallbackFunc BuildRealStatusCallback(const std::weak_ptr<HttpMediaDownloader>& weakDownloader);
     void SetDownloadRequest(std::shared_ptr<DownloadRequest> downloadRequest);
     std::shared_ptr<DownloadRequest> GetDownloadRequest() const;
     void SetDownloader(std::shared_ptr<Downloader> downloader);
@@ -171,6 +205,9 @@ private:
     std::shared_ptr<RingBuffer> ringBuffer_;
     std::shared_ptr<CacheMediaChunkBufferImpl> cacheMediaBuffer_;
     std::shared_ptr<Downloader> downloader_;
+    std::shared_ptr<Downloader> selfDownloader_; // saved during InjectDownloader for fallback
+    HeaderInfoSnapshot inheritedHeaderSnapshot_ {}; // probe session's parsed header, headerless-session fallback
+    bool hasInheritedHeader_ {false}; // valid when inheritedHeaderSnapshot_ carries a usable file length
     std::shared_ptr<DownloadRequest> downloadRequest_;
     Mutex mutex_;
     mutable std::shared_mutex downloaderMutex_;
@@ -178,6 +215,9 @@ private:
     ConditionVariable cvReadWrite_;
     std::weak_ptr<Callback> callback_;
     StatusCallbackFunc statusCallback_ {nullptr};
+    std::atomic<bool> aboveWaterline_ {false};
+    std::atomic<bool> startedPlayStatus_ {false};
+    std::atomic<bool> isTimeOut_ {false};
     std::atomic<bool> downloadErrorState_ {false};
     size_t totalBufferSize_ {0};
     SteadyClock steadyClock_;
@@ -196,7 +236,7 @@ private:
     std::atomic<uint64_t> dataUsage_ {0};
     bool isRingBuffer_ {false};
     bool isFlvContent_ {false};
-    size_t readOffset_ {0};
+    std::atomic<size_t> readOffset_ {0};
     std::atomic<size_t> writeOffset_ {0};
     std::atomic<bool> canWrite_ {true};
     std::atomic<bool> isNeedClean_ {false};
@@ -206,6 +246,8 @@ private:
     std::atomic<bool> isInterrupt_ {false};
     std::atomic<bool> isInterruptNeeded_{false};
 
+    std::atomic<size_t> waterLineAbove_ {0};
+    std::atomic<bool> isBuffering_ {false};
     std::atomic<bool> isFirstFrameArrived_ {false};
 
     struct RecordData {
@@ -221,11 +263,14 @@ private:
     uint64_t totalDownloadDuringTime_ {0};
     std::atomic<int32_t> currentBitRate_ {0};
     uint64_t lastDurationRecord_ {0};
+    uint64_t lastCachedSize_ {0};
+    std::atomic<bool> isBufferingStart_ {false};
     std::shared_ptr<WriteBitrateCaculator> writeBitrateCaculator_;
 
     std::atomic<int64_t> mediaDuration_ {0};
 
     std::atomic<size_t> wantedReadLength_ {0};
+    std::atomic<size_t> bufferingTime_ {0};
     std::atomic<size_t> readTime_ {0};
 
     uint64_t minReadOffset_ {0};
@@ -236,9 +281,18 @@ private:
 
     std::atomic<bool> isLargeOffsetSpan_ {false};
     int32_t stateChangeCount_ {0};
+    FairMutex bufferingEndMutex_ {};
+    ConditionVariable bufferingEndCond_;
+    std::mutex offsetMutex_ {};
     std::atomic<bool> isSeekWait_ {false};
     std::atomic<bool> isReportedErrorCode_ {false};
     std::atomic<bool> isNeedClearHasRead_ {false};
+    std::atomic<int32_t> expectOffset_ {-1};
+    std::atomic<int32_t> initCacheSize_ {-1};
+    Mutex initCacheMutex_ {};
+    double bufferDurationForPlaying_ {0};
+    uint64_t waterlineForPlaying_ {0};
+    std::atomic<bool> isDemuxerInitSuccess_ {false};
     std::atomic<bool> isTimeoutErrorNotified_ {false};
     size_t timeoutInterval_ = 0;
     std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader_;
@@ -251,6 +305,7 @@ private:
     uint64_t cachedDuration_ {0};
     std::atomic<bool> isAllowResume_ {false};
     int64_t flvStartPts_ {0};
+    uint64_t extraCache_ {0};
     MediaStreamList playMediaStreams_;
     std::atomic<bool> isSelectingBitrate_ {false};
     std::shared_ptr<PlayMediaStream> defaultStream_ {nullptr};
@@ -264,6 +319,14 @@ private:
     std::shared_ptr<DownloadMetricsInfo> downloadMetricsInfo_ {nullptr};
     std::shared_ptr<OHOS::MediaAVCodec::SourceStatisticsReportInfo> reportInfo_ {nullptr};
     std::atomic<bool> isLive_ {false};
+
+    // 保存 Open 时的 URL 和 httpHeader 供副缓冲区使用
+    std::string url_;
+    std::map<std::string, std::string> httpHeader_;
+
+    // 双缓冲区控制器（状态模式）
+    friend class DualBufferController;
+    std::unique_ptr<DualBufferController> dualBuffer_;
 };
 }
 }

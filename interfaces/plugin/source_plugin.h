@@ -189,7 +189,7 @@ public:
      *  @retval OK: Plugin SeekTo succeeded.
      *  @retval ERROR_INVALID_DATA: The offset is invalid.
      */
-    virtual Status SeekTo(uint64_t offset) = 0;
+    virtual Status SeekTo(uint64_t offset, bool isManualSeek = false) = 0;
 
     Status Reset() override = 0;
 

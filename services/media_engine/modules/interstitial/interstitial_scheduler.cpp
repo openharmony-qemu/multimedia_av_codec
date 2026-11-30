@@ -38,13 +38,19 @@ InterstitialScheduler::~InterstitialScheduler()
 
 void InterstitialScheduler::SetSyncCenter(std::shared_ptr<MediaSyncManager> syncCenter)
 {
-    syncCenter_ = std::move(syncCenter);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        syncCenter_ = std::move(syncCenter);
+    }
     MEDIA_LOG_I("SetSyncCenter OK");
 }
 
 void InterstitialScheduler::SetNotifyCallback(NotifyCallback callback)
 {
-    notifyCallback_ = std::move(callback);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        notifyCallback_ = std::move(callback);
+    }
     MEDIA_LOG_I("SetNotifyCallback OK");
 }
 
@@ -65,6 +71,7 @@ void InterstitialScheduler::CollectEvent(const std::shared_ptr<MediaAVCodec::AVT
 {
     FALSE_RETURN_MSG(metadata != nullptr, "CollectEvent: metadata is null");
 
+    NotifyCallback notifyCallback;
     bool immediateNotify = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -83,17 +90,23 @@ void InterstitialScheduler::CollectEvent(const std::shared_ptr<MediaAVCodec::AVT
             pendingEvents_.back().notified = true;
             immediateNotify = true;
         }
+        notifyCallback = notifyCallback_;
     }
-    if (immediateNotify && notifyCallback_) {
-        notifyCallback_(metadata);
+    if (immediateNotify && notifyCallback) {
+        notifyCallback(metadata);
     }
     MEDIA_LOG_I("collected event id=%{public}s, startMs=" PUBLIC_LOG_D64, metadata->id.c_str(), metadata->start);
 }
 
 void InterstitialScheduler::OnPlaybackTick()
 {
-    FALSE_RETURN_MSG(syncCenter_ != nullptr, "OnPlaybackTick: syncCenter is null");
-    int64_t currentPosMs = syncCenter_->GetMediaTimeNow() / US_PER_MS;
+    std::shared_ptr<MediaSyncManager> syncCenter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        syncCenter = syncCenter_;
+    }
+    FALSE_RETURN_MSG(syncCenter != nullptr, "OnPlaybackTick: syncCenter is null");
+    int64_t currentPosMs = syncCenter->GetMediaTimeNow() / US_PER_MS;
     if (currentPosMs <= 0) {
         return;
     }
@@ -129,6 +142,7 @@ void InterstitialScheduler::OnStop()
 void InterstitialScheduler::CheckAndNotify(int64_t currentPosMs)
 {
     std::vector<std::shared_ptr<MediaAVCodec::AVTimedMetaData>> toNotify;
+    NotifyCallback notifyCallback;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& entry : pendingEvents_) {
@@ -142,11 +156,12 @@ void InterstitialScheduler::CheckAndNotify(int64_t currentPosMs)
                     entry.metadata->id.c_str(), entry.metadata->start);
             }
         }
+        notifyCallback = notifyCallback_;
     }
 
     for (const auto& meta : toNotify) {
-        if (notifyCallback_) {
-            notifyCallback_(meta);
+        if (notifyCallback) {
+            notifyCallback(meta);
         }
     }
 }

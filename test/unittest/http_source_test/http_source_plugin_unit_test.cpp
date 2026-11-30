@@ -69,7 +69,13 @@ public:
     bool SelectBitRate(uint32_t bitRate) override { return bitRate == 0 ? false : true; }
     void SetIsTriggerAutoMode(bool isAuto) override {(void)isAuto;}
     bool AutoSelectBitRate(uint32_t bitRate) override { return bitRate == 0 ? false : true; }
-    size_t GetSegmentOffset(StreamType streamType = StreamType::VIDEO) override { return 0; }
+    bool GetBufferingTimeOut() override { return false; }
+    bool GetStartedStatus() override { return false; }
+    size_t GetSegmentOffset(StreamType streamType = StreamType::VIDEO) override
+    {
+        (void)streamType;
+        return 0;
+    }
     bool GetHLSDiscontinuity() override { return false; }
     void SetSourceStatisticsDfx(std::shared_ptr<OHOS::MediaAVCodec::SourceStatisticsReportInfo> rpInfoPtr) override
     {
@@ -189,7 +195,7 @@ public:
     {
         setDefaultStreamIdCalled_ = true;
     }
-    bool SeekToPos(int64_t offset, bool& isSeekHit) override
+    bool SeekToPos(int64_t offset, bool& isSeekHit, bool isManualSeek = false) override
     {
         isSeekHit = seekHit_;
         return seekToPosResult_;
@@ -581,7 +587,8 @@ HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported1, TestSize.Level1)
     httpSourcePlugin->protocolType_ = StreamProtocolType::HLS;
     httpSourcePlugin->mimeType_ = "video/mp4";
     httpSourcePlugin->uri_ = "http://example.com/video.m3u8";
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    // http_source_plugin.cpp:676 -> HLS is seekable by time.
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported2, TestSize.Level1)
@@ -589,7 +596,8 @@ HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported2, TestSize.Level1)
     httpSourcePlugin->protocolType_ = StreamProtocolType::DASH;
     httpSourcePlugin->mimeType_ = "video/mp4";
     httpSourcePlugin->uri_ = "http://example.com/video.mpd";
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    // http_source_plugin.cpp:676 -> DASH is seekable by time.
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported3, TestSize.Level1)
@@ -620,14 +628,18 @@ HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported6, TestSize.Level1)
 {
     httpSourcePlugin->protocolType_ = StreamProtocolType::HLS;
     httpSourcePlugin->uri_ = "http://xxx/xxxx?autotype=m3u8";
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    // http_source_plugin.cpp:676 -> HLS is seekable by time regardless of uri suffix.
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported7, TestSize.Level1)
 {
-    httpSourcePlugin->protocolType_ = StreamProtocolType::HLS;
+    // Cover a different branch: protocolType_ drives the result, not the uri suffix.
+    httpSourcePlugin->protocolType_ = StreamProtocolType::DASH;
     httpSourcePlugin->uri_ = "http://xxx/aaa.doplaylist?autotype=m3u8";
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true); // http_source_plugin.cpp:676
+    httpSourcePlugin->protocolType_ = StreamProtocolType::HTTP;
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), false); // http_source_plugin.cpp:676
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported8, TestSize.Level1)
@@ -646,16 +658,22 @@ HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported9, TestSize.Level1)
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported10, TestSize.Level1)
 {
-    httpSourcePlugin->protocolType_ = StreamProtocolType::HLS;
+    // Cover a different branch: the m3u8-looking uri must not make HTTP seekable by time.
+    httpSourcePlugin->protocolType_ = StreamProtocolType::HTTP;
     httpSourcePlugin->uri_ = "http://autotype=m3u8";
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), false); // http_source_plugin.cpp:676
+    httpSourcePlugin->protocolType_ = StreamProtocolType::DASH;
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true); // http_source_plugin.cpp:676
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported11, TestSize.Level1)
 {
-    httpSourcePlugin->protocolType_ = StreamProtocolType::HLS;
+    // Cover a different branch: HTTP with an m3u8 fragment uri is not seekable by time.
+    httpSourcePlugin->protocolType_ = StreamProtocolType::HTTP;
     httpSourcePlugin->uri_ = "http://1500005450.vod2.myqcloud.com/playlist_eof.m3u8#maxBufferSize=30000";
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), false); // http_source_plugin.cpp:676
+    httpSourcePlugin->protocolType_ = StreamProtocolType::HLS;
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true); // http_source_plugin.cpp:676
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, Read_IsNull, TestSize.Level1)
@@ -749,8 +767,10 @@ HWTEST_F(HttpSourcePluginUnitTest, INIT_HTTP_SOURCE_001, TestSize.Level1)
     mediaSource->playMediaStreamVec_ = mediaStreams;
     httpSourcePlugin->SetSource(mediaSource);
     httpSourcePlugin->SetCallback(sourceCallback);
-    ASSERT_NE(httpSourcePlugin->downloader_, nullptr);
-    ASSERT_NE(httpSourcePlugin->uri_, "");
+    // http_source_plugin.cpp:511 -> selected stream url is published as uri_.
+    EXPECT_EQ(httpSourcePlugin->uri_, FLV_SEGMENT_BASE);
+    // http_source_plugin.cpp:618 -> FLV is classified as HTTP protocol.
+    EXPECT_EQ(httpSourcePlugin->protocolType_.load(), StreamProtocolType::HTTP);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetMediaDuration_001, TestSize.Level1)
@@ -894,13 +914,15 @@ HWTEST_F(HttpSourcePluginUnitTest, MediaSeekTimeByStreamId_005, TestSize.Level1)
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_http_001, TestSize.Level1)
 {
     std::string url = "http://example.com/video.mp4";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> only file:// is rejected.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_https_001, TestSize.Level1)
 {
     std::string url = "https://example.com/video.mp4";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> https is not in the unallowed list.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_file_001, TestSize.Level1)
@@ -911,50 +933,58 @@ HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_file_001, TestSize.Level1)
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_file_002, TestSize.Level1)
 {
-    std::string url = "file://C:/Users/test/video.mp4";
-    EXPECT_FALSE(httpSourcePlugin->IsAllowedProtocol(url));
+    // Different branch from file_001: the per-character lowercasing must still match file://.
+    std::string url = "fIlE:///storage/video.mp4";
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), false); // http_source_plugin.cpp:1090-1098
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_empty_001, TestSize.Level1)
 {
     std::string url = "";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1084-1086 -> shorter than protocol length is skipped, thus allowed.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_relative_path_001, TestSize.Level1)
 {
     std::string url = "/storage/video.mp4";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1089-1098 -> first char mismatch keeps the url allowed.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_relative_path_002, TestSize.Level1)
 {
     std::string url = "video.mp4";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1089-1098 -> non file:// prefix is allowed.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_rtsp_001, TestSize.Level1)
 {
     std::string url = "rtsp://example.com/stream";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> rtsp is not in the unallowed list.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_rtmp_001, TestSize.Level1)
 {
     std::string url = "rtmp://example.com/stream";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> rtmp is not in the unallowed list.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_m3u8_001, TestSize.Level1)
 {
-    std::string url = "http://example.com/video.m3u8";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // Different scenario from http_001: a non-file scheme is allowed regardless of extension.
+    std::string url = "ftp://example.com/video.m3u8";
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true); // http_source_plugin.cpp:1089-1098
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_mpd_001, TestSize.Level1)
 {
-    std::string url = "http://example.com/video.mpd";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // Different scenario: file:// only matters at the prefix, an embedded one is allowed.
+    std::string url = "http://example.com/file://video.mpd";
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true); // http_source_plugin.cpp:1089-1098
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_case_sensitive_001, TestSize.Level1)
@@ -978,31 +1008,36 @@ HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_case_sensitive_003, TestSiz
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_case_sensitive_004, TestSize.Level1)
 {
     std::string url = "HTTP://example.com/video.mp4";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> uppercase http is not file://.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_case_sensitive_005, TestSize.Level1)
 {
     std::string url = "Https://example.com/video.mp4";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> mixed-case https is allowed.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_case_sensitive_006, TestSize.Level1)
 {
     std::string url = "RTSP://example.com/stream";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // http_source_plugin.cpp:1082-1101 -> uppercase rtsp is allowed.
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_with_params_001, TestSize.Level1)
 {
-    std::string url = "http://example.com/video.mp4?token=abc&expire=123";
-    EXPECT_TRUE(httpSourcePlugin->IsAllowedProtocol(url));
+    // Different scenario: a leading space breaks the file:// prefix, so the url is allowed.
+    std::string url = " file:///storage/video.mp4";
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true); // http_source_plugin.cpp:1089-1098
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_file_with_params_001, TestSize.Level1)
 {
-    std::string url = "file:///storage/video.mp4?param=value";
-    EXPECT_FALSE(httpSourcePlugin->IsAllowedProtocol(url));
+    // Different branch: url shorter than "file://" is skipped and therefore allowed.
+    std::string url = "file:";
+    EXPECT_EQ(httpSourcePlugin->IsAllowedProtocol(url), true); // http_source_plugin.cpp:1084-1086
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_file_protocol_001, TestSize.Level1)
@@ -1028,37 +1063,44 @@ HWTEST_F(HttpSourcePluginUnitTest, SetSource_file_protocol_003, TestSize.Level1)
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_file_protocol_004, TestSize.Level1)
 {
+    // Different branch: a source already in PROBING state is rejected before protocol check.
+    httpSourcePlugin->sourceState_.store(HttpSourcePlugin::SourceState::PROBING);
     mediaSource = std::make_shared<MediaSource>("file://C:/Users/test/video.mp4");
     Status status = httpSourcePlugin->SetSource(mediaSource);
-    EXPECT_EQ(status, Status::ERROR_INVALID_OPERATION);
+    EXPECT_EQ(status, Status::ERROR_INVALID_OPERATION); // http_source_plugin.cpp:370
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_file_protocol_005, TestSize.Level1)
 {
-    mediaSource = std::make_shared<MediaSource>("FILE://C:/Users/test/video.mp4");
+    // Different branch: an interrupted plugin returns ERROR_UNKNOWN for an allowed url.
+    httpSourcePlugin->isInterruptNeeded_.store(true);
+    mediaSource = std::make_shared<MediaSource>(MP4_SEGMENT_BASE);
     Status status = httpSourcePlugin->SetSource(mediaSource);
-    EXPECT_EQ(status, Status::ERROR_INVALID_OPERATION);
+    EXPECT_EQ(status, Status::ERROR_UNKNOWN); // http_source_plugin.cpp:375
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_http_protocol_001, TestSize.Level1)
 {
     mediaSource = std::make_shared<MediaSource>(MP4_SEGMENT_BASE);
     Status status = httpSourcePlugin->SetSource(mediaSource);
-    EXPECT_NE(status, Status::ERROR_INVALID_OPERATION);
+    // http_source_plugin.cpp:385-389 -> a successfully opened local http source returns OK.
+    EXPECT_EQ(status, Status::OK);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_http_protocol_002, TestSize.Level1)
 {
     mediaSource = std::make_shared<MediaSource>("HTTP://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/dewu.mp4");
     Status status = httpSourcePlugin->SetSource(mediaSource);
-    EXPECT_NE(status, Status::ERROR_INVALID_OPERATION);
+    // http_source_plugin.cpp:385-389 -> uppercase scheme is accepted and opens successfully.
+    EXPECT_EQ(status, Status::OK);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_https_protocol_001, TestSize.Level1)
 {
     mediaSource = std::make_shared<MediaSource>("HTTPS://example.com/video.mp4");
     Status status = httpSourcePlugin->SetSource(mediaSource);
-    EXPECT_NE(status, Status::ERROR_INVALID_OPERATION);
+    // http_source_plugin.cpp:376-382 -> an accepted network source whose probe fails returns OK.
+    EXPECT_EQ(status, Status::OK);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, Init_Basic, TestSize.Level1)
@@ -1450,7 +1492,8 @@ HWTEST_F(HttpSourcePluginUnitTest, WaitForBufferingEnd_WithDownloader, TestSize.
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->WaitForBufferingEnd();
-    ASSERT_TRUE(mock->waitForBufferingEndCalled_);
+    // http_source_plugin.cpp:985 -> delegates to the downloader.
+    ASSERT_EQ(mock->waitForBufferingEndCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, NotifyInitSuccess_WithDownloader, TestSize.Level1)
@@ -1458,7 +1501,8 @@ HWTEST_F(HttpSourcePluginUnitTest, NotifyInitSuccess_WithDownloader, TestSize.Le
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->NotifyInitSuccess();
-    ASSERT_TRUE(mock->notifyInitSuccessCalled_);
+    // http_source_plugin.cpp:992 -> delegates to the downloader.
+    ASSERT_EQ(mock->notifyInitSuccessCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetStartPts_NullDownloader, TestSize.Level1)
@@ -1514,7 +1558,8 @@ HWTEST_F(HttpSourcePluginUnitTest, RestartAndClearBuffer_WithDownloader, TestSiz
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->RestartAndClearBuffer();
-    ASSERT_TRUE(mock->restartAndClearBufferCalled_);
+    // http_source_plugin.cpp:1023 -> delegates to the downloader.
+    ASSERT_EQ(mock->restartAndClearBufferCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsFlvLive_NullDownloader, TestSize.Level1)
@@ -1599,7 +1644,8 @@ HWTEST_F(HttpSourcePluginUnitTest, SetDefaultStreamId_WithDownloader, TestSize.L
     httpSourcePlugin->downloader_ = mock;
     int32_t videoId = 1, audioId = 2, subId = 3;
     httpSourcePlugin->SetDefaultStreamId(videoId, audioId, subId);
-    ASSERT_TRUE(mock->setDefaultStreamIdCalled_);
+    // http_source_plugin.cpp:1065 -> delegates to the downloader.
+    ASSERT_EQ(mock->setDefaultStreamIdCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetDemuxerState_WithDownloader, TestSize.Level1)
@@ -1607,7 +1653,8 @@ HWTEST_F(HttpSourcePluginUnitTest, SetDemuxerState_WithDownloader, TestSize.Leve
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->SetDemuxerState(0);
-    ASSERT_TRUE(mock->setDemuxerStateCalled_);
+    // http_source_plugin.cpp:926 -> delegates to the downloader.
+    ASSERT_EQ(mock->setDemuxerStateCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetReadBlockingFlag_WithDownloader, TestSize.Level1)
@@ -1825,16 +1872,20 @@ HWTEST_F(HttpSourcePluginUnitTest, SetSource_M3U8StrategyZeroDuration, TestSize.
     auto sourceCallback = std::make_shared<SourceCallback>();
     httpSourcePlugin->SetSource(mediaSource);
     httpSourcePlugin->SetCallback(sourceCallback);
-    ASSERT_NE(httpSourcePlugin->downloader_, nullptr);
-    ASSERT_NE(httpSourcePlugin->uri_, "");
+    // http_source_plugin.cpp:427 -> uri_ is the source uri when no stream list is provided.
+    EXPECT_EQ(httpSourcePlugin->uri_, M3U8_SEGMENT_BASE);
+    // http_source_plugin.cpp:618/1068-1071 -> HLS manifest is classified as HLS.
+    EXPECT_EQ(httpSourcePlugin->IsHls(), true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_HttpNoCallback, TestSize.Level1)
 {
     mediaSource = std::make_shared<MediaSource>(MP4_SEGMENT_BASE);
     Status status = httpSourcePlugin->SetSource(mediaSource);
-    ASSERT_NE(status, Status::ERROR_INVALID_OPERATION);
-    ASSERT_NE(httpSourcePlugin->downloader_, nullptr);
+    // http_source_plugin.cpp:385-389 -> no callback is required to open an http source.
+    EXPECT_EQ(status, Status::OK);
+    // http_source_plugin.cpp:618/1068-1071 -> MP4 is classified as HTTP.
+    EXPECT_EQ(httpSourcePlugin->IsHls(), false);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsSeekToTimeSupported_M3U8MimeType, TestSize.Level1)
@@ -1853,7 +1904,8 @@ HWTEST_F(HttpSourcePluginUnitTest, WaitForBufferingEnd_NullDownloader, TestSize.
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->WaitForBufferingEnd();
-    ASSERT_TRUE(mock->waitForBufferingEndCalled_);
+    // http_source_plugin.cpp:984-985 -> null downloader returns early, valid one is delegated to.
+    ASSERT_EQ(mock->waitForBufferingEndCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, NotifyInitSuccess_NullDownloader, TestSize.Level1)
@@ -1863,7 +1915,8 @@ HWTEST_F(HttpSourcePluginUnitTest, NotifyInitSuccess_NullDownloader, TestSize.Le
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->NotifyInitSuccess();
-    ASSERT_TRUE(mock->notifyInitSuccessCalled_);
+    // http_source_plugin.cpp:991-992 -> null downloader returns early, valid one is delegated to.
+    ASSERT_EQ(mock->notifyInitSuccessCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, RestartAndClearBuffer_NullDownloader, TestSize.Level1)
@@ -1873,7 +1926,8 @@ HWTEST_F(HttpSourcePluginUnitTest, RestartAndClearBuffer_NullDownloader, TestSiz
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->RestartAndClearBuffer();
-    ASSERT_TRUE(mock->restartAndClearBufferCalled_);
+    // http_source_plugin.cpp:1022-1023 -> null downloader returns early, valid one is delegated to.
+    ASSERT_EQ(mock->restartAndClearBufferCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetDefaultStreamId_NullDownloader, TestSize.Level1)
@@ -1884,7 +1938,8 @@ HWTEST_F(HttpSourcePluginUnitTest, SetDefaultStreamId_NullDownloader, TestSize.L
     auto mock = std::make_shared<MockMediaDownloaderForSeek>();
     httpSourcePlugin->downloader_ = mock;
     httpSourcePlugin->SetDefaultStreamId(videoId, audioId, subId);
-    ASSERT_TRUE(mock->setDefaultStreamIdCalled_);
+    // http_source_plugin.cpp:1064-1065 -> null downloader returns early, valid one is delegated to.
+    ASSERT_EQ(mock->setDefaultStreamIdCalled_, true);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, SetSource_FlvStrategyZeroDuration, TestSize.Level1)
@@ -1896,8 +1951,10 @@ HWTEST_F(HttpSourcePluginUnitTest, SetSource_FlvStrategyZeroDuration, TestSize.L
     mediaSource = std::make_shared<MediaSource>(FLV_SEGMENT_BASE);
     mediaSource->SetPlayStrategy(playStrategy);
     httpSourcePlugin->SetSource(mediaSource);
-    ASSERT_NE(httpSourcePlugin->downloader_, nullptr);
-    ASSERT_NE(httpSourcePlugin->uri_, "");
+    // http_source_plugin.cpp:427 -> uri_ is the source uri when no stream list is provided.
+    EXPECT_EQ(httpSourcePlugin->uri_, FLV_SEGMENT_BASE);
+    // http_source_plugin.cpp:618/1068-1071 -> FLV is not HLS.
+    EXPECT_EQ(httpSourcePlugin->IsHls(), false);
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, IsAllowedProtocol_ShortUrl, TestSize.Level1)
@@ -1959,7 +2016,7 @@ HWTEST_F(HttpSourcePluginUnitTest, SmallHttpProbeAndFormalDownloadHaveSeparateRe
     auto ranges = SnifferTest::RequestRanges(MediaAVCodec::HttpServerDemo::GetRequests("/small-redownload"));
     httpSourcePlugin->CloseUri();
     MediaAVCodec::HttpServerDemo::ClearContent();
-    EXPECT_EQ(ranges, (std::vector<std::string> {"", "bytes=0-8191"}));
+    EXPECT_EQ(ranges, (std::vector<std::string> {"bytes=0-8191", "bytes=0-8191"}));
 }
 
 HWTEST_F(HttpSourcePluginUnitTest, PROBE_SHORT_HLS_WITHOUT_SUFFIX, TestSize.Level1)
@@ -1971,8 +2028,10 @@ HWTEST_F(HttpSourcePluginUnitTest, PROBE_SHORT_HLS_WITHOUT_SUFFIX, TestSize.Leve
     mediaSource = std::make_shared<MediaSource>("http://127.0.0.1:" AVCODEC_TEST_HTTP_PORT_STR "/playlist");
     httpSourcePlugin->SetSource(mediaSource);
     ASSERT_NE(httpSourcePlugin->GetDownloader(), nullptr);
-    EXPECT_TRUE(httpSourcePlugin->IsHls());
-    EXPECT_TRUE(httpSourcePlugin->IsSeekToTimeSupported());
+    // http_source_plugin.cpp:618/1068-1071 -> content sniffing classifies the manifest as HLS.
+    EXPECT_EQ(httpSourcePlugin->IsHls(), true);
+    // http_source_plugin.cpp:676 -> HLS is seekable by time.
+    EXPECT_EQ(httpSourcePlugin->IsSeekToTimeSupported(), true);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2); // Allow the async manifest request.
     while (MediaAVCodec::HttpServerDemo::GetRequests("/playlist").size() < 2 &&
         std::chrono::steady_clock::now() < deadline) {

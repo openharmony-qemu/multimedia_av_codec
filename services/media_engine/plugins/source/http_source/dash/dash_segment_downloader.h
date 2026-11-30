@@ -33,6 +33,8 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace HttpPlugin {
+constexpr uint32_t BUFFERING_PERCENT_FULL = 100;
+
 enum DashReadRet {
     DASH_READ_FAILED = 0,
     DASH_READ_OK = 1,
@@ -146,6 +148,7 @@ enum DashSegmentCacheState {
 };
 
 using SegmentDownloadDoneCbFunc = std::function<void(int streamId)>;
+using SegmentBufferingCbFunc = std::function<void(int, BufferingInfoType)>;
 
 class DashSegmentDownloader : public std::enable_shared_from_this<DashSegmentDownloader> {
 public:
@@ -162,6 +165,7 @@ public:
     DashReadRet Read(uint8_t *buff, ReadDataInfo &readDataInfo, const std::atomic<bool> &isInterruptNeeded);
     void SetStatusCallback(StatusCallbackFunc statusCallbackFunc);
     void SetDownloadDoneCallback(SegmentDownloadDoneCbFunc doneCbFunc);
+    void SetSegmentBufferingCallback(SegmentBufferingCbFunc bufferingCbFunc);
     bool CleanSegmentBuffer(bool isCleanAll, int64_t& remainLastNumberSeq);
     bool CleanBufferByTime(int64_t& remainLastNumberSeq, bool& isEnd);
     bool SeekToTime(const std::shared_ptr<DashSegment>& segment, int32_t& streamId);
@@ -184,9 +188,13 @@ public:
     void SetInterruptState(bool isInterruptNeeded);
     void SetAppUid(int32_t appUid);
     uint64_t GetBufferSize() const;
+    bool GetBufferringStatus() const;
+    uint32_t GetCachedPercent();
     bool IsAllSegmentFinished() const;
+    void SetDurationForPlaying(double duration);
     void NotifyInitSuccess();
     size_t GetRingBufferInitSize(MediaAVCodec::MediaType streamType) const;
+    void SetAppState(bool isAppBackground);
     Status StopBufferring(bool isAppBackground);
     void SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback);
 private:
@@ -194,12 +202,17 @@ private:
     void PutRequestIntoDownloader(uint64_t duration, int64_t startPos, int64_t endPos, const std::string &url);
     std::shared_ptr<DownloadRequest> CreateSegmentRequest(uint64_t duration, int64_t startPos, int64_t endPos,
                                                           const std::string &url);
+    bool PrepareRequestStartPos(int64_t &startPos, int64_t &endPos, uint64_t &requestDuration,
+                                std::string &url);
     void UpdateDownloadFinished(const std::string& url, const std::string& location);
+    void UpdateMediaSegmentState(const std::shared_ptr<DashBufferSegment>& mediaSegment);
     void CloseInternal(bool isAsync, bool isClean);
     bool UpdateInitSegmentFinish();
     uint64_t GetSegmentRemainDuration(const std::shared_ptr<DashBufferSegment>& currentSegment);
     std::shared_ptr<DashInitSegment> GetDashInitSegment(int32_t streamId);
     bool CleanAllSegmentBuffer(bool isCleanAll, int64_t& remainLastNumberSeq);
+    size_t CalcRetentionClearTail(int64_t& remainLastNumberSeq);
+    void RestartDownloaderAfterClean(int64_t remainLastNumberSeq, size_t clearTail);
     void CleanByTimeInternal(int64_t& remainLastNumberSeq, size_t& clearTail, bool& isEnd);
     void CalcClearPositionInSegment(const std::shared_ptr<DashBufferSegment> &segment,
         uint64_t segmentKeepDuration, size_t &clearTail, bool &isEnd);
@@ -211,13 +224,20 @@ private:
     bool IsSegmentFinished(uint32_t &realReadLength, DashReadRet &readRet);
     bool CheckReadInterrupt(uint32_t &realReadLength, uint32_t wantReadLength, DashReadRet &readRet,
                             const std::atomic<bool> &isInterruptNeeded);
-    DashReadRet WaitForBufferReady(uint32_t maxReadLength, const std::atomic<bool> &isInterruptNeeded);
-    DashReadRet HandleReadResult(uint32_t realReadLength, int32_t currentStreamId);
     uint32_t GetMaxReadLength(uint32_t wantReadLength, const std::shared_ptr<DashBufferSegment> &currentSegment,
                               int32_t currentStreamId) const;
     void OnWriteRingBuffer(uint32_t len);
+    bool HandleBuffering(const std::atomic<bool> &isInterruptNeeded);
+    void SaveDataHandleBuffering();
+    bool HandleCache();
+    void HandleCachedDuration();
+    int32_t GetWaterLineAbove();
     void CalculateBitRate(size_t fragmentSize, uint64_t duration);
+    void UpdateCachedPercent(BufferingInfoType infoType);
     void UpdateBufferSegment(const std::shared_ptr<DashBufferSegment> &mediaSegment, uint32_t len);
+    void DoBufferingEndEvent();
+    bool GetBufferingTimeOut();
+    bool IsNeedBufferForPlaying();
     void UpdateMediaSegments(size_t bufferTail, uint32_t len);
     bool CheckLoopTimeout(int64_t startLoopTime);
     void SetDownloadRequest(std::shared_ptr<DownloadRequest> downloadRequest);
@@ -234,16 +254,17 @@ private:
     std::list<std::shared_ptr<DashBufferSegment>> segmentList_;
     std::vector<std::shared_ptr<DashInitSegment>> initSegments_;
     std::mutex closeMutex_;
-    std::mutex segmentMutex_;
+    mutable std::mutex segmentMutex_;
     std::mutex initSegmentMutex_;
     mutable std::shared_mutex downloaderMutex_;
     mutable std::shared_mutex downloadRequestMutex_;
     DataSaveFunc dataSave_;
     StatusCallbackFunc statusCallback_;
     SegmentDownloadDoneCbFunc downloadDoneCbFunc_;
+    SegmentBufferingCbFunc bufferingCbFunc_;
     std::atomic<bool> startedPlayStatus_{false};
-    int streamId_{0};
-    MediaAVCodec::MediaType streamType_;
+    std::atomic<int> streamId_{0};
+    std::atomic<MediaAVCodec::MediaType> streamType_;
     std::atomic<bool> isCleaningBuffer_{false};
 
     // support ringbuffer size of duration
@@ -268,8 +289,18 @@ private:
 
     // play water line
     std::weak_ptr<Callback> callback_;
+    std::atomic<uint32_t> waterLineAbove_{0};
+    std::atomic<bool> isBuffering_{false};
+    std::atomic<uint32_t> downloadBitRate_{0};
     std::atomic<int64_t> realTimeBitRate_{0};
+    std::atomic<uint64_t> lastDurationRecord_{0};
+    std::atomic<uint32_t> lastCachedSize_{0};
+    std::atomic<bool> isFirstFrameArrived_{false};
     std::atomic<bool> isAllSegmentFinished_{false};
+    std::atomic<double> bufferDurationForPlaying_ {0};
+    std::atomic<size_t> bufferingTime_ {0};
+    uint64_t waterlineForPlaying_ {0};
+    std::atomic<bool> isDemuxerInitSuccess_ {false};
     std::shared_ptr<MediaSourceLoaderCombinations> sourceLoader_ {nullptr};
     std::atomic<bool> canWrite_{true};
     SteadyClock loopInterruptClock_;

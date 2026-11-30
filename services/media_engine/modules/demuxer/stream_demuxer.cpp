@@ -311,15 +311,17 @@ Status StreamDemuxer::PullData(int32_t streamID, uint64_t offset, size_t size,
     }
 
     if (position_ != offset || GetIsDataSrc()) {
-        err = source_->SeekTo(offset);
+        bool isManualSeek = IsManualSeek();
+        err = source_->SeekTo(offset, isManualSeek);
         FALSE_RETURN_V_MSG_E(err == Status::OK, err, "Seek to " PUBLIC_LOG_U64 " fail", offset);
         position_ = offset;
     }
 
     err = ReadRetry(streamID, offset, readSize, data, isSniffCase);
     if (err == Status::OK) {
-        FALSE_RETURN_V_MSG_E(data->GetMemory() != nullptr, Status::ERROR_UNKNOWN, "data->GetMemory invalid");
-        position_ += data->GetMemory()->GetSize();
+        auto memory = data->GetMemory();
+        FALSE_RETURN_V_MSG_E(memory != nullptr, Status::ERROR_UNKNOWN, "data->GetMemory invalid");
+        position_ += memory->GetSize();
     }
     return err;
 }

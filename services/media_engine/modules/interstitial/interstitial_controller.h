@@ -115,6 +115,8 @@ public:
 
 private:
     bool DoSwitch(const std::string& id);
+    void SaveResumePointBeforeSwitch(const std::shared_ptr<MediaSyncManager>& syncMgr);
+    bool PrepareSwitchEntry(const std::string& id, InterstitialEntry& entry);
     bool TrySwitchAdCandidates(int64_t startMs);
     void DoResume();
     void EmitAdStartEvent();
@@ -124,7 +126,7 @@ private:
 
     // Helpers
     int64_t ClampSeekMs(int64_t seekMs);
-    std::string FindNextAdId(int64_t currentPosMs);
+    std::string FindNextAdId(int64_t currentPosMs, float playbackRate);
     std::vector<std::string> CollectSameStartMsAds(int64_t startMs);
     std::string GenerateAdId();
     std::string CreateAndAddEntry(const std::string& uri, int64_t startMs, const std::shared_ptr<MediaSource>& source);
@@ -147,6 +149,12 @@ private:
     // Callbacks
     AdsEventCallback adsEventCallback_;
     SpeedChangeCallback speedChangeCallback_;
+
+    // Switch serialization: held across the whole switch (DoSwitch/DoSourceSwitch/DoResume) so that
+    // concurrent entries from the engine thread (OnPreloadTick/OnAdEos/TryPreRollAd) and the IPC
+    // thread (SkipCurrentAdsMediaSource/OnStop/OnSeek) cannot tear MediaDemuxer shared state.
+    // Lock order: switchMutex_ must be acquired before adMutex_.
+    std::mutex switchMutex_;
 
     // Ad state
     std::map<std::string, InterstitialEntry> entries_;

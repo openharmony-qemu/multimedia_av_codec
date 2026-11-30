@@ -123,6 +123,7 @@ struct M3U8 : public std::enable_shared_from_this<M3U8> {
     void PrepareDecrptionKeys(std::shared_ptr<Tag>& tag);
     void ParseKey(const std::shared_ptr<AttributesTag> &tag);
     void DownloadKey(bool isKey);
+    void InitKeyDownloader();
     uint32_t SaveData(uint8_t *data, uint32_t len, bool notBlock, uint64_t keyIndex);
     static void OnDownloadStatus(DownloadStatus status, std::shared_ptr<Downloader> &,
         std::shared_ptr<DownloadRequest> &request);
@@ -249,6 +250,11 @@ struct M3U8MasterPlaylist {
     void UpdateMediaPlaylist();
     void UpdateMasterPlaylist();
     void ParseMediaStreamInfo(std::shared_ptr<Tag>& tag);
+    std::shared_ptr<M3U8Media> BuildMediaFromUriAttribute(const std::shared_ptr<AttributesTag>& item,
+        const std::shared_ptr<Attribute>& uriAttribute);
+    void ParseMediaStreamAttributes(const std::shared_ptr<AttributesTag>& item,
+        const std::shared_ptr<M3U8Media>& media);
+    void AppendMediaByType(const std::shared_ptr<M3U8Media>& media);
     void ParseStart(std::shared_ptr<Tag> &tag);
     void GetDefaultMedieStream(std::shared_ptr<M3U8VariantStream>& videoStream, std::string mediaType);
     void BindVideoMedia(std::string mediaType);

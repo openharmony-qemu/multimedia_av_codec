@@ -230,6 +230,12 @@ void DashMpdParser::GetAdaptationSetAttr(IDashMpdNode *adptSetNode, DashAdptSetI
     adptSetNode->GetAttr("maxHeight", adptSetInfo->maxHeight_);
     adptSetNode->GetAttr("cameraIndex", adptSetInfo->cameraIndex_);
 
+    ParseAdptSetSwitchAndAlignmentAttrs(adptSetNode, adptSetInfo, str);
+}
+
+void DashMpdParser::ParseAdptSetSwitchAndAlignmentAttrs(IDashMpdNode *adptSetNode,
+    DashAdptSetInfo *adptSetInfo, std::string &str)
+{
     adptSetNode->GetAttr("bitstreamSwitching", str);
     if (str == "true") {
         adptSetInfo->bitstreamSwitching_ = true;
@@ -511,7 +517,7 @@ void DashMpdParser::FillEventMetadata(DashEventInfo *eventInfo, uint64_t duratio
     if (eventStreamInfo == nullptr) {
         return;
     }
-
+    
     uint32_t timescale = eventStreamInfo->timescale_;
     if (timescale > 0) {
         uint64_t timeDiff = eventInfo->presentationTime_ >= eventStreamInfo->presentationTimeOffset_ ?
@@ -1384,6 +1390,13 @@ void DashMpdParser::ParseMPD(const char *mpdData, uint32_t length)
         return;
     }
 
+    std::lock_guard<std::mutex> lock(mpdMutex_);
+    // re-check stop flag after acquiring the lock to close the TOCTOU window between the
+    // check above and the moment Clear()/GetMPD() can interleave
+    if (this->stopFlag_.load()) {
+        return;
+    }
+
     std::shared_ptr<XmlParser> xmlParser = std::make_shared<XmlParser>();
     int32_t ret = xmlParser->ParseFromBuffer(mpdData, length);
     if (ret != static_cast<int32_t>(XmlBaseRtnValue::XML_BASE_OK)) {
@@ -1413,11 +1426,13 @@ void DashMpdParser::ParseMPD(const char *mpdData, uint32_t length)
 
 void DashMpdParser::GetMPD(DashMpdInfo *&mpdInfo)
 {
+    std::lock_guard<std::mutex> lock(mpdMutex_);
     mpdInfo = &dashMpdInfo_;
 }
 
 void DashMpdParser::Clear()
 {
+    std::lock_guard<std::mutex> lock(mpdMutex_);
     while (dashMpdInfo_.periodInfoList_.size() > 0) {
         DashPeriodInfo *periodInfo = dashMpdInfo_.periodInfoList_.front();
         if (periodInfo != nullptr) {

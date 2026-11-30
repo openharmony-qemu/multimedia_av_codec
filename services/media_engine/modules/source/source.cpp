@@ -490,10 +490,10 @@ Status Source::ReadWithPerfRecord(
     return readRes;
 }
 
-Status Source::SeekTo(uint64_t offset)
+Status Source::SeekTo(uint64_t offset, bool isManualSeek)
 {
     FALSE_RETURN_V_MSG_E(plugin_ != nullptr, Status::ERROR_INVALID_OPERATION, "SeekTo, Source plugin is nullptr");
-    return plugin_->SeekTo(offset);
+    return plugin_->SeekTo(offset, isManualSeek);
 }
 
 Status Source::GetStreamInfo(std::vector<StreamInfo>& streams, bool isUpdate)

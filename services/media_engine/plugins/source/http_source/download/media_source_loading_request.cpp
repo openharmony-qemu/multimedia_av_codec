@@ -104,10 +104,16 @@ int32_t MediaSourceLoadingRequest::RespondData(int64_t uuid, int64_t offset,
         ", offset: " + std::to_string(offset));
     MEDIA_LOG_D("%{public}" PRIu64 "MediaSourceLoadingRequest RespondData, uuid: " PUBLIC_LOG_D64
         " offset: " PUBLIC_LOG_D64, avcodecUniqueId_, uuid, offset);
-    AutoLock lock(clientMutex_);
-    auto it = requestMap_.find(uuid);
-    if (it != requestMap_.end() && it->second != nullptr) {
-        return it->second->RespondData(uuid, offset, request);
+    std::shared_ptr<LoadingRequestElements> elem;
+    {
+        AutoLock lock(clientMutex_);
+        auto it = requestMap_.find(uuid);
+        if (it != requestMap_.end()) {
+            elem = it->second;
+        }
+    }
+    if (elem != nullptr) {
+        return elem->RespondData(uuid, offset, request);
     } else {
         MEDIA_LOG_E("%{public}" PRIu64 "MediaSourceLoadingRequest RespondData, invalid uuid: " PUBLIC_LOG_D64,
             avcodecUniqueId_, uuid);
@@ -121,10 +127,16 @@ int32_t MediaSourceLoadingRequest::RespondHeader(int64_t uuid, std::map<std::str
     MediaAVCodec::AVCodecTrace trace("MediaSourceLoadingRequest RespondHeader, uuid: " + std::to_string(uuid));
     MEDIA_LOG_D("%{public}" PRIu64 "MediaSourceLoadingRequest RespondHeader, uuid: " PUBLIC_LOG_D64,
         avcodecUniqueId_, uuid);
-    AutoLock lock(clientMutex_);
-    auto it = requestMap_.find(uuid);
-    if (it != requestMap_.end() && it->second != nullptr) {
-        return it->second->RespondHeader(uuid, header, redirectUrl);
+    std::shared_ptr<LoadingRequestElements> elem;
+    {
+        AutoLock lock(clientMutex_);
+        auto it = requestMap_.find(uuid);
+        if (it != requestMap_.end()) {
+            elem = it->second;
+        }
+    }
+    if (elem != nullptr) {
+        return elem->RespondHeader(uuid, header, redirectUrl);
     } else {
         MEDIA_LOG_E("%{public}" PRIu64 "MediaSourceLoadingRequest RespondHeader, invalid uuid: " PUBLIC_LOG_D64,
             avcodecUniqueId_, uuid);
@@ -136,10 +148,16 @@ int32_t MediaSourceLoadingRequest::FinishLoading(int64_t uuid, LoadingRequestErr
 {
     MEDIA_LOG_I("%{public}" PRIu64 "MediaSourceLoadingRequest FinishLoading, uuid: " PUBLIC_LOG_D64
         " state: " PUBLIC_LOG_D32, avcodecUniqueId_, uuid, static_cast<int32_t>(state));
-    AutoLock lock(clientMutex_);
-    auto it = requestMap_.find(uuid);
-    if (it != requestMap_.end() && it->second != nullptr) {
-        return it->second->FinishLoading(uuid, state);
+    std::shared_ptr<LoadingRequestElements> elem;
+    {
+        AutoLock lock(clientMutex_);
+        auto it = requestMap_.find(uuid);
+        if (it != requestMap_.end()) {
+            elem = it->second;
+        }
+    }
+    if (elem != nullptr) {
+        return elem->FinishLoading(uuid, state);
     } else {
         MEDIA_LOG_E("%{public}" PRIu64 "MediaSourceLoadingRequest FinishLoading, invalid uuid: " PUBLIC_LOG_D64,
             avcodecUniqueId_, uuid);
@@ -152,12 +170,15 @@ int64_t MediaSourceLoaderCombinations::Open(const std::string &url, const std::m
     std::shared_ptr<NetworkClient> &client)
 {
     FALSE_RETURN_V_MSG(loader_ != nullptr, 0, "Open no loader!");
-    if (request_ == nullptr) {
-        request_ = std::make_shared<MediaSourceLoadingRequest>();
-        FALSE_RETURN_V_MSG(request_ != nullptr, 0, "MediaSourceLoaderCombinations Open, no enough memory.");
-        std::shared_ptr<IMediaSourceLoadingRequest> request =
-            std::static_pointer_cast<IMediaSourceLoadingRequest>(request_);
-        loader_->Init(request);
+    {
+        AutoLock lock(mutex_);
+        if (request_ == nullptr) {
+            request_ = std::make_shared<MediaSourceLoadingRequest>();
+            FALSE_RETURN_V_MSG(request_ != nullptr, 0, "MediaSourceLoaderCombinations Open, no enough memory.");
+            std::shared_ptr<IMediaSourceLoadingRequest> request =
+                std::static_pointer_cast<IMediaSourceLoadingRequest>(request_);
+            loader_->Init(request);
+        }
     }
     int64_t uuid = loader_->Open(url, header);
     MEDIA_LOG_I("%{public}" PRIu64 "MediaSourceLoaderCombinations Open, uuid: " PUBLIC_LOG_D64,
@@ -170,11 +191,14 @@ int32_t MediaSourceLoaderCombinations::Close(int64_t uuid)
 {
     FALSE_RETURN_V_MSG(loader_ != nullptr, 0, "Close no loader!");
     int32_t ret = 0;
-    if (request_ != nullptr) {
-        request_->Close(uuid);
-        ret = loader_->Close(uuid);
-    } else {
-        ret = loader_->Close(uuid);
+    {
+        AutoLock lock(mutex_);
+        if (request_ != nullptr) {
+            request_->Close(uuid);
+            ret = loader_->Close(uuid);
+        } else {
+            ret = loader_->Close(uuid);
+        }
     }
     return ret;
 }

@@ -60,6 +60,10 @@ public:
     {
         return 0;
     }
+    bool GetBufferingTimeOut() override
+    {
+        return false;
+    }
     size_t GetContentLength() const override
     {
         return 0;
@@ -79,6 +83,10 @@ public:
     void SetStatusCallback(StatusCallbackFunc cb) override
     {
         (void)cb;
+    }
+    bool GetStartedStatus() override
+    {
+        return false;
     }
     void SetInterruptState(bool isInterruptNeeded) override
     {
@@ -111,6 +119,17 @@ public:
         getMaskedUrlCalled_ = true;
         return maskedUrlResult_;
     }
+
+    void InjectDownloader(std::shared_ptr<Downloader> downloader) override
+    {
+        injectCalled_ = true;
+        injectedDownloader_ = downloader;
+        injectCallCount_++;
+    }
+
+    bool injectCalled_ {false};
+    std::shared_ptr<Downloader> injectedDownloader_ {nullptr};
+    int32_t injectCallCount_ {0};
 
     bool getStreamInfoCalled_ {false};
     bool getStreamInfoIsUpdate_ {false};
@@ -216,12 +235,72 @@ HWTEST_F(DownloaderUnitTest, DownloadMonitor_GetMaskUrlByReadIndex_Delegate, Tes
     EXPECT_TRUE(innerDownloader->getMaskedUrlCalled_);
 }
 
+/**
+ * @tc.name  : Test DownloadMonitor InjectDownloader forwards the same object to the inner downloader
+ * @tc.number: DownloadMonitor_InjectDownloader_ForwardsSameObject
+ * @tc.desc  : The pass-through must forward the injected Downloader to the inner MediaDownloader
+ *             without copying, replacing or dropping it.
+ */
+HWTEST_F(DownloaderUnitTest, DownloadMonitor_InjectDownloader_ForwardsSameObject, TestSize.Level1)
+{
+    auto innerDownloader = std::make_shared<TestMediaDownloaderForMonitor>();
+    std::shared_ptr<DownloadMonitor> monitor = std::make_shared<DownloadMonitor>(innerDownloader);
+    auto injected = std::make_shared<Downloader>("inject");
+
+    monitor->InjectDownloader(injected);
+
+    EXPECT_TRUE(innerDownloader->injectCalled_);
+    EXPECT_EQ(innerDownloader->injectCallCount_, 1);
+    EXPECT_EQ(innerDownloader->injectedDownloader_.get(), injected.get());
+}
+
+/**
+ * @tc.name  : Test DownloadMonitor InjectDownloader forwards nullptr to the inner downloader
+ * @tc.number: DownloadMonitor_InjectDownloader_ForwardsNullForFallback
+ * @tc.desc  : Passing nullptr must reach the inner downloader so that it can restore its
+ *             self-built downloader (fallback contract). The pass-through must not filter it.
+ */
+HWTEST_F(DownloaderUnitTest, DownloadMonitor_InjectDownloader_ForwardsNullForFallback, TestSize.Level1)
+{
+    auto innerDownloader = std::make_shared<TestMediaDownloaderForMonitor>();
+    std::shared_ptr<DownloadMonitor> monitor = std::make_shared<DownloadMonitor>(innerDownloader);
+    auto injected = std::make_shared<Downloader>("inject");
+
+    monitor->InjectDownloader(injected);
+    ASSERT_TRUE(innerDownloader->injectCalled_);
+    ASSERT_EQ(innerDownloader->injectedDownloader_.get(), injected.get());
+
+    monitor->InjectDownloader(nullptr);
+
+    EXPECT_EQ(innerDownloader->injectCallCount_, 2);
+    EXPECT_EQ(innerDownloader->injectedDownloader_.get(), nullptr);
+}
+
+/**
+ * @tc.name  : Test DownloadMonitor InjectDownloader without an inner downloader
+ * @tc.number: DownloadMonitor_InjectDownloader_NullInner_NoOpNoRetain
+ * @tc.desc  : The pass-through must be a no-op when the inner downloader is nullptr: it must not
+ *             crash, forward, or retain the injected Downloader.
+ */
+HWTEST_F(DownloaderUnitTest, DownloadMonitor_InjectDownloader_NullInner_NoOpNoRetain, TestSize.Level1)
+{
+    std::shared_ptr<DownloadMonitor> monitor = std::make_shared<DownloadMonitor>(nullptr);
+    auto injected = std::make_shared<Downloader>("inject");
+    const long baseline = injected.use_count();
+
+    monitor->InjectDownloader(injected);
+    monitor->InjectDownloader(nullptr);
+
+    EXPECT_EQ(injected.use_count(), baseline);
+}
+
 HWTEST_F(DownloaderUnitTest, ClearMiddleReadFragment, TestSize.Level0)
 {
     CacheMediaChunkBuffer cachedMediaBuffer;
     ASSERT_EQ(true, cachedMediaBuffer.Init(MAX_CACHE_BUFFER_SIZE, CHUNK_SIZE));
     EXPECT_FALSE(cachedMediaBuffer.ClearMiddleReadFragment(10, 1000));
-    cachedMediaBuffer.IsReadSplit(100);
+    // Empty cache has no fragment at offset 100, so IsReadSplit must report false.
+    EXPECT_FALSE(cachedMediaBuffer.IsReadSplit(100));
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_Construct_nullptr, TestSize.Level0)
@@ -261,8 +340,15 @@ HWTEST_F(DownloaderUnitTest, Retry_2, TestSize.Level1)
     };
     std::shared_ptr<DownloadRequest> Request_ =
         std::make_shared<DownloadRequest>(saveData, realStatusCallback, requestInfo);
+    // The constructor defaults shouldStartNextRequest_ to true (downloader.cpp:377).
+    EXPECT_TRUE(downloader->shouldStartNextRequest_.load());
     downloader->isAppBackground_ = true;
     EXPECT_TRUE(downloader->Retry(Request_));
+    // Background branch calls Pause(true): the client is non-null so isClientClose_ is set.
+    EXPECT_TRUE(downloader->isClientClose_.load());
+    // The background branch returns before the retry core (downloader.cpp:729-732), leaving the
+    // flag untouched: still the ctor default true, no ReStart/Cancel-like mutation happened.
+    EXPECT_TRUE(downloader->shouldStartNextRequest_.load());
 }
 
 HWTEST_F(DownloaderUnitTest, Retry_3, TestSize.Level1)
@@ -315,9 +401,24 @@ HWTEST_F(DownloaderUnitTest, Retry_5, TestSize.Level1)
     };
     std::shared_ptr<DownloadRequest> Request_ =
         std::make_shared<DownloadRequest>(saveData, realStatusCallback, requestInfo);
+    class CountingTask : public Task {
+    public:
+        explicit CountingTask(const std::string& name) : Task(name) {}
+        void Start() override
+        {
+            startCount_++;
+        }
+        int startCount_ {0};
+    };
+    auto countingTask = std::make_shared<CountingTask>("testTask");
+    downloader->task_ = countingTask;
     downloader->isDestructor_ = false;
     downloader->shouldStartNextRequest_ = false;
     EXPECT_TRUE(downloader->Retry(Request_));
+    // Normal retry path reaches task_->Start(); the background branch would not.
+    EXPECT_EQ(countingTask->startCount_, 1);
+    // currentRequest_ is null, so RetryCore skips opening a new request.
+    EXPECT_FALSE(downloader->currentRequest_);
 }
 
 HWTEST_F(DownloaderUnitTest, Retry_6, TestSize.Level1)
@@ -334,10 +435,26 @@ HWTEST_F(DownloaderUnitTest, Retry_6, TestSize.Level1)
     };
     std::shared_ptr<DownloadRequest> Request_ =
         std::make_shared<DownloadRequest>(saveData, realStatusCallback, requestInfo);
+    class CountingTask : public Task {
+    public:
+        explicit CountingTask(const std::string& name) : Task(name) {}
+        void Start() override
+        {
+            startCount_++;
+        }
+        int startCount_ {0};
+    };
+    auto countingTask = std::make_shared<CountingTask>("testTask");
+    downloader->task_ = countingTask;
     downloader->isDestructor_ = false;
     downloader->shouldStartNextRequest_ = false;
     downloader->currentRequest_ = std::make_shared<DownloadRequest>(saveData, realStatusCallback, requestInfo);
     EXPECT_TRUE(downloader->Retry(Request_));
+    EXPECT_EQ(countingTask->startCount_, 1);
+    // Same url/startPos makes RetryCore take the same-request branch and bump retryTimes.
+    EXPECT_EQ(downloader->currentRequest_->retryTimes_.load(), 1);
+    EXPECT_TRUE(downloader->currentRequest_->retryOnGoing_);
+    EXPECT_FALSE(downloader->currentRequest_->isEos_.load());
 }
 
 bool TestLastCheck(CacheMediaChunkBuffer& cachedMediaBuffer)
@@ -1662,9 +1779,10 @@ HWTEST_F(DownloaderUnitTest, SafeStoInt64_PlusFollowedByGreaterThanNine, TestSiz
 // 补充：多个空格后跟负号
 HWTEST_F(DownloaderUnitTest, SafeStoInt32_MultipleSpacesWithNegative, TestSize.Level1)
 {
+    // Leading spaces plus the INT32_MIN boundary: exercises the negative-sign path at its limit.
     int32_t value = 0;
-    EXPECT_TRUE(StringUtil::SafeStoInt32("     -456", value));
-    EXPECT_EQ(value, -456);
+    EXPECT_TRUE(StringUtil::SafeStoInt32("     -2147483648", value));
+    EXPECT_EQ(value, INT32_MIN);
 }
 
 HWTEST_F(DownloaderUnitTest, SafeStoInt64_MultipleSpacesWithNegative, TestSize.Level1)
@@ -1828,8 +1946,10 @@ HWTEST_F(DownloaderUnitTest, DownloadInterrupt, TestSize.Level1)
 
     Request_->isInterruptNeeded_ = true;
     int32_t waitMs = 0;
-    downloader->Download(Request_, waitMs);
-    EXPECT_NE(downloader->client_, nullptr);
+    // Downloader is not interrupted, so Download must enqueue the request and report success.
+    EXPECT_TRUE(downloader->Download(Request_, waitMs));
+    EXPECT_EQ(downloader->requestQue_->Size(), 1);
+    // Download must not clear the interrupt flag carried by the request.
     EXPECT_TRUE(Request_->isInterruptNeeded_);
 }
 
@@ -1898,11 +2018,20 @@ HWTEST_F(DownloaderUnitTest, HttpDownloadLoop001, TestSize.Level1)
     std::shared_ptr<DownloadRequest> Request_ =
         std::make_shared<DownloadRequest>(saveData, realStatusCallback, requestInfo);
 
+    // Drive the loop with no client so BeginDownload only prepares the request and no network I/O happens.
+    downloader->client_ = nullptr;
     downloader->shouldStartNextRequest_.store(true);
     downloader->requestQue_->Push(Request_, static_cast<int>(-1));
     downloader->isInterruptNeeded_ = true;
-    EXPECT_NE(downloader->client_, nullptr);
-    EXPECT_TRUE(downloader->isInterruptNeeded_);
+    downloader->HttpDownloadLoop();
+    // The queued request becomes the current request and inherits the interrupt flag.
+    EXPECT_EQ(downloader->currentRequest_, Request_);
+    EXPECT_TRUE(Request_->isInterruptNeeded_);
+    // BeginDownload resets the whole-file request to startPos 0 with the first request size.
+    EXPECT_EQ(Request_->startPos_, 0);
+    EXPECT_EQ(Request_->requestSize_, 8 * 1024);
+    // IsClosed() is false after BeginDownload, so the loop clears shouldStartNextRequest_.
+    EXPECT_FALSE(downloader->shouldStartNextRequest_.load());
 }
 
 class SourceLoader : public IMediaSourceLoader {
@@ -2139,11 +2268,18 @@ HWTEST_F(DownloaderUnitTest, APP_CLIENT_001, TestSize.Level1)
     std::string ipAddress = "address";
     httpHeader["Content-Type"] = "application/json";
     httpHeader["Authorization"] = "Bearer your_token_here";
-    downloader2->client_->RespondHeader(uuid, httpHeader, " ");
+    // HttpCurlClient keeps the base NetworkClient behaviour for these app-only APIs.
+    EXPECT_EQ(downloader2->client_->RespondHeader(uuid, httpHeader, " "), 0);
     downloader2->client_->SetUuid(uuid);
+    // The ctor with a sourceLoader builds an AppClient (downloader.cpp:379-380), whose
+    // SetAppUid is an intentional no-op (app_client.cpp:155-157): nothing observable to
+    // assert for the uid itself. HttpCurlClient::SetAppUid (http_curl_client.cpp:508)
+    // persists appUid_, but that client type is not used on this loader path.
     downloader2->client_->SetAppUid(appUid);
-    downloader2->client_->GetIp(ipAddress);
-    downloader2->client_->GetRedirectUrl();
+    EXPECT_EQ(downloader2->client_->GetIp(ipAddress), Status::OK);
+    // The curl client has no resolved ip, so GetIp must not overwrite the caller's buffer.
+    EXPECT_EQ(ipAddress, "address");
+    EXPECT_EQ(downloader2->client_->GetRedirectUrl(), "");
     for (int i = 0; i < 101; i++) { httpHeader["key" + std::to_string(i)] = "value" + std::to_string(i); }
     downloader2->client_->RespondHeader(uuid, httpHeader, " ");
     std::vector<LoadingRequestError> errors = {
@@ -2453,10 +2589,13 @@ HWTEST_F(DownloaderUnitTest, HttpCurlClient_HeaderList_Free_In_dtor, TestSize.Le
         nullptr);
     EXPECT_NE(client, nullptr);
     EXPECT_EQ(client->Init(), Status::OK);
-    (void)client->Init();
+    EXPECT_EQ(client->Init(), Status::OK);
     std::map<std::string, std::string> httpHeader = {{"Accpet", "*/*"}};
-    (void)client->Open("http://127.0.0.1:46666/test", httpHeader, 1000);
+    EXPECT_EQ(client->Open("http://127.0.0.1:46666/test", httpHeader, 1000), Status::OK);
+    std::weak_ptr<NetworkClient> weakClient = client;
     client.reset();
+    // reset() must actually destroy the client so its destructor frees the header list.
+    EXPECT_TRUE(weakClient.expired());
 }
 
 /**
@@ -2666,8 +2805,13 @@ HWTEST_F(DownloaderUnitTest, DownloadRequest_SetStartTimePos_Positive, TestSize.
 HWTEST_F(DownloaderUnitTest, DownloadRequest_SetStartTimePos_Zero, TestSize.Level1)
 {
     auto req = MakeTestRequest();
+    // Prove a positive value flips shouldSaveData_ to false first.
+    req->SetStartTimePos(100);
+    ASSERT_FALSE(req->shouldSaveData_.load());
+    // Zero only records the position; it must not restore shouldSaveData_.
     req->SetStartTimePos(0);
-    ASSERT_TRUE(req->shouldSaveData_.load());
+    ASSERT_FALSE(req->shouldSaveData_.load());
+    ASSERT_EQ(req->startTimePos_, 0);
 }
 
 HWTEST_F(DownloaderUnitTest, DownloadRequest_SetRangePos, TestSize.Level1)
@@ -2712,7 +2856,10 @@ HWTEST_F(DownloaderUnitTest, DownloadRequest_GetServerError, TestSize.Level1)
 HWTEST_F(DownloaderUnitTest, DownloadRequest_IsEos, TestSize.Level1)
 {
     auto req = MakeTestRequest();
+    // Default state is not EOS.
+    ASSERT_FALSE(req->IsEos());
     req->isEos_.store(true);
+    // IsEos reflects the new state.
     ASSERT_TRUE(req->IsEos());
 }
 
@@ -2808,13 +2955,19 @@ HWTEST_F(DownloaderUnitTest, Downloader_GetIp_WithClient, TestSize.Level1)
 {
     std::string ip;
     downloader->GetIp(ip);
-    ASSERT_EQ(downloader->name_, std::string("test"));
+    ASSERT_NE(downloader->client_, nullptr);
+    EXPECT_TRUE(ip.empty());
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_SetAppUid, TestSize.Level1)
 {
+    ASSERT_NE(downloader->client_, nullptr);
+    auto curlClient = std::static_pointer_cast<HttpCurlClient>(downloader->client_);
+    ASSERT_NE(curlClient, nullptr);
+    ASSERT_EQ(curlClient->appUid_.load(), -1);
     downloader->SetAppUid(12345);
-    ASSERT_EQ(downloader->name_, std::string("test"));
+    // SetAppUid is forwarded to the client, which stores the uid verbatim.
+    EXPECT_EQ(curlClient->appUid_.load(), 12345);
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_GetCurrentRequest, TestSize.Level1)
@@ -2904,8 +3057,25 @@ HWTEST_F(DownloaderUnitTest, Downloader_Download_WithTimeout, TestSize.Level1)
 
 HWTEST_F(DownloaderUnitTest, Downloader_Start_Cancelled, TestSize.Level1)
 {
+    class CountingTask : public Task {
+    public:
+        explicit CountingTask(const std::string& name) : Task(name) {}
+        void Start() override
+        {
+            startCount_++;
+        }
+        int startCount_ {0};
+    };
+    auto countingTask = std::make_shared<CountingTask>("testTask");
+    downloader->task_ = countingTask;
+    // Control: a non-cancelled Start reaches task_->Start().
+    downloader->isCancelling_.store(false);
+    downloader->Start();
+    ASSERT_EQ(countingTask->startCount_, 1);
+    // Cancelled Start returns at the guard and must not start the task again.
     downloader->isCancelling_.store(true);
     downloader->Start();
+    ASSERT_EQ(countingTask->startCount_, 1);
     ASSERT_TRUE(downloader->isCancelling_.load());
 }
 
@@ -2995,6 +3165,8 @@ HWTEST_F(DownloaderUnitTest, Downloader_Retry_AppBackground, TestSize.Level1)
     downloader->isAppBackground_ = true;
     downloader->shouldStartNextRequest_ = false;
     ASSERT_TRUE(downloader->Retry(req));
+    // Background branch pauses the client instead of retrying, so isClientClose_ becomes true.
+    ASSERT_TRUE(downloader->isClientClose_.load());
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_BeginDownload_EmptyUrl, TestSize.Level1)
@@ -3386,9 +3558,16 @@ HWTEST_F(DownloaderUnitTest, Downloader_UpdateHeaderInfo_AlreadyUpdated, TestSiz
 {
     auto req = MakeTestRequest();
     downloader->currentRequest_ = req;
-    req->isHeaderUpdated_.store(true);
+    // Control: when not yet updated, the function processes the header and marks it updated.
+    req->isHeaderUpdated_.store(false);
+    req->headerInfo_.contentLen = 5000;
     downloader->UpdateHeaderInfo(downloader.get());
     ASSERT_TRUE(req->isHeaderUpdated_.load());
+    ASSERT_FALSE(req->headerInfo_.isChunked);
+    // Guard: once updated, the function returns early and leaves isChunked untouched.
+    req->headerInfo_.isChunked = true;
+    downloader->UpdateHeaderInfo(downloader.get());
+    ASSERT_TRUE(req->headerInfo_.isChunked);
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_UpdateHeaderInfo_WithContentLen, TestSize.Level1)
@@ -3735,7 +3914,9 @@ HWTEST_F(DownloaderUnitTest, Downloader_ToLower_Normal, TestSize.Level1)
 HWTEST_F(DownloaderUnitTest, Downloader_ToLower_Null, TestSize.Level1)
 {
     downloader->ToLower(nullptr);
-    ASSERT_EQ(downloader->shouldStartNextRequest_.load(), true);
+    char str[] = "HELLO";
+    downloader->ToLower(str);
+    EXPECT_EQ(std::string(str), "hello");
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_StopBufferring_NullTask, TestSize.Level1)
@@ -3891,15 +4072,65 @@ HWTEST_F(DownloaderUnitTest, Downloader_Resume_StartPosLessThanFileLen, TestSize
 
 HWTEST_F(DownloaderUnitTest, Downloader_Resume_Interrupted, TestSize.Level1)
 {
+    class CountingTask : public Task {
+    public:
+        explicit CountingTask(const std::string& name) : Task(name) {}
+        void Start() override
+        {
+            startCount_++;
+        }
+        int startCount_ {0};
+    };
+    downloader->task_ = std::make_shared<CountingTask>("testTask");
+    auto req = MakeTestRequest();
+    downloader->currentRequest_ = req;
+    downloader->client_ = nullptr;
+    req->headerInfo_.fileContentLen = 10000;
+    req->isHeaderUpdated_.store(true);
+    req->startPos_ = 0;
+    req->requestSize_ = 50;
+    // Control: without interrupt, Resume resets the request EOS flag.
+    req->isEos_.store(true);
+    downloader->isInterruptNeeded_ = false;
+    downloader->Resume();
+    ASSERT_FALSE(req->isEos_.load());
+    // Guard: an interrupted downloader returns early and leaves isEos_ untouched.
+    req->isEos_.store(true);
     downloader->isInterruptNeeded_ = true;
     downloader->Resume();
+    ASSERT_TRUE(req->isEos_.load());
     ASSERT_TRUE(downloader->isInterruptNeeded_.load());
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_Resume_Destructor, TestSize.Level1)
 {
+    class CountingTask : public Task {
+    public:
+        explicit CountingTask(const std::string& name) : Task(name) {}
+        void Start() override
+        {
+            startCount_++;
+        }
+        int startCount_ {0};
+    };
+    downloader->task_ = std::make_shared<CountingTask>("testTask");
+    auto req = MakeTestRequest();
+    downloader->currentRequest_ = req;
+    downloader->client_ = nullptr;
+    req->headerInfo_.fileContentLen = 10000;
+    req->isHeaderUpdated_.store(true);
+    req->startPos_ = 0;
+    req->requestSize_ = 50;
+    // Control: while not destructing, Resume resets the request EOS flag.
+    req->isEos_.store(true);
+    downloader->isDestructor_ = false;
+    downloader->Resume();
+    ASSERT_FALSE(req->isEos_.load());
+    // Guard: during destruction Resume returns early and leaves isEos_ untouched.
+    req->isEos_.store(true);
     downloader->isDestructor_ = true;
     downloader->Resume();
+    ASSERT_TRUE(req->isEos_.load());
     ASSERT_TRUE(downloader->isDestructor_.load());
 }
 
@@ -4072,7 +4303,7 @@ HWTEST_F(DownloaderUnitTest, Downloader_SetAppUid_NullClient, TestSize.Level1)
 {
     downloader->client_ = nullptr;
     downloader->SetAppUid(12345);
-    ASSERT_EQ(downloader->name_, std::string("test"));
+    EXPECT_EQ(downloader->client_, nullptr);
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_BeginDownload_NullClient, TestSize.Level1)
@@ -4183,9 +4414,15 @@ HWTEST_F(DownloaderUnitTest, Downloader_UpdateHeaderInfo_AlreadyContentTypeUpdat
     downloader->currentRequest_ = req;
     req->headerInfo_.contentLen = 0;
     req->headerInfo_.fileContentLen = 0;
+    req->headerInfo_.isChunked = false;
+    downloader->contentType_ = "original/type";
     downloader->isContentTypeUpdated_.store(true);
     downloader->UpdateHeaderInfo(downloader.get());
+    // Header processing still happens: contentLen 0 marks the stream chunked.
+    ASSERT_TRUE(req->headerInfo_.isChunked);
     ASSERT_TRUE(req->isHeaderUpdated_.load());
+    // The content-type update block is skipped, so the cached type is preserved.
+    ASSERT_EQ(downloader->contentType_, "original/type");
     ASSERT_TRUE(downloader->isContentTypeUpdated_.load());
 }
 
@@ -4405,12 +4642,33 @@ HWTEST_F(DownloaderUnitTest, Downloader_StopBufferring_StartPosZeroNonHttp, Test
 
 HWTEST_F(DownloaderUnitTest, Downloader_Resume_ClientCloseNullRequest, TestSize.Level1)
 {
+    class CountingTask : public Task {
+    public:
+        explicit CountingTask(const std::string& name) : Task(name) {}
+        void Start() override
+        {
+            startCount_++;
+        }
+        int startCount_ {0};
+    };
+    downloader->task_ = std::make_shared<CountingTask>("testTask");
+    // Control: with a request present, a closed client is reopened and the flag cleared.
+    auto req = MakeTestRequest();
+    downloader->currentRequest_ = req;
+    req->headerInfo_.fileContentLen = 10000;
+    req->isHeaderUpdated_.store(true);
+    req->startPos_ = 0;
+    req->requestSize_ = 50;
     downloader->isClientClose_ = true;
     downloader->isDestructor_ = false;
     downloader->isInterruptNeeded_ = false;
-    downloader->currentRequest_ = nullptr;
     downloader->Resume();
-    ASSERT_TRUE(downloader->isClientClose_);
+    ASSERT_FALSE(downloader->isClientClose_.load());
+    // Guard: with no current request, Resume keeps isClientClose_ unchanged.
+    downloader->currentRequest_ = nullptr;
+    downloader->isClientClose_ = true;
+    downloader->Resume();
+    ASSERT_TRUE(downloader->isClientClose_.load());
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_Resume_NoClientClose, TestSize.Level1)
@@ -4553,6 +4811,7 @@ HWTEST_F(DownloaderUnitTest, Downloader_GetCurrentMillisecond_Test, TestSize.Lev
 {
     int64_t t1 = downloader->GetCurrentMillisecond();
     int64_t t2 = downloader->GetCurrentMillisecond();
+    ASSERT_GT(t1, 0);
     ASSERT_GE(t2, t1);
 }
 
@@ -4645,10 +4904,13 @@ HWTEST_F(DownloaderUnitTest, Downloader_RxHeaderData_ContentRangeNoToken, TestSi
 {
     auto req = MakeTestRequest();
     downloader->currentRequest_ = req;
-    const char* header = "content-range\r\n";
+    // Colon present but no value: the content-range token is empty and must be rejected.
+    const char* header = "content-range:\r\n";
     size_t len = strlen(header);
     size_t ret = downloader->RxHeaderData(const_cast<char*>(header), 1, len, downloader.get());
     ASSERT_EQ(ret, len);
+    // Invalid range must not update the file content length.
+    ASSERT_EQ(req->headerInfo_.fileContentLen, 0);
 }
 
 HWTEST_F(DownloaderUnitTest, Downloader_RxHeaderData_LocationNoNext, TestSize.Level1)

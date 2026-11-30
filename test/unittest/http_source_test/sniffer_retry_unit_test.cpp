@@ -79,7 +79,7 @@ public:
         return closed_ ? Status::ERROR_INVALID_OPERATION : Status::OK;
     }
 
-    Status RequestData(long, int, const RequestInfo&, HandleResponseCbFunc complete) override
+    Status RequestData(long startPos, int length, const RequestInfo&, HandleResponseCbFunc complete) override
     {
         int32_t code = attempt_.error;
         if (attempt_.wait) {
@@ -146,7 +146,8 @@ private:
     std::condition_variable cv_;
 };
 
-std::shared_ptr<SnifferCoordinator> MakeProbe(const std::shared_ptr<Script>& script)
+std::shared_ptr<SnifferCoordinator> MakeProbe(const std::shared_ptr<Script>& script,
+    SnifferCoordinator::RequestMode mode = SnifferCoordinator::RequestMode::WHOLE_FILE)
 {
     auto factory = [script] {
         auto downloader = std::make_shared<Downloader>("scripted_probe");

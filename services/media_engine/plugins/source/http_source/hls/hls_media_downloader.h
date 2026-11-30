@@ -17,6 +17,7 @@
 #define HISTREAMER_HLS_MEDIA_DOWNLOADER_H
 
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -62,6 +63,7 @@ public:
     Status Read(unsigned char* buff, ReadDataInfo& readDataInfo) override;
     bool SeekToTime(int64_t seekTime, SeekMode mode) override;
     bool MediaSeekTimeByStreamId(int64_t seekTime, SeekMode mode, int32_t streamId) override;
+
     size_t GetContentLength() const override;
     int64_t GetDuration() const override;
     std::vector<SeekRange> GetSeekableRanges() const override;
@@ -69,6 +71,7 @@ public:
     Seekable GetSeekable() const override;
     void SetCallback(const std::shared_ptr<Callback>& cb) override;
     void SetStatusCallback(StatusCallbackFunc cb) override;
+    bool GetStartedStatus() override;
     std::vector<uint32_t> GetBitRates() override;
     bool SelectBitRate(uint32_t bitRate) override;
     void SetIsTriggerAutoMode(bool isAuto) override;
@@ -81,6 +84,7 @@ public:
     Status SetCurrentBitRate(int32_t bitRate, int32_t streamID) override;
     uint64_t GetBufferSize() const override;
     bool GetPlayable() override;
+    bool GetBufferingTimeOut() override;
     bool GetReadTimeOut(bool isDelay) override;
     void SetAppUid(int32_t appUid) override;
     size_t GetSegmentOffset(StreamType streamType = StreamType::VIDEO) override;
@@ -100,12 +104,20 @@ public:
     Status SelectStream(int32_t streamId) override;
     std::string GetMaskUrlByReadIndex(int32_t streamId) override;
     void PostAllEvent(HlsSegEvent event);
+    void PostBufferingEvent(HlsSegmentType mediaType, BufferingInfoType type);
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId) override;
+    void InjectDownloader(std::shared_ptr<Downloader> downloader) override;
 
 private:
     void SetDemuxerState(int32_t streamId) override;
     void SetDownloadErrorState() override;
     std::shared_ptr<HlsSegmentManager> GetSegmentManager(uint32_t streamId);
+    Status SelectVideoStream(int32_t streamId, const std::shared_ptr<HlsSegmentManager>& videoSegManager,
+        const std::shared_ptr<HlsSegmentManager>& audioSegManager,
+        const std::shared_ptr<HlsSegmentManager>& subtitlesSegManager,
+        const std::shared_ptr<Callback>& callback);
+    std::shared_ptr<HlsSegmentManager> GetAudioSegManager();
+    std::shared_ptr<HlsSegmentManager> GetSubtitleSegManager();
     void OnMasterReady(bool needAudioManager, bool needSubtitlesManager);
     void UpdateStreamStatistics();
 
@@ -113,9 +125,12 @@ private:
     uint64_t avcodecUniqueId_ = MediaAVCodec::AllocateUniqueId();
     std::weak_ptr<Callback> callback_;
     std::mutex callbackMutex_;
+    std::shared_mutex segManagerMutex_;   // 保护 audioSegManager_/subtitlesSegManager_ 读写（回调线程 vs 控制线程）
     std::shared_ptr<HlsSegmentManager> videoSegManager_ {nullptr};
     std::shared_ptr<HlsSegmentManager> audioSegManager_ {nullptr};
     std::shared_ptr<HlsSegmentManager> subtitlesSegManager_ {nullptr};
+    uint32_t bufferingFlag_ {0};
+    std::mutex bufferingMutex_;
     std::shared_ptr<DownloadMetricsInfo> downloadMetricsInfo_ {nullptr};
     std::shared_ptr<OHOS::MediaAVCodec::SourceStatisticsReportInfo> reportInfo_ {nullptr};
 };

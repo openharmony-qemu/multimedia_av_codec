@@ -115,7 +115,7 @@ public:
     std::pair<int64_t, bool> GetStartInfo();
     Status SeekToTime(int64_t seekTime, SeekMode mode);
     Status MediaSeekTimeByStreamId(int64_t seekTime, SeekMode mode, int32_t streamId);
-    Status SeekTo(uint64_t offset);
+    Status SeekTo(uint64_t offset, bool isManualSeek = false);
     Status GetBitRates(std::vector<uint32_t>& bitRates);
     Status SelectBitRate(uint32_t bitRate);
     Status AutoSelectBitRate(uint32_t bitRate);

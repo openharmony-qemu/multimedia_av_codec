@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2026 Huawei Device Co., Ltd.
+ * Copyright (c) 2024-2025 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -182,6 +182,70 @@ void DownloadRequest::SaveHeader(const HeaderInfo* header)
     MediaAVCodec::AVCodecTrace trace("DownloadRequest::SaveHeader");
     headerInfo_.Update(header);
     isHeaderUpdated_ = true;
+}
+
+HeaderInfoSnapshot DownloadRequest::GetHeaderInfoSnapshot() const
+{
+    HeaderInfoSnapshot snapshot;
+    NZERO_LOG(memcpy_s(snapshot.contentType, sizeof(snapshot.contentType),
+        headerInfo_.contentType, sizeof(headerInfo_.contentType)));
+    snapshot.fileContentLen = headerInfo_.fileContentLen;
+    snapshot.contentLen = headerInfo_.contentLen;
+    snapshot.isServerAcceptRange = headerInfo_.isServerAcceptRange;
+    return snapshot;
+}
+
+void DownloadRequest::PreSeedHeaderInfo(const HeaderInfoSnapshot& inherited)
+{
+    // Stash only: headerInfo_ is intentionally untouched here. The sniffer snapshot is applied
+    // exclusively by ApplyInheritedHeaderIfHeaderless when body data proves this session is
+    // headerless, so inherited values can never block a real header (HandleContentRange /
+    // HandleFileContentLen only write fileContentLen when it is 0) nor leak into sessions that
+    // received their own header.
+    inheritedHeaderSnapshot_ = inherited;
+    hasInheritedHeader_ = true;
+    MEDIA_LOG_I("request=%{public}s event=inherit_header_stashed inheritedFileContentLen=" PUBLIC_LOG_D64
+        " inheritedContentLen=" PUBLIC_LOG_D64 " inheritedAcceptRange=%{public}d", url_.c_str(),
+        inherited.fileContentLen, inherited.contentLen, static_cast<int>(inherited.isServerAcceptRange));
+}
+
+bool DownloadRequest::ApplyInheritedHeaderIfHeaderless()
+{
+    if (isHeaderUpdated_ || rxHeaderSeen_ || !hasInheritedHeader_) {
+        return false;
+    }
+    bool seeded = false;
+    if (headerInfo_.fileContentLen == 0 && inheritedHeaderSnapshot_.fileContentLen > 0) {
+        headerInfo_.fileContentLen = inheritedHeaderSnapshot_.fileContentLen;
+        seeded = true;
+    }
+    if (headerInfo_.contentLen == 0 && inheritedHeaderSnapshot_.contentLen > 0) {
+        headerInfo_.contentLen = inheritedHeaderSnapshot_.contentLen;
+        seeded = true;
+    }
+    if (headerInfo_.contentType[0] == '\0' && inheritedHeaderSnapshot_.contentType[0] != '\0') {
+        NZERO_LOG(memcpy_s(headerInfo_.contentType, sizeof(headerInfo_.contentType),
+            inheritedHeaderSnapshot_.contentType, sizeof(inheritedHeaderSnapshot_.contentType)));
+        seeded = true;
+    }
+    if (!headerInfo_.isServerAcceptRange && inheritedHeaderSnapshot_.isServerAcceptRange) {
+        // The probe session observed "accept-ranges: bytes"; without this flag the formal session
+        // skips range re-download on backward seek (SeekCacheBuffer/CheckDownloadPos gates) and the
+        // demuxer reads a stale EOF window as EOS.
+        headerInfo_.isServerAcceptRange = true;
+        seeded = true;
+    }
+    MEDIA_LOG_I("request=%{public}s event=inherit_header_applied headerless=%{public}d seeded=%{public}d "
+        "inheritedFileContentLen=" PUBLIC_LOG_D64 " inheritedAcceptRange=%{public}d", url_.c_str(), 1,
+        static_cast<int>(seeded), inheritedHeaderSnapshot_.fileContentLen,
+        static_cast<int>(inheritedHeaderSnapshot_.isServerAcceptRange));
+    return seeded;
+}
+
+void DownloadRequest::ResetHeaderState()
+{
+    headerInfo_.fileContentLen = 0;
+    isHeaderUpdated_.store(false);
 }
 
 Seekable DownloadRequest::IsChunked(bool isInterruptNeeded)
@@ -578,7 +642,7 @@ void Downloader::Cancel()
 }
 
 
-void Downloader::Resume()
+void Downloader::Resume(bool waitHeaderUpdated)
 {
     auto client = GetClient();
     MediaAVCodec::AVCodecTrace trace("Downloader::Resume");
@@ -594,7 +658,10 @@ void Downloader::Resume()
         if (currentRequest_ != nullptr) {
             currentRequest_->isEos_.store(false);
 
-            int64_t fileLength = currentRequest_->GetFileContentLength();
+            // waitHeaderUpdated=false 时用 NoWait 版本：调用方（如 SecondaryBuffer::RetryDownload）
+            // 已 reset isHeaderUpdated_ 以重新解析重试响应头，此处若等待头会锁内空转最多 30s。
+            int64_t fileLength = waitHeaderUpdated ? currentRequest_->GetFileContentLength()
+                : currentRequest_->GetFileContentLengthNoWait();
             if (currentRequest_->startPos_ + currentRequest_->requestSize_ > fileLength) {
                 int correctRequestSize = fileLength - currentRequest_->startPos_;
                 MEDIA_LOG_E("resume error startPos = " PUBLIC_LOG_D64 ", requestSize = " PUBLIC_LOG_D32
@@ -640,18 +707,26 @@ void Downloader::Stop(bool isAsync)
     MEDIA_LOG_I("Stop End");
 }
 
-bool Downloader::Seek(int64_t offset)
+bool Downloader::Seek(int64_t offset, bool waitHeaderUpdated)
 {
     MediaAVCodec::AVCodecTrace trace("Downloader::Seek, offset: " + std::to_string(offset));
     FALSE_RETURN_V_MSG(!isDestructor_ && !isInterruptNeeded_, false, "Seek fail, is Destructor or InterruptNeeded");
     AutoLock lock(operatorMutex_);
     FALSE_RETURN_V_MSG(currentRequest_ != nullptr, false, "Seek fail, currentRequest nullptr");
-    int64_t contentLength = currentRequest_->GetFileContentLength();
+    // waitHeaderUpdated=false 时用 NoWait 版本：调用方（如 SecondaryBuffer::RetryDownload）
+    // 已 reset isHeaderUpdated_ 以重新解析重试响应头，此处若等待头会锁内空转最多 30s。
+    int64_t contentLength = waitHeaderUpdated ? currentRequest_->GetFileContentLength()
+        : currentRequest_->GetFileContentLengthNoWait();
     MEDIA_LOG_I("Seek Begin, offset = " PUBLIC_LOG_D64 ", contentLength = " PUBLIC_LOG_D64, offset, contentLength);
     if (offset >= 0 && offset < contentLength) {
         currentRequest_->startPos_ = offset;
     }
     int64_t temp = contentLength - currentRequest_->startPos_;
+    if (temp <= 0 && currentRequest_->endPos_ > 0 && currentRequest_->endPos_ >= currentRequest_->startPos_) {
+        // contentLength 未知（如 SecondaryBuffer 首请求失败后重试，响应头尚未到达，fileContentLen=0）时，
+        // 按 endPos_ 推算剩余长度，对齐 RetryCore 的 rangeLen 回退逻辑，避免产生负 requestSize_。
+        temp = currentRequest_->GetRangeLength();
+    }
     currentRequest_->requestSize_ = static_cast<int>(std::min(temp,
         static_cast<int64_t>(std::max(currentRequest_->bitRateToRequestSize_, PER_REQUEST_SIZE))));
     if (downloadRequestSize_ > 0) {
@@ -756,9 +831,9 @@ std::string Downloader::GetCertIssuerNames()
 bool Downloader::BeginDownload()
 {
     auto client = GetClient();
-    MEDIA_LOG_I("BeginDownload %{public}s", name_.c_str());
     currentRequest_->downloaderName_ = name_;
     std::string url = currentRequest_->url_;
+    MEDIA_LOG_I("BeginDownload %{public}s, url: %{private}s", name_.c_str(), url.c_str());
     std::map<std::string, std::string> httpHeader = currentRequest_->httpHeader_;
 
     if (currentRequest_->httpHeader_.count(USER_AGENT) <= 0) {
@@ -1002,6 +1077,10 @@ void Downloader::HandleRetOK()
         currentRequest_->retryTimes_.store(0);
     }
     if (currentRequest_->headerInfo_.isChunked && requestQue_->Empty()) {
+        MEDIA_LOG_I("chunked request done, set eos. url: " PUBLIC_LOG_S ", startPos_ " PUBLIC_LOG_D64
+            ", recv " PUBLIC_LOG_D64 ", contentLen " PUBLIC_LOG_D64, currentRequest_->url_.c_str(),
+            currentRequest_->startPos_, currentRequest_->realRecvContentLen_,
+            currentRequest_->headerInfo_.contentLen);
         currentRequest_->isEos_.store(true);
         PauseLoop(true);
         return;
@@ -1035,6 +1114,14 @@ void Downloader::UpdateHeaderInfo(Downloader* mediaDownloader)
         return;
     }
     MEDIA_LOG_I("UpdateHeaderInfo enter.");
+    // First-body fallback for a genuinely headerless session (legacy MediaSourceLoader demo:
+    // RespondData arrives but RespondHeader never does). If this session never observed any
+    // response header, fill the still-zero headerInfo_ fields from the stashed sniffer snapshot
+    // before the isChunked derivation below — otherwise contentLen==0 would derive isChunked=true
+    // and HandleRetOK would silently mark EOS after the first read block. A session that received
+    // its own header returns above or keeps hasInheritedHeader_ dormant, so inherited values can
+    // never block or distort a real header (e.g. FLV live fileContentLen==0 semantics).
+    (void)mediaDownloader->currentRequest_->ApplyInheritedHeaderIfHeaderless();
     HeaderInfo* info = &(mediaDownloader->currentRequest_->headerInfo_);
     if (info->contentLen > 0 && info->contentLen < LIVE_CONTENT_LENGTH) {
         info->isChunked = false;
@@ -1428,6 +1515,10 @@ size_t Downloader::RxHeaderData(void* buffer, size_t size, size_t nitems, void* 
     if (mediaDownloader->currentRequest_->isHeaderUpdated_) {
         return size * nitems;
     }
+    // A real response header is being delivered for this session: from now on the headerless
+    // fallback (ApplyInheritedHeaderIfHeaderless) must stay dormant — real headers take
+    // precedence over any stashed sniffer snapshot.
+    mediaDownloader->currentRequest_->rxHeaderSeen_ = true;
     if (size != 0 && nitems > std::numeric_limits<size_t>::max() / size) {
         MEDIA_LOG_E("RxHeaderData: size * nitems overflow");
         return 0;
@@ -1513,6 +1604,13 @@ void Downloader::SetAppUid(int32_t appUid)
 const std::shared_ptr<DownloadRequest>& Downloader::GetCurrentRequest()
 {
     return currentRequest_;
+}
+
+HeaderInfoSnapshot Downloader::GetHeaderInfoSnapshot() const
+{
+    // Same serialization contract as GetCurrentRequest: valid once a request is in flight;
+    // reads stable value fields of the request's parsed header only.
+    return currentRequest_ != nullptr ? currentRequest_->GetHeaderInfoSnapshot() : HeaderInfoSnapshot {};
 }
 
 void Downloader::SetInterruptState(bool isInterruptNeeded)

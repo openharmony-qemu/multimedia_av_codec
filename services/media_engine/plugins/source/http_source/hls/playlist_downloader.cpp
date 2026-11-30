@@ -55,16 +55,17 @@ void PlayListDownloader::Init()
             std::forward<decltype(request)>(request));
     };
     updateTask_ = std::make_shared<Task>(std::string("OS_FragmentListUpdate"), "", TaskType::SINGLETON);
-    updateTask_->RegisterJob([weakDownloader] {
-        auto shareDownloader = weakDownloader.lock();
-        FALSE_RETURN_V_MSG_E(shareDownloader != nullptr, static_cast<size_t>(PLAYLIST_UPDATE_RATE),
-            "task job, playlist downloader already destructed.");
-        shareDownloader->UpdateManifest();
-        size_t updateTime = shareDownloader->GetLiveUpdateGap();
+    auto weakSelf = weak_from_this();
+    updateTask_->RegisterJob([weakSelf] {
+        auto self = weakSelf.lock();
+        FALSE_RETURN_V_MSG_E(self != nullptr, static_cast<int64_t>(PLAYLIST_UPDATE_RATE),
+            "job, playlist downloader already destructed.");
+        self->UpdateManifest();
+        size_t updateTime = self->GetLiveUpdateGap();
         if (updateTime > 0 && updateTime > static_cast<size_t>(PLAYLIST_UPDATE_RATE)) {
-            return updateTime;
+            return static_cast<int64_t>(updateTime);
         }
-        return static_cast<size_t>(PLAYLIST_UPDATE_RATE);
+        return static_cast<int64_t>(PLAYLIST_UPDATE_RATE);
     });
     if (downloader_ != nullptr && downloadCallback_ != nullptr) {
         downloader_->SetDownloadCallback(downloadCallback_);
@@ -74,6 +75,27 @@ void PlayListDownloader::Init()
 void PlayListDownloader::SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback)
 {
     downloadCallback_ = callback;
+}
+
+void PlayListDownloader::SetDownloader(std::shared_ptr<Downloader> downloader)
+{
+    if (downloader == nullptr) {
+        // Fallback: restore the self-built downloader saved during the prior inject.
+        if (selfDownloader_ != nullptr) {
+            downloader_ = selfDownloader_;
+            if (downloadCallback_ != nullptr) {
+                downloader_->SetDownloadCallback(downloadCallback_);
+            }
+        }
+        return;
+    }
+    // Save self-built downloader for potential fallback before replacing it.
+    selfDownloader_ = downloader_;
+    downloader_ = downloader;
+    // The injected downloader was already Init'd during sniffing; rebind the metrics callback.
+    if (downloadCallback_ != nullptr) {
+        downloader_->SetDownloadCallback(downloadCallback_);
+    }
 }
 
 PlayListDownloader::PlayListDownloader(const std::map<std::string, std::string>& httpHeader,
@@ -136,7 +158,10 @@ StatusCallbackFunc PlayListDownloader::CreateRealStatusCallback(
                 {NetworkClientErrorCode::ERROR_TIME_OUT}, "errorMessage:HLS download m3u8 fail"});
             return;
         }
-        shareDownloader->playList_.clear();
+        {
+            std::lock_guard<std::mutex> lock(shareDownloader->playListMutex_);
+            shareDownloader->playList_.clear();
+        }
         shareDownloader->statusCallback_(status, shareDownloader->downloader_,
             std::forward<decltype(request)>(request));
     };
@@ -154,7 +179,10 @@ DownloadDoneCbFunc PlayListDownloader::CreateDownloadDoneCallback(
 
 void PlayListDownloader::DoOpen(const std::string& url)
 {
-    playList_.clear();
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_.clear();
+    }
     auto weakDownloader = weak_from_this();
     auto realStatusCallback = CreateRealStatusCallback(weakDownloader);
 
@@ -198,8 +226,11 @@ void PlayListDownloader::DoOpenNative(const std::string& url)
     buf[validLen] = '\0';
     std::string m3u8(buf, validLen);
     MEDIA_LOG_I("Read success.");
-    playList_ = m3u8;
-    ParseManifest(playList_);
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_ = m3u8;
+    }
+    ParseManifest(m3u8);
     delete[] buf;
 }
 
@@ -251,13 +282,16 @@ uint32_t PlayListDownloader::SaveData(uint8_t* data, uint32_t len, bool notBlock
         return 0;
     }
     // 限制 playList_ 累计总量，避免服务器持续下发导致内存无界增长
-    if (playList_.size() > PLAYLIST_MAX_SIZE || len > PLAYLIST_MAX_SIZE - playList_.size()) {
-        MEDIA_LOG_E("playList_ exceeds max size, drop data, current " PUBLIC_LOG_ZU ", incoming " PUBLIC_LOG_U32,
-            playList_.size(), len);
-        return 0;
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        if (playList_.size() > PLAYLIST_MAX_SIZE || len > PLAYLIST_MAX_SIZE - playList_.size()) {
+            MEDIA_LOG_E("playList_ exceeds max size, drop data, current " PUBLIC_LOG_ZU ", incoming " PUBLIC_LOG_U32,
+                playList_.size(), len);
+            return 0;
+        }
+        playList_.reserve(playList_.size() + len);
+        playList_.append(reinterpret_cast<const char*>(data), len);
     }
-    playList_.reserve(playList_.size() + len);
-    playList_.append(reinterpret_cast<const char*>(data), len);
     startedDownloadStatus_ = true;
     FALSE_RETURN_V_MSG_E(downloader_ != nullptr, 0, "downloader nullptr");
     auto currentRequest = downloader_->GetCurrentRequest();
@@ -273,9 +307,17 @@ uint32_t PlayListDownloader::SaveData(uint8_t* data, uint32_t len, bool notBlock
 
 void PlayListDownloader::UpdateDownloadFinished(const std::string& url, const std::string& location)
 {
-    MEDIA_LOG_I("HLS PlayList Download done: %{public}zu", playList_.length());
+    size_t playListLen = 0;
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playListLen = playList_.length();
+    }
+    MEDIA_LOG_I("HLS PlayList Download done: %{public}zu", playListLen);
     ParseManifest(location);
-    playList_.clear();
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_.clear();
+    }
     retryStartTime_ = 0;
     if (isAppBackground_) {
         downloader_->Pause(true);
@@ -360,7 +402,10 @@ void PlayListDownloader::Cancel()
     if (downloader_ != nullptr) {
         downloader_->Cancel();
     }
-    playList_.clear();
+    {
+        std::lock_guard<std::mutex> lock(playListMutex_);
+        playList_.clear();
+    }
 }
 
 std::map<std::string, std::string> PlayListDownloader::GetHttpHeader()

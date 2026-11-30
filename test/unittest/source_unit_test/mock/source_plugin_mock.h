@@ -38,7 +38,7 @@ public:
         size_t expectedLen), ());
     MOCK_METHOD(Status, GetSize, (uint64_t & size), ());
     MOCK_METHOD(Plugins::Seekable, GetSeekable, (), ());
-    MOCK_METHOD(Status, SeekTo, (uint64_t offset), ());
+    MOCK_METHOD(Status, SeekTo, (uint64_t offset, bool isManualSeek), ());
     MOCK_METHOD(Status, Reset, (), ());
     MOCK_METHOD(void, SetDemuxerState, (int32_t streamId), ());
     MOCK_METHOD(void, SetDownloadErrorState, (), ());

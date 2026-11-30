@@ -1009,7 +1009,7 @@ HWTEST_F(DashMpdDownloaderUnitTest, BuildDashSegment_003, TestSize.Level0)
     mpdInfo->type_ = DashType::DASH_TYPE_STATIC;
     mpdDownloader_->mpdInfo_ = mpdInfo;
     
-    mpdDownloader_->BuildSidxEntries(subSegIndexList);
+    mpdDownloader_->BuildSidxEntries(subSegIndexList, mpdDownloader_->currentDownloadStream_);
     EXPECT_EQ(mpdDownloader_->currentDownloadStream_->sidxEntries_.size(), 0u);
     
     delete mpdInfo;
@@ -1041,7 +1041,7 @@ HWTEST_F(DashMpdDownloaderUnitTest, BuildDashSegment_004, TestSize.Level0)
     mpdInfo->type_ = DashType::DASH_TYPE_DYNAMIC;
     mpdDownloader_->mpdInfo_ = mpdInfo;
     
-    mpdDownloader_->BuildSidxEntries(subSegIndexList);
+    mpdDownloader_->BuildSidxEntries(subSegIndexList, mpdDownloader_->currentDownloadStream_);
     const auto& entries = mpdDownloader_->currentDownloadStream_->sidxEntries_;
     ASSERT_EQ(entries.size(), 1u); // exactly one subSeg pushed
     EXPECT_EQ(entries[0].numberSeq, 1); // startNumberSeq_ = 1

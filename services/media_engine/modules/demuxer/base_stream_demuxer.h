@@ -137,6 +137,8 @@ public:
     inline bool GetIsDataSrc() const { return isDataSrc_; }
     bool IsPlayerMode();
     void SetPlayerMode(bool isPlayerMode);
+    void SetManualSeek(bool isManualSeek) { isManualSeek_.store(isManualSeek); }
+    bool IsManualSeek() { return isManualSeek_.exchange(false); }
 protected:
     std::shared_ptr<Source> source_;
     std::shared_ptr<TypeFinder> typeFinder_;
@@ -164,6 +166,7 @@ private:
     std::mutex typeFinderMutex_ {};
     std::mutex pluginStateMutex_ {};
     std::atomic<bool> isPlayerMode_ {false};
+    std::atomic<bool> isManualSeek_ {false};
 };
 } // namespace Media
 } // namespace OHOS

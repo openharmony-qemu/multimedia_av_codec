@@ -314,7 +314,7 @@ Status FileFdSourcePlugin::ReadOnlineFile(int32_t streamId, std::shared_ptr<Buff
     return Status::OK;
 }
 
-Status FileFdSourcePlugin::SeekTo(uint64_t offset)
+Status FileFdSourcePlugin::SeekTo(uint64_t offset, bool isManualSeek)
 {
     FALSE_RETURN_V_MSG_E(fd_ != -1 && seekable_ == Seekable::SEEKABLE,
         Status::ERROR_WRONG_STATE, "no valid fd or no seekable.");

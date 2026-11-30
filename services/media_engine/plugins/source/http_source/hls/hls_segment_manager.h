@@ -67,6 +67,7 @@ struct HlsSegEvent {
     std::string str;
 };
 
+using HlsSegmentBufferingCbFunc = std::function<void(HlsSegmentType, BufferingInfoType)>;
 using HlsSegmentEventCbFunc = std::function<void(HlsSegEvent)>;
 constexpr uint32_t CHUNK_SIZE = 16 * 1024;
 class HlsMediaDownloader;
@@ -101,6 +102,7 @@ public:
     void OnPlayListChanged(const std::vector<PlayInfo>& playList) override;
     void OnMasterReady(bool needAudioManager, bool needSubtitlesManager) override;
     void SetStatusCallback(StatusCallbackFunc cb);
+    bool GetStartedStatus();
     std::vector<uint32_t> GetBitRates();
     bool SelectBitRate(uint32_t bitRate);
     void OnDrmInfoChanged(const std::multimap<std::string, std::vector<uint8_t>>& drmInfos) override;
@@ -128,6 +130,7 @@ public:
     Status SetCurrentBitRate(int32_t bitRate, int32_t streamID);
     uint64_t GetBufferSize() const;
     bool GetPlayable();
+    bool GetBufferingTimeOut();
     bool GetReadTimeOut(bool isDelay);
     void SetAppUid(int32_t appUid);
     size_t GetSegmentOffset();
@@ -155,9 +158,13 @@ public:
     int32_t GetDefaultMediaStreamId(HlsSegmentType mediaType);
     void SetDemuxerState(int32_t streamId);
     void SetDownloadErrorState();
+    void SetSegmentBufferingCallback(HlsSegmentBufferingCbFunc bufferingCbFunc);
     void SetSegmentAllCallback(HlsSegmentEventCbFunc segEventCallback);
     void SetDownloadCallback(const std::shared_ptr<DownloadMetricsInfo> &callback);
     void SetDefaultStreamId(int32_t &videoStreamId, int32_t &audioStreamId, int32_t &subTitleStreamId);
+    // Inject an externally established Downloader to reuse the sniffer's RCP session.
+    // Replaces the self-built downloader_ used for playlist downloads.
+    void InjectDownloader(std::shared_ptr<Downloader> downloader);
     void SetSourceStatisticsDfx(std::shared_ptr<OHOS::MediaAVCodec::SourceStatisticsReportInfo> rpInfoPtr);
 
 public:
@@ -172,7 +179,18 @@ public:
 private:
     void InitCacheWithDuration();
     void SaveHttpHeader(const std::map<std::string, std::string>& httpHeader);
+    bool IsFragmentRepeatRequest(const std::string& url);
+    void MarkFragmentDownloadStart(const std::string& url);
+    void InitReadIndexOnFirstRequest();
+    void UpdateTsStorageAndIndexMap(const std::string& url);
     uint32_t SaveData(uint8_t *data, uint32_t len, bool notBlock);
+    // Bug12(#176): 锁内快照 cacheMediaBuffer_，与置换点互斥；纯只读，声明 const
+    std::shared_ptr<CacheMediaChunkBufferImpl> GetCacheMediaBufferSnapshot() const;
+    // Bug14: 锁内快照 backPlayList_，避免与 push_back/clear 并发的迭代器失效与撕裂读
+    std::deque<PlayInfo> GetBackPlayListSnapshot() const;
+    size_t GetBackPlayListSize() const;
+    // Bug32: 锁内拷贝 httpHeader_，与 SaveHttpHeader 写入互斥
+    std::map<std::string, std::string> GetHttpHeaderSnapshot() const;
     Status ReadDelegate(unsigned char* buff, ReadDataInfo& readDataInfo);
     void ReadCacheBuffer(unsigned char* buff, ReadDataInfo& readDataInfo);
     void HandleSpliceEnd(unsigned char* buff, ReadDataInfo& readDataInfo);
@@ -204,19 +222,26 @@ private:
     void ResetPlaylistCapacity(size_t size);
     void PlaylistBackup(const PlayInfo& fragment);
     void HandleCachedDuration();
+    void UpdateWaterLineAbove();
     void CalculateBitRate(size_t fragmentSize, uint64_t duration);
     double CalculateCurrentDownloadSpeed();
+    void UpdateCachedPercent(BufferingInfoType infoType);
+    float GetCacheDuration(float ratio);
     void HandleFfmpegReadback(uint64_t ffmpegOffset);
     void SeekToTsForRead(uint32_t currentTsIndex);
     int64_t RequestNewTsForRead(const PlayInfo& item);
     void PushPlayInfo(PlayInfo playInfo);
     void PrepareToSeek();
+    void SeekToTail();
+    void InitRequestBookkeeping(const PlayInfo& playInfo);
     bool CheckDataIntegrity();
     uint32_t SaveCacheBufferData(uint8_t* data, uint32_t len, bool notBlock);
     uint32_t SaveCacheBufferDataNotblock(uint8_t* data, uint32_t len);
     bool ClearChunksOfFragment();
     uint64_t GetCrossTsBuffersize();
+    bool IsCachedInitSizeReady(int32_t wantInitSize);
     bool CacheBufferFullLoop();
+    bool IsNeedBufferForPlaying();
     bool CheckLoopTimeout(int64_t loopStartTime);
     void HandleSaveDataLoopContinue();
     bool ReadHeaderData(unsigned char* buff, ReadDataInfo& readDataInfo);
@@ -259,6 +284,8 @@ private:
     std::function<void(bool, bool)> masterReadyCallback_;
     std::function<void()> streamInfoReadyCallback_;
     bool isStreamInfoReported_ {false};
+    bool startedPlayStatus_ {false};
+
     std::shared_ptr<PlayListDownloader> playlistDownloader_;
 
     std::shared_ptr<BlockingQueue<PlayInfo>> playList_;
@@ -266,6 +293,8 @@ private:
     std::map<std::string, bool> fragmentPushed;
     std::mutex fragmentMapMutex_;
     std::deque<PlayInfo> backPlayList_;
+    mutable std::mutex backPlayListMutex_;  // 保护 backPlayList_ 的读写（const 快照读 / push_back / clear）
+    mutable std::mutex httpHeaderMutex_;  // 保护 httpHeader_ 的读写（const 读快照与 SaveHttpHeader 写入互斥）
     std::deque<PlayInfo> seekCandidates_;
     std::vector<PlayInfo> seekPlayList_;    // used in SeekToTs and RequestNewTs
     std::atomic<bool> isSelectingBitrate_ {false};
@@ -282,11 +311,12 @@ private:
 
     uint64_t totalLen_ = 0;
     std::string curUrl_;
-    uint32_t writeTsIndex_ = 0;
+    std::atomic<uint32_t> writeTsIndex_ {0};
     bool isAutoSelectBitrate_ {false};
     uint64_t seekTime_ = 0;
 
     bool isReadFrame_ {false};
+    bool isTimeOut_ {false};
     bool downloadErrorState_ {false};
     uint64_t bufferedDuration_ {0};
     uint64_t readBitrate_ {1 * 1024 * 1024}; // bps
@@ -330,6 +360,7 @@ private:
     std::map<std::string, std::string> httpHeader_ {};
     std::atomic<bool> isStopped = false;
     std::string mimeType_;
+    size_t waterLineAbove_ {0};
     std::atomic<bool> isInterrupt_ {false};
     bool isFirstFrameArrived_ {false};
     std::atomic<bool> isSeekingFlag {false};
@@ -344,19 +375,34 @@ private:
     int32_t currentBitRate_ {0};
     int32_t fragmentBitRate_ {0};
     uint64_t lastDurationReacord_ {0};
+    uint64_t lastCachedSize_ {0};
+    std::atomic<bool> isBufferingStart_ {false};
+    // cacheMediaBuffer_ 会被 PrepareToSeek/InitCacheWithDuration 在控制线程置换，
+    // 而 SaveData 写路径在 Downloader 线程读取：所有访问须持 cacheBufferMutex_，
+    // 写路径通过 GetCacheMediaBufferSnapshot 取快照后使用，避免 TOCTOU/撕裂读
+    mutable Mutex cacheBufferMutex_ {};
     std::shared_ptr<CacheMediaChunkBufferImpl> cacheMediaBuffer_;
-    uint64_t readOffset_ {0};
-    uint64_t writeOffset_ {0};
+    std::atomic<uint64_t> readOffset_ {0};
+    std::atomic<uint64_t> writeOffset_ {0};
     std::map<uint32_t, std::pair<uint32_t, bool>> tsStorageInfo_ {};
     std::atomic<uint32_t> readTsIndex_ {0};
     std::atomic<bool> canWrite_ {true};
     uint64_t ffmpegOffset_ = 0;
     std::atomic<size_t> wantedReadLength_ {0};
+    std::atomic<size_t> bufferingTime_ {0};
     std::atomic<size_t> readTime_ {0};
     FairMutex tsInfoMutex_ {};
     std::shared_ptr<WriteBitrateCaculator> writeBitrateCaculator_ {nullptr};
 
+    FairMutex bufferingEndMutex_ {};
+    ConditionVariable bufferingEndCond_;
     bool isReportedErrorCode_ {false};
+    std::atomic<int32_t> expectOffset_ {-1};
+    std::atomic<int32_t> initCacheSize_ {-1};
+    Mutex initCacheMutex_ {};
+    double bufferDurationForPlaying_ {0};
+    uint64_t waterlineForPlaying_ {0};
+    std::atomic<bool> isDemuxerInitSuccess_ {false};
     std::atomic<bool> isTimeoutErrorNotified_ {false};
 	
     size_t timeoutInterval_ {0};
@@ -375,6 +421,7 @@ private:
     std::atomic<bool> isTsEnd_ {false};
     std::atomic<bool> notNeedReadBack_ {false};
     HlsSegmentEventCbFunc segEventCb_;
+    HlsSegmentBufferingCbFunc bufferingCbFunc_;
     std::string masterString_;
     bool isEos_ {false};
     std::shared_mutex downloadRequestMutex_;

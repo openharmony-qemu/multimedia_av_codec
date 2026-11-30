@@ -78,6 +78,8 @@ public:
     MOCK_METHOD0(GetFirstFrameDecapsulationTime, int64_t());
     MOCK_METHOD0(IsPlayerMode, bool());
     MOCK_METHOD1(SetPlayerMode, void(bool isPlayerMode));
+    void SetManualSeek(bool isManualSeek) {}
+    bool IsManualSeek() { return false; }
 };
 
 class StreamDemuxer : public BaseStreamDemuxer {
