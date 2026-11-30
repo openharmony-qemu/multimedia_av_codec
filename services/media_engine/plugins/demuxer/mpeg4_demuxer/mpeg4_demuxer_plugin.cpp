@@ -2485,7 +2485,7 @@ Status MPEG4DemuxerPlugin::SetDataSource(const std::shared_ptr<DataSource>& sour
     ret = PrepareTrackMetadata();
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "PrepareTrackMetadata failed");
 
-    cachelimitSize_ = DEFAULT_CACHE_LIMIT;
+    cachelimitSize_.store(DEFAULT_CACHE_LIMIT, std::memory_order_relaxed);
     inited_ = true;
     MEDIA_LOG_I("Out");
     return Status::OK;
@@ -5255,10 +5255,12 @@ Status MPEG4DemuxerPlugin::AddSampleToCacheQueue(std::shared_ptr<Sample> sample,
 Status MPEG4DemuxerPlugin::CheckCacheDataLimit(uint32_t trackId)
 {
     if (!outOfLimit_) {
+        uint32_t limitSize = cachelimitSize_.load(std::memory_order_relaxed);
         auto cacheDataSize = GetTrackCacheDataSize(trackId);
-        if (cacheDataSize > cachelimitSize_) {
+        if (cacheDataSize > limitSize) {
             MEDIA_LOG_W("Track " PUBLIC_LOG_U32 " cache out of limit: " PUBLIC_LOG_U32 "/" PUBLIC_LOG_U32 ", by user "
-                PUBLIC_LOG_D32, trackId, cacheDataSize, cachelimitSize_, static_cast<int32_t>(setLimitByUser_));
+                PUBLIC_LOG_D32, trackId, cacheDataSize, limitSize,
+                static_cast<int32_t>(setLimitByUser_.load(std::memory_order_relaxed)));
             outOfLimit_ = true;
         }
     }
@@ -6029,8 +6031,8 @@ Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSi
 
 void MPEG4DemuxerPlugin::SetCacheLimit(uint32_t limitSize)
 {
-    setLimitByUser_ = true;
-    cachelimitSize_ = limitSize;
+    setLimitByUser_.store(true, std::memory_order_relaxed);
+    cachelimitSize_.store(limitSize, std::memory_order_relaxed);
 }
 
 Status MPEG4DemuxerPlugin::GetCurrentCacheSize(uint32_t trackId, uint32_t& size)

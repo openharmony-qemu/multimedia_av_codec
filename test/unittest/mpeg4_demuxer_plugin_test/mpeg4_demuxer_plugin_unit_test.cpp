@@ -15570,4 +15570,32 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToFrameByDts_ReadTim
     plugin->Reset();
     close(fd);
 }
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetCacheLimit_TakesEffectAfterInit_001
+ * @tc.desc: Verify a cache limit set after initialization replaces the default for the cache limit check
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetCacheLimit_TakesEffectAfterInit_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    int fd = -1;
+    MediaInfo mediaInfo;
+    InitPlugin(TEST_MP4_PATH_H264_B, plugin, fd, mediaInfo);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    ASSERT_FALSE(selectedTrackIds.empty());
+    const uint32_t trackId = selectedTrackIds.front();
+    EXPECT_GT(plugin->cachelimitSize_.load(std::memory_order_relaxed), 0U);
+    EXPECT_FALSE(plugin->setLimitByUser_.load(std::memory_order_relaxed));
+
+    ASSERT_EQ(plugin->AddSampleToCacheQueue(CreateMpeg4Sample(4096, false), trackId, 0), Status::OK);
+    EXPECT_FALSE(plugin->outOfLimit_);
+    plugin->SetCacheLimit(1024);
+    EXPECT_TRUE(plugin->setLimitByUser_.load(std::memory_order_relaxed));
+    EXPECT_EQ(plugin->cachelimitSize_.load(std::memory_order_relaxed), 1024U);
+    EXPECT_EQ(plugin->CheckCacheDataLimit(trackId), Status::OK);
+    EXPECT_TRUE(plugin->outOfLimit_);
+    plugin->Reset();
+    close(fd);
+}
 } // namespace OHOS

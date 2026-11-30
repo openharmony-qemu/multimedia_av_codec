@@ -149,9 +149,10 @@ private:
     std::vector<uint32_t> selectedTrackIds_ = {};
     MediaInfo mediaInfo_;
     std::shared_ptr<Meta> userformat_ = nullptr;
-    uint32_t cachelimitSize_ = 0;
+    // SetCacheLimit() updates these without readConfigMutex_ while sync and seek paths read them.
+    std::atomic<uint32_t> cachelimitSize_ {0};
     bool outOfLimit_ = false;
-    bool setLimitByUser_ = false;
+    std::atomic<bool> setLimitByUser_ {false};
     bool readToEnd_ = false;
     std::atomic<bool> isInterruptNeeded_{false};
 
