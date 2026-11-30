@@ -16047,6 +16047,21 @@ namespace {
 constexpr int64_t CLOSEST_SYNC_PREVIOUS = 0;
 constexpr int64_t CLOSEST_SYNC_NEXT = 1;
 
+std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper> BuildDenseIndexTestHelper(bool withChunkOffsets,
+    bool withStsc, bool fragmented)
+{
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->sttsEntry_ = {{4, 1024}};
+    helper->sampleSizes_ = {100, 100, 100, 100};
+    helper->sampleSizeCount_ = 4;
+    helper->stscEntry_ = withStsc ? std::vector<Plugins::MPEG4::MPEG4SampleHelper::StscEntry> {{0, 4, 1}}
+                                  : std::vector<Plugins::MPEG4::MPEG4SampleHelper::StscEntry> {};
+    helper->chunkOffsets_ = withChunkOffsets ? std::vector<int64_t> {4096} : std::vector<int64_t> {};
+    helper->SetFragmented(fragmented);
+    return helper;
+}
+
 // tfdt payload: version/flags then the baseMediaDecodeTime (8 bytes for v1, 4 bytes for v0).
 std::vector<uint8_t> BuildTfdtPayload(uint8_t version, const std::vector<uint8_t>& timeBytes)
 {
@@ -16175,5 +16190,62 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_InsertSampleEntry_DtsGap
     ASSERT_TRUE(control.InsertSampleEntry(entry(200, 100), 50, true));
     ASSERT_EQ(control.durationOverrides_.size(), 1U);
     EXPECT_EQ(control.durationOverrides_[0].sampleIndex, 1U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_DenseIndex_FragmentedSttsWithoutStco_001
+ * @tc.desc: Verify a fragmented track whose stts lists samples but has no chunk offsets is rejected by the
+ *           dense index build instead of indexing into an empty table
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DenseIndex_FragmentedSttsWithoutStco_001, TestSize.Level1)
+{
+    auto helper = BuildDenseIndexTestHelper(false, true, true);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+    // Same tables without the stsc table.
+    helper = BuildDenseIndexTestHelper(true, false, true);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+    // Same tables without the sample sizes.
+    helper = BuildDenseIndexTestHelper(true, true, true);
+    ASSERT_NE(helper, nullptr);
+    helper->sampleSizes_.clear();
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_DenseIndex_FragmentedTablesGuard_001
+ * @tc.desc: Verify the dense index guard keeps a fragmented track with empty tables and one with complete
+ *           tables working, and the non-fragmented rejection unchanged
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DenseIndex_FragmentedTablesGuard_001, TestSize.Level1)
+{
+    // Empty tables: a regular fragmented moov, nothing to build.
+    auto helper = BuildDenseIndexTestHelper(false, false, true);
+    ASSERT_NE(helper, nullptr);
+    helper->sttsEntry_.clear();
+    helper->sampleSizes_.clear();
+    helper->sampleSizeCount_ = 0;
+    EXPECT_EQ(helper->FinalizeSampleTables(), Status::OK);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::OK);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+    // Complete tables: the index is built from them.
+    helper = BuildDenseIndexTestHelper(true, true, true);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->FinalizeSampleTables(), Status::OK);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::OK);
+    EXPECT_EQ(helper->GetSampleCount(), 4U);
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
+    ASSERT_EQ(helper->GetSampleIndexView(0, view), Status::OK);
+    EXPECT_EQ(view.pos, 4096);
+    // Non-fragmented: the existing parse-time rejection is unchanged.
+    helper = BuildDenseIndexTestHelper(false, true, false);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->FinalizeSampleTables(), Status::ERROR_INVALID_DATA);
 }
 } // namespace OHOS

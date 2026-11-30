@@ -437,7 +437,7 @@ private:
     uint32_t FindSampleDescriptionIndexByPosition(int64_t position) const;
     Status PreBuildProcessAndCheck();
     uint64_t CountSttsSamples() const;
-    SampleIndexBuildContext CreateSampleIndexBuildContext() const;
+    Status CreateSampleIndexBuildContext(SampleIndexBuildContext& buildCtx) const;
     Status AppendSampleIndexEntry(const SttsEntry& sttsEntry, uint32_t& sampleInSttsEntry,
         SampleIndexBuildContext& buildCtx);
     Status AdvanceChunkIfNeeded(SampleIndexBuildContext& buildCtx);
