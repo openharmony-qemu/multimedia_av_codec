@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2023 Huawei Device Co., Ltd.
+ * Copyright (c) 2023-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -18,6 +18,7 @@
 
 #include <cstring>
 #include <atomic>
+#include <mutex>
 #include "filter/filter.h"
 #include "surface.h"
 #include "meta/meta.h"
@@ -71,8 +72,8 @@ protected:
 
 private:
     void UpdateBufferConfig(std::shared_ptr<AVBuffer> buffer, int64_t timestamp);
-    void AccumulatePausedTime();
-    bool AcquireInputBuffer(sptr<SurfaceBuffer>& buffer, int64_t& timestamp,
+    void AccumulatePausedTime(); // caller must hold stateMutex_
+    bool AcquireInputBuffer(const sptr<Surface> &surface, sptr<SurfaceBuffer>& buffer, int64_t& timestamp,
         int32_t& bufferSize, int32_t& isKeyFrame);
     bool ProcessAndPushOutputBuffer(sptr<SurfaceBuffer>& buffer, int64_t timestamp,
         int32_t bufferSize, int32_t isKeyFrame);
@@ -90,10 +91,14 @@ private:
     std::shared_ptr<Filter> nextFilter_;
 
     sptr<AVBufferQueueProducer> outputBufferQueueProducer_;
+    std::mutex producerMutex_;
 
     sptr<Surface> inputSurface_;
+    std::mutex surfaceMutex_; // 保护 inputSurface_：DoRelease（filter 任务线程）与 Surface 回调线程并发读写
 
     std::atomic<bool> isStop_{false};
+    std::mutex stateMutex_; // protects refreshTotalPauseTime_/startBufferTime_/latestBufferTime_/
+                            // latestPausedTime_/totalPausedTime_
     bool refreshTotalPauseTime_{false};
     int64_t startBufferTime_{TIME_NONE};
     int64_t latestBufferTime_{TIME_NONE};

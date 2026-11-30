@@ -54,14 +54,15 @@ public:
     MOCK_METHOD(Status, SetUserMeta, (const std::shared_ptr<Meta> &userMeta), (override));
 };
 
-class MyFilterLinkCallback : public FilterLinkCallback {
+class MuxerFilterLinkCallback : public FilterLinkCallback {
 public:
-    ~MyFilterLinkCallback() = default;
+    ~MuxerFilterLinkCallback() = default;
     void OnLinkedResult(const sptr<AVBufferQueueProducer>& queue,
                                         std::shared_ptr<Meta>& meta)
     {
-        return;
+        linkedCount_++;
     }
+    int32_t linkedCount_ = 0;
     void OnUnlinkedResult(std::shared_ptr<Meta>& meta)
     {
         return;

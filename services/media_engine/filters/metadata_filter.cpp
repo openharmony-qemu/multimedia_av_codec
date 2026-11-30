@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2023 Huawei Device Co., Ltd.
+ * Copyright (c) 2023-2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -135,9 +135,12 @@ Status MetaDataFilter::SetInputMetaSurface(sptr<Surface> surface)
         MEDIA_LOG_E("surface is nullptr");
         return Status::ERROR_UNKNOWN;
     }
-    inputSurface_ = surface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        inputSurface_ = surface;
+    }
     sptr<IBufferConsumerListener> listener = new MetaDataSurfaceBufferListener(shared_from_this());
-    inputSurface_->RegisterConsumerListener(listener);
+    surface->RegisterConsumerListener(listener);
     return Status::OK;
 }
 
@@ -166,9 +169,12 @@ sptr<Surface> MetaDataFilter::GetInputMetaSurface()
         MEDIA_LOG_E("CreateSurfaceAsProducer fail");
         return nullptr;
     }
-    inputSurface_ = consumerSurface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        inputSurface_ = consumerSurface;
+    }
     sptr<IBufferConsumerListener> listener = new MetaDataSurfaceBufferListener(shared_from_this());
-    inputSurface_->RegisterConsumerListener(listener);
+    consumerSurface->RegisterConsumerListener(listener);
     return producerSurface;
 }
 
@@ -195,7 +201,10 @@ Status MetaDataFilter::DoPause()
     MEDIA_LOG_I("Pause");
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::Pause");
     isStop_ = true;
-    latestPausedTime_ = latestBufferTime_;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        latestPausedTime_ = latestBufferTime_;
+    }
     return Status::OK;
 }
 
@@ -204,7 +213,10 @@ Status MetaDataFilter::DoResume()
     MEDIA_LOG_I("Resume");
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::Resume");
     isStop_ = false;
-    refreshTotalPauseTime_ = true;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        refreshTotalPauseTime_ = true;
+    }
     return Status::OK;
 }
 
@@ -213,11 +225,14 @@ Status MetaDataFilter::DoStop()
     MEDIA_LOG_I("Stop");
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::Stop");
     isStop_ = true;
-    startBufferTime_ = TIME_NONE;
-    latestBufferTime_ = TIME_NONE;
-    latestPausedTime_ = TIME_NONE;
-    totalPausedTime_ = 0;
-    refreshTotalPauseTime_ = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        startBufferTime_ = TIME_NONE;
+        latestBufferTime_ = TIME_NONE;
+        latestPausedTime_ = TIME_NONE;
+        totalPausedTime_ = 0;
+        refreshTotalPauseTime_ = false;
+    }
     return Status::OK;
 }
 
@@ -231,6 +246,22 @@ Status MetaDataFilter::DoRelease()
 {
     MEDIA_LOG_I("Release");
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::Release");
+    isStop_ = true;
+    sptr<Surface> surface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        surface = inputSurface_;
+        inputSurface_ = nullptr;
+    }
+    // 锁外注销：Surface 接口内部持有其自身锁，遵循"锁内只做内存读写、可阻塞/外部调用在锁外"
+    // 的模式，避免持 surfaceMutex_ 调用外部接口
+    if (surface != nullptr) {
+        surface->UnregisterConsumerListener();
+    }
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        outputBufferQueueProducer_ = nullptr;
+    }
     return Status::OK;
 }
 
@@ -254,6 +285,7 @@ void MetaDataFilter::GetParameter(std::shared_ptr<Meta> &parameter)
 
 Status MetaDataFilter::LinkNext(const std::shared_ptr<Filter> &nextFilter, StreamType outType)
 {
+    FALSE_RETURN_V_MSG_E(nextFilter != nullptr, Status::ERROR_INVALID_OPERATION, "nextFilter is nullptr");
     MEDIA_LOG_I("LinkNext");
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::LinkNext");
     nextFilter_ = nextFilter;
@@ -307,6 +339,7 @@ void MetaDataFilter::OnLinkedResult(const sptr<AVBufferQueueProducer> &outputBuf
 {
     MEDIA_LOG_I("OnLinkedResult");
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::OnLinkedResult");
+    std::lock_guard<std::mutex> lock(producerMutex_);
     outputBufferQueueProducer_ = outputBufferQueue;
 }
 
@@ -323,12 +356,19 @@ void MetaDataFilter::OnUnlinkedResult(std::shared_ptr<Meta> &meta)
 void MetaDataFilter::OnBufferAvailable()
 {
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::OnBufferAvailable");
+    sptr<Surface> surface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        surface = inputSurface_;
+    }
+    FALSE_RETURN_MSG(surface != nullptr, "inputSurface_ is nullptr");
+
     sptr<SurfaceBuffer> inputBuffer;
     int64_t timestamp;
     int32_t bufferSize = 0;
 
     // Get and validate the input buffer
-    if (!AcquireInputBuffer(inputBuffer, timestamp, bufferSize)) {
+    if (!AcquireInputBuffer(surface, inputBuffer, timestamp, bufferSize)) {
         MEDIA_LOG_E("AcquireInputBuffer fail");
         return;
     }
@@ -339,23 +379,28 @@ void MetaDataFilter::OnBufferAvailable()
     }
 
     // Release the buffer
-    inputSurface_->ReleaseBuffer(inputBuffer, -1);
+    surface->ReleaseBuffer(inputBuffer, -1);
 }
 
-bool MetaDataFilter::AcquireInputBuffer(sptr<SurfaceBuffer>& buffer, int64_t& timestamp, int32_t& bufferSize)
+bool MetaDataFilter::AcquireInputBuffer(const sptr<Surface> &surface, sptr<SurfaceBuffer>& buffer,
+    int64_t& timestamp, int32_t& bufferSize)
 {
-    FALSE_RETURN_V_MSG(inputSurface_ != nullptr, false, "inputSurface_ is nullptr");
+    // surface 由调用方快照传入，保证 Acquire/Release 作用于同一 Surface 实例
+    FALSE_RETURN_V_MSG(surface != nullptr, false, "inputSurface_ is nullptr");
 
     sptr<SyncFence> fence;
     OHOS::Rect damage;
-    GSError ret = inputSurface_->AcquireBuffer(buffer, fence, timestamp, damage);
+    GSError ret = surface->AcquireBuffer(buffer, fence, timestamp, damage);
     FALSE_RETURN_V_MSG(ret == GSERROR_OK && buffer != nullptr, false, "AcquireBuffer fail");
 
+    // 生产者提交的 buffer 可能不携带 fence（合法场景），此时无需等待
     constexpr uint32_t waitForEver = -1;
-    (void)fence->Wait(waitForEver);
+    if (fence != nullptr) {
+        (void)fence->Wait(waitForEver);
+    }
 
     if (isStop_) {
-        inputSurface_->ReleaseBuffer(buffer, -1);
+        surface->ReleaseBuffer(buffer, -1);
         return false;
     }
 
@@ -367,15 +412,20 @@ bool MetaDataFilter::AcquireInputBuffer(sptr<SurfaceBuffer>& buffer, int64_t& ti
 
     if (bufferSize <= 0 || static_cast<uint32_t>(bufferSize) > buffer->GetSize()) {
         MEDIA_LOG_E("dataSize %{public}d invalid, buffer real size %{public}u", bufferSize, buffer->GetSize());
-        inputSurface_->ReleaseBuffer(buffer, -1);
+        surface->ReleaseBuffer(buffer, -1);
         return false;
     }
 
     MEDIA_LOG_D("Input buffer timestamp:" PUBLIC_LOG_D64 ", size:%{public}d", timestamp, bufferSize);
 
-    if (timestamp == 0 || timestamp <= latestBufferTime_) {
+    int64_t latestBufferTime;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        latestBufferTime = latestBufferTime_;
+    }
+    if (timestamp == 0 || timestamp <= latestBufferTime) {
         MEDIA_LOG_E("timestamp invalid.");
-        inputSurface_->ReleaseBuffer(buffer, -1);
+        surface->ReleaseBuffer(buffer, -1);
         return false;
     }
     return true;
@@ -383,13 +433,20 @@ bool MetaDataFilter::AcquireInputBuffer(sptr<SurfaceBuffer>& buffer, int64_t& ti
 
 bool MetaDataFilter::ProcessAndPushOutputBuffer(sptr<SurfaceBuffer>& buffer, int64_t timestamp, int32_t bufferSize)
 {
+    sptr<AVBufferQueueProducer> producer;
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        producer = outputBufferQueueProducer_;
+    }
+    FALSE_RETURN_V_MSG(producer != nullptr, false, "outputBufferQueueProducer_ is nullptr.");
+
     std::shared_ptr<AVBuffer> emptyOutputBuffer;
     AVBufferConfig avBufferConfig;
     avBufferConfig.size = bufferSize;
     avBufferConfig.memoryType = MemoryType::SHARED_MEMORY;
     avBufferConfig.memoryFlag = MemoryFlag::MEMORY_READ_WRITE;
     int32_t timeOutMs = 100;
-    Status status = outputBufferQueueProducer_->RequestBuffer(emptyOutputBuffer, avBufferConfig, timeOutMs);
+    Status status = producer->RequestBuffer(emptyOutputBuffer, avBufferConfig, timeOutMs);
 
     FALSE_RETURN_V_MSG(status == Status::OK, false, "RequestBuffer fail.");
     FALSE_RETURN_V_MSG(emptyOutputBuffer != nullptr, false, "emptyOutputBuffer is nullptr.");
@@ -399,13 +456,14 @@ bool MetaDataFilter::ProcessAndPushOutputBuffer(sptr<SurfaceBuffer>& buffer, int
     bufferMem->Write((const uint8_t *)buffer->GetVirAddr(), bufferSize, 0);
     UpdateBufferConfig(emptyOutputBuffer, timestamp);
 
-    status = outputBufferQueueProducer_->PushBuffer(emptyOutputBuffer, true);
+    status = producer->PushBuffer(emptyOutputBuffer, true);
     FALSE_RETURN_V_MSG(status == Status::OK, false, "PushBuffer fail");
     return true;
 }
 
 void MetaDataFilter::AccumulatePausedTime()
 {
+    // caller must hold stateMutex_
     if (latestPausedTime_ == TIME_NONE || latestBufferTime_ <= latestPausedTime_) {
         return;
     }
@@ -423,17 +481,22 @@ void MetaDataFilter::AccumulatePausedTime()
 
 void MetaDataFilter::UpdateBufferConfig(std::shared_ptr<AVBuffer> buffer, int64_t timestamp)
 {
-    if (startBufferTime_ == TIME_NONE) {
-        startBufferTime_ = timestamp;
+    int64_t pts = 0;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (startBufferTime_ == TIME_NONE) {
+            startBufferTime_ = timestamp;
+        }
+        latestBufferTime_ = timestamp;
+        if (refreshTotalPauseTime_) {
+            AccumulatePausedTime();
+            refreshTotalPauseTime_ = false;
+        }
+        int64_t elapsed = (startBufferTime_ >= 0 && timestamp >= startBufferTime_) ?
+            timestamp - startBufferTime_ : 0;
+        pts = (elapsed > totalPausedTime_) ? (elapsed - totalPausedTime_) : 0;
     }
-    latestBufferTime_ = timestamp;
-    if (refreshTotalPauseTime_) {
-        AccumulatePausedTime();
-        refreshTotalPauseTime_ = false;
-    }
-    int64_t elapsed = (startBufferTime_ >= 0 && timestamp >= startBufferTime_) ?
-        timestamp - startBufferTime_ : 0;
-    buffer->pts_ = (elapsed > totalPausedTime_) ? (elapsed - totalPausedTime_) : 0;
+    buffer->pts_ = pts;
     MediaAVCodec::AVCodecTrace trace("MetaDataFilter::UpdateBufferConfig");
     MEDIA_LOG_D("UpdateBufferConfig buffer->pts" PUBLIC_LOG_D64, buffer->pts_);
 }

@@ -18,6 +18,7 @@
 
 #include <string>
 #include <memory>
+#include <atomic>
 #include "audio_capturer.h"
 #include "common/status.h"
 #include "meta/meta.h"
@@ -83,8 +84,8 @@ private:
     int32_t appPid_ {0};
     int64_t appFullTokenId_ {0};
     size_t bufferSize_ {0};
-    int32_t maxAmplitude_ {0};
-    bool isTrackMaxAmplitude {false};
+    std::atomic<int32_t> maxAmplitude_ {0};
+    std::atomic<bool> isTrackMaxAmplitude {false};
     std::string bundleName_;
     uint64_t instanceId_{0};
 };

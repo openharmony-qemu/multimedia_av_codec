@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2024 Huawei Device Co., Ltd.
+ * Copyright (C) 2024-226 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -379,7 +379,7 @@ HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_OnBufferAvailable_001, T
     sptr<SyncFence> mockFence = new SyncFence(-1);
     EXPECT_NE(mockBuffer, nullptr);
     videoCaptureFilter_->isStop_ = true;
-    EXPECT_CALL(*mockConsumerSurface, AcquireBuffer(testing::_, testing::_, testing::_, testing::_))
+        EXPECT_CALL(*mockConsumerSurface, AcquireBuffer(testing::_, testing::_, testing::_, testing::_))
         .WillOnce(DoAll(SetArgReferee<0>(mockBuffer), SetArgReferee<1>(mockFence), Return(OHOS::GSError::GSERROR_OK)));
     EXPECT_CALL(*mockConsumerSurface, ReleaseBuffer(testing::_, testing::_)).Times(1);
 
@@ -403,7 +403,7 @@ HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_OnBufferAvailable_002, T
     EXPECT_CALL(*mockConsumerSurface, AcquireBuffer(testing::_, testing::_, testing::_, testing::_))
         .WillOnce(Return(OHOS::GSError::GSERROR_OK));
     EXPECT_CALL(*mockConsumerSurface, ReleaseBuffer(testing::_, testing::_)).Times(0);
-
+    
     videoCaptureFilter_->OnBufferAvailable();
     EXPECT_EQ(videoCaptureFilter_->isStop_, false);
 }
@@ -425,7 +425,7 @@ HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_OnBufferAvailable_003, T
     EXPECT_CALL(*mockConsumerSurface, AcquireBuffer(testing::_, testing::_, testing::_, testing::_))
         .WillOnce(DoAll(SetArgReferee<0>(mockBuffer), Return(OHOS::GSError::GSERROR_NO_PERMISSION)));
     EXPECT_CALL(*mockConsumerSurface, ReleaseBuffer(testing::_, testing::_)).Times(0);
-
+    
     videoCaptureFilter_->OnBufferAvailable();
     EXPECT_NE(videoCaptureFilter_->inputSurface_, nullptr);
 }
@@ -812,7 +812,7 @@ HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_AcquireInputBuffer_001, 
     int64_t timestamp = 0;
     int32_t bufferSize = 0;
     int32_t isKeyFrame = 0;
-    bool result = videoCaptureFilter_->AcquireInputBuffer(buffer, timestamp, bufferSize, isKeyFrame);
+    bool result = videoCaptureFilter_->AcquireInputBuffer(nullptr, buffer, timestamp, bufferSize, isKeyFrame);
     EXPECT_FALSE(result);
 }
 
@@ -990,7 +990,10 @@ HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_OnBufferAvailable_008, T
 
 /**
  * @tc.name: VideoCaptureFilter_OnBufferAvailable_009
- * @tc.desc: AcquireBuffer returns OK with buffer but fence is null (L353 branch 4)
+ * @tc.desc: AcquireBuffer returns OK with buffer but fence is null. A null fence is a legal
+ *           producer case and must not be treated as a failure: the buffer is still acquired
+ *           and released exactly once (no leak). dataSize is unset here, so the invalid-size
+ *           branch releases the buffer and leaves startBufferTime_ untouched.
  * @tc.type: FUNC
  */
 HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_OnBufferAvailable_009, TestSize.Level1)
@@ -1005,7 +1008,7 @@ HWTEST_F(VideoCaptureFilterUnitTest, VideoCaptureFilter_OnBufferAvailable_009, T
     videoCaptureFilter_->startBufferTime_ = TIME_NONE;
     EXPECT_CALL(*mockConsumerSurface, AcquireBuffer(testing::_, testing::_, testing::_, testing::_))
         .WillOnce(DoAll(SetArgReferee<0>(mockBuffer), Return(OHOS::GSError::GSERROR_OK)));
-    EXPECT_CALL(*mockConsumerSurface, ReleaseBuffer(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*mockConsumerSurface, ReleaseBuffer(testing::_, testing::_)).Times(1);
 
     videoCaptureFilter_->OnBufferAvailable();
     EXPECT_EQ(videoCaptureFilter_->startBufferTime_, TIME_NONE);
