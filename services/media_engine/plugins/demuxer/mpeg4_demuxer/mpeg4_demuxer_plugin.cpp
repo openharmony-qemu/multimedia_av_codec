@@ -2255,7 +2255,6 @@ Status MPEG4DemuxerPlugin::ConvertElstTimescaleToMs()
             track = track->next;
             continue;
         }
-
         trackTimeScale = track->timeScale;
         if (trackTimeScale > 0) {
             int64_t tempEmptyEdit = 0;

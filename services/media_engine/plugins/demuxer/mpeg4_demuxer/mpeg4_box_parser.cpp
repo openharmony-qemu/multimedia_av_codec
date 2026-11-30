@@ -2757,16 +2757,6 @@ Status MPEG4AtomParser::ProcessMetaHandler(MPEG4Atom currentAtom, ParseContext* 
         lastTrack_->codecParms.trackType = TIMEDMETA_TYPE;
         lastTrack_->sampleHelper->trackType_ = TIMEDMETA_TYPE;
     }
-
-    constexpr uint32_t coreMediaMetadataLength = 20;  // size of "Core Media Metadata"
-    if ((titleSize >= static_cast<uint64_t>(offset + timedMetaDataLength) &&
-        strncmp(titleBuffer.data() + offset, "timed_metadata", timedMetaDataLength) == 0) ||
-        (titleSize >= static_cast<uint64_t>(offset + coreMediaMetadataLength) &&
-        strncmp(titleBuffer.data() + offset, "Core Media Metadata", coreMediaMetadataLength) == 0)) {
-        lastTrack_->codecParms.trackType = TIMEDMETA_TYPE;
-        lastTrack_->sampleHelper->trackType_ = TIMEDMETA_TYPE;
-    }
-    
     return Status::OK;
 }
 
