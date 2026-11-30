@@ -16080,6 +16080,35 @@ Status ReadTfdt(const std::vector<uint8_t>& bytes, int64_t dataSize, Plugins::MP
     return ret;
 }
 
+// Runs ReadSaioOffsetEntries over 'payload' (entry count followed by the offsets); 'declaredSize' is
+// the atom.dataSize the box claims, which may exceed what the source really holds.
+Status ReadSaioEntries(const std::vector<uint8_t>& payload, uint64_t declaredSize, uint8_t version, size_t& count)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    Status ret = parser.InitCurrentTrackForTrak();
+    if (ret != Status::OK) {
+        return ret;
+    }
+    parser.dataReader_ = CreateReaderForBytes(payload);
+    // ParseMoof binds the fragment track this way before it reaches the saio reader.
+    parser.currentTrack_ = parser.lastTrack_;
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("saio");
+    atom.dataOffset = 0;
+    atom.dataSize = declaredSize;
+    atom.size = declaredSize + 8;
+    ret = parser.ReadSaioOffsetEntries(0, version, atom);
+    count = parser.lastTrack_->drmInfo.auxiliaryOffsets.size();
+    return ret;
+}
+
+std::vector<uint8_t> SaioPayload(uint32_t entryCount, uint8_t version, size_t entryBytes)
+{
+    std::vector<uint8_t> payload = {static_cast<uint8_t>(entryCount >> 24), static_cast<uint8_t>(entryCount >> 16),
+        static_cast<uint8_t>(entryCount >> 8), static_cast<uint8_t>(entryCount)};
+    payload.resize(4 + entryBytes, 0x11);
+    return payload;
+}
 } // namespace
 
 /**
@@ -16247,5 +16276,31 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DenseIndex_FragmentedTab
     helper = BuildDenseIndexTestHelper(false, true, false);
     ASSERT_NE(helper, nullptr);
     EXPECT_EQ(helper->FinalizeSampleTables(), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SaioOffsetEntriesEntryBudget_001
+ * @tc.desc: Verify saio offsets are bounded by a local entry budget and the payload boundary still holds
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SaioOffsetEntriesEntryBudget_001, TestSize.Level1)
+{
+    size_t count = 99;
+    // A moof is not checked against the data source size, so a declared payload of 4 GiB proves nothing:
+    // the payload check passes and only the entry budget refuses these counts.
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(0x3FFFFFFFU, 0, 0), 0x100000000ULL, 0, count), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(count, 0U);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(0x20000001U, 1, 0), 0x100000008ULL, 1, count),
+        Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(count, 0U);
+    // Counts that do not fit the declared payload are refused before the budget is consulted.
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(0xFFFFFFFFU, 0, 0), 24, 0, count), Status::ERROR_INVALID_DATA);
+    // Exactly payload / offsetSize entries are accepted, one more is rejected by the payload check.
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(2, 0, 8), 12, 0, count), Status::OK);
+    EXPECT_EQ(count, 2U);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(3, 0, 8), 12, 0, count), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(1, 1, 8), 12, 1, count), Status::OK);
+    EXPECT_EQ(count, 1U);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(2, 1, 8), 12, 1, count), Status::ERROR_INVALID_DATA);
 }
 } // namespace OHOS

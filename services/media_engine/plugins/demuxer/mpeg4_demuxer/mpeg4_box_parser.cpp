@@ -6069,6 +6069,10 @@ Status MPEG4AtomParser::ReadSaioOffsetEntries(int64_t dataOffset, uint8_t versio
         static_cast<uint64_t>(entryCount) * offsetSize,
         Status::ERROR_INVALID_DATA, "saio box too small for offsets");
 
+    // Local entry budget: atom.dataSize is only the declared payload and a moof is not checked against
+    // the data source size, so the declared count cannot be trusted for the resize below.
+    FALSE_RETURN_V_MSG_E(static_cast<uint64_t>(entryCount) <= MPEG4_MAX_BOX_DATA_SIZE / sizeof(uint64_t),
+        Status::ERROR_INVALID_DATA, "saio entry count exceeds budget");
     currentTrack_->drmInfo.auxiliaryOffsets.clear();
     currentTrack_->drmInfo.auxiliaryOffsets.resize(entryCount);
     currentTrack_->drmInfo.auxiliaryOffsetsCount = entryCount;
