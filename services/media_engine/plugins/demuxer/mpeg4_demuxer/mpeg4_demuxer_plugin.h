@@ -172,7 +172,10 @@ private:
     bool streamParserInited_ {false};
     std::vector<uint32_t> avTrackIds_ {};
     std::map<int32_t, std::shared_ptr<Sample>> firstFrameMap_ {};
+    // Samples split by a short output buffer. Leaf mutex: the concurrent sync ReadSample tree is the
+    // only runtime reader/writer; the lifecycle clears already hold sharedMutex_ exclusively.
     std::unordered_map<uint32_t, std::shared_ptr<MPEG4Sample>> cacheSamples_ {};
+    std::mutex cacheSamplesMutex_ {};
     std::unordered_map<uint32_t, std::shared_ptr<MPEG4Sample>> pendingWebVttSamples_ {};
     std::unique_ptr<MpegAudioParserStates> mpegAudioParserStates_ {nullptr};
     std::mutex mpegAudioParserMutex_ {};

@@ -4544,9 +4544,16 @@ Status MPEG4DemuxerPlugin::ProcessWebVTTSample(std::shared_ptr<MPEG4Sample> mpeg
 Status MPEG4DemuxerPlugin::ReadSampleData(
     std::shared_ptr<MPEG4Sample>& mpeg4Sample, const SampleReadInfo& sampleInfo)
 {
-    auto it = cacheSamples_.find(sampleInfo.trackId);
-    if (it != cacheSamples_.end()) {
-        mpeg4Sample = it->second;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> cacheLock(cacheSamplesMutex_);
+        auto it = cacheSamples_.find(sampleInfo.trackId);
+        if (it != cacheSamples_.end()) {
+            mpeg4Sample = it->second;
+            cached = true;
+        }
+    }
+    if (cached) {
         return Status::OK;
     }
     auto sample = std::make_shared<Sample>();
@@ -5842,7 +5849,10 @@ Status MPEG4DemuxerPlugin::WriteConvertedSampleToBuffer(uint32_t trackIndex, con
         FALSE_RETURN_V_MSG_E(mpeg4Sample->offset <= INT32_MAX - copySize, Status::ERROR_INVALID_DATA,
             "Invalid offset [" PUBLIC_LOG_D32 "] copySize [" PUBLIC_LOG_D32 "]", mpeg4Sample->offset, copySize);
         mpeg4Sample->offset += copySize;
-        cacheSamples_[trackIndex] = mpeg4Sample;
+        {
+            std::lock_guard<std::mutex> cacheLock(cacheSamplesMutex_);
+            cacheSamples_[trackIndex] = mpeg4Sample;
+        }
         MEDIA_LOG_D("Buffer is not enough, next buffer to copy remain data");
         return Status::ERROR_NOT_ENOUGH_DATA;
     }
@@ -5964,7 +5974,10 @@ Status MPEG4DemuxerPlugin::FinalizeReadSample(const ReadSampleFinalizeContext& c
     if (seekable_ == Seekable::UNSEEKABLE || context.useCache) {
         PopTrackCache(context.trackId);
     } else {
-        cacheSamples_.erase(context.trackId);
+        {
+            std::lock_guard<std::mutex> cacheLock(cacheSamplesMutex_);
+            cacheSamples_.erase(context.trackId);
+        }
         ++context.track->currentSampleIndex;
     }
     if (!context.useCache && seekable_ == Seekable::SEEKABLE) {

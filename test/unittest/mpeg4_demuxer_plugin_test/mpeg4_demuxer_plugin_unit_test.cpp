@@ -15598,4 +15598,340 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetCacheLimit_TakesEffec
     plugin->Reset();
     close(fd);
 }
+
+
+namespace {
+constexpr int32_t GATE_WAIT_SECONDS = 5;
+constexpr size_t SPLIT_HEAD_BYTES = 16;
+
+// Counts how many ReadAt calls are in flight at once across the data sources that share it.
+struct ReadAtFlightCounter {
+    std::atomic<int32_t> inFlight {0};
+    std::atomic<int32_t> maxInFlight {0};
+};
+
+void RecordInFlight(ReadAtFlightCounter& flights, int32_t flying)
+{
+    int32_t observed = flights.maxInFlight.load();
+    while (flying > observed) {
+        int32_t expected = observed;
+        if (flights.maxInFlight.compare_exchange_weak(expected, flying)) {
+            break;
+        }
+        observed = expected;
+    }
+}
+
+// In-memory seekable DataSource for two-thread tests: every ReadAt is counted by the shared flight
+// counter, and a one-shot gate parks one ReadAt so another thread can be lined up against it.
+class GatedReadAtDataSource final : public DataSource {
+public:
+    GatedReadAtDataSource(std::vector<uint8_t> data, std::shared_ptr<ReadAtFlightCounter> flights)
+        : data_(std::move(data)), flights_(std::move(flights))
+    {
+    }
+
+    Status ReadAt(int64_t offset, std::shared_ptr<Buffer>& buffer, size_t expectedLen) override
+    {
+        RecordInFlight(*flights_, flights_->inFlight.fetch_add(1) + 1);
+        MaybeHold();
+        Status ret = Status::END_OF_STREAM;
+        if (offset >= 0 && buffer != nullptr && buffer->GetMemory() != nullptr &&
+            static_cast<uint64_t>(offset) < data_.size()) {
+            size_t copySize = std::min(expectedLen, data_.size() - static_cast<size_t>(offset));
+            ret = buffer->GetMemory()->Write(data_.data() + offset, copySize, 0) > 0 ? Status::OK
+                                                                                      : Status::ERROR_UNKNOWN;
+        }
+        flights_->inFlight.fetch_sub(1);
+        return ret;
+    }
+
+    Status GetSize(uint64_t& size) override
+    {
+        size = data_.size();
+        return Status::OK;
+    }
+
+    Seekable GetSeekable() override
+    {
+        return Seekable::SEEKABLE;
+    }
+
+    int32_t GetStreamID() override
+    {
+        return 0;
+    }
+
+    bool IsDash() override
+    {
+        return false;
+    }
+
+    void Arm()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        held_ = false;
+        released_ = false;
+        armed_ = true;
+    }
+
+    bool WaitHeld()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return condition_.wait_for(lock, std::chrono::seconds(GATE_WAIT_SECONDS), [this] { return held_; });
+    }
+
+    void Release()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+        }
+        condition_.notify_all();
+    }
+
+private:
+    void MaybeHold()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (armed_ && !held_) {
+            held_ = true;
+            armed_ = false;
+            condition_.notify_all();
+            // Bounded so a test that never releases still terminates instead of hanging the runner.
+            condition_.wait_for(lock, std::chrono::seconds(GATE_WAIT_SECONDS * 12), [this] { return released_; });
+        }
+    }
+
+    std::vector<uint8_t> data_;
+    std::shared_ptr<ReadAtFlightCounter> flights_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool armed_ = false;
+    bool held_ = false;
+    bool released_ = false;
+};
+
+std::vector<uint8_t> BufferBytes(const std::shared_ptr<MediaAVBuffer>& buffer)
+{
+    const int32_t size = buffer->memory_->GetSize();
+    const uint8_t* addr = buffer->memory_->GetAddr();
+    return size > 0 && addr != nullptr ? std::vector<uint8_t>(addr, addr + size) : std::vector<uint8_t>();
+}
+
+// Progress of a sequential read: whether the stream ended and the timing of the last sample.
+struct TrackReadState {
+    bool eos = false;
+    int64_t lastPts = INT64_MIN;
+    int64_t lastDuration = 0;
+};
+
+// Reads up to 'maxSamples' samples into 'buffer' and appends the payloads to 'samples'.
+// Returns -1 on an error, otherwise the number of samples read.
+int64_t ReadTrackPayloads(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, uint32_t trackId,
+    const std::shared_ptr<MediaAVBuffer>& buffer, size_t maxSamples, std::vector<std::vector<uint8_t>>& samples,
+    TrackReadState& state)
+{
+    for (size_t index = 0; index < maxSamples; ++index) {
+        if (plugin->ReadSample(trackId, buffer) != Status::OK) {
+            return -1;
+        }
+        if ((buffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)) != 0) {
+            state.eos = true;
+            break;
+        }
+        samples.push_back(BufferBytes(buffer));
+        state.lastPts = buffer->pts_;
+        state.lastDuration = buffer->duration_;
+    }
+    return static_cast<int64_t>(samples.size());
+}
+
+uint32_t FirstAudioTrack(const MediaInfo& mediaInfo, const std::vector<uint32_t>& selectedTrackIds)
+{
+    for (auto trackId : selectedTrackIds) {
+        std::string mime;
+        if (trackId < mediaInfo.tracks.size() &&
+            mediaInfo.tracks[trackId].GetData(Tag::MIME_TYPE, mime) && mime.rfind("audio/", 0) == 0) {
+            return trackId;
+        }
+    }
+    return INVALID_TRACK_ID;
+}
+
+struct CacheSamplesReference {
+    std::vector<std::vector<uint8_t>> video;
+    std::vector<std::vector<uint8_t>> audio;
+};
+
+// Opens the WebVTT test file and initializes a plugin built from this tree, selecting its video and
+// audio tracks. Returns nullptr when the file or the initialization fails.
+std::shared_ptr<MPEG4DemuxerPlugin> InitCacheSamplesPlugin(int& fd, MediaInfo& mediaInfo,
+    std::vector<uint32_t>& selectedTrackIds)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    auto dataSource = CreateFileDataSource(TEST_MP4_PATH_WEBVTT, fd);
+    if (dataSource == nullptr || plugin->SetDataSource(dataSource) != Status::OK ||
+        plugin->GetMediaInfo(mediaInfo) != Status::OK) {
+        return nullptr;
+    }
+    for (uint32_t trackId = 0; trackId < mediaInfo.tracks.size(); ++trackId) {
+        std::string mime;
+        const bool hasMime = mediaInfo.tracks[trackId].GetData(Tag::MIME_TYPE, mime);
+        if (hasMime && (mime.rfind("video/", 0) == 0 || mime.rfind("audio/", 0) == 0) &&
+            plugin->SelectTrack(trackId) == Status::OK) {
+            selectedTrackIds.push_back(trackId);
+        }
+    }
+    return plugin;
+}
+
+// Sequential baseline for the cacheSamples_ tests: the first 'videoSampleCount' video samples and
+// the whole audio track, read one after the other on a fresh plugin.
+void PrepareCacheSamplesBaseline(size_t videoSampleCount, CacheSamplesReference& reference)
+{
+    int fd = -1;
+    MediaInfo mediaInfo;
+    std::vector<uint32_t> selectedTrackIds;
+    auto plugin = InitCacheSamplesPlugin(fd, mediaInfo, selectedTrackIds);
+    if (plugin == nullptr) {
+        ADD_FAILURE() << "Init baseline plugin failed";
+        return;
+    }
+    AVBufferWrapper buffer(0);
+    TrackReadState state;
+    (void)ReadTrackPayloads(plugin, FindFirstVideoTrack(mediaInfo, selectedTrackIds), buffer.mediaAVBuffer,
+        videoSampleCount, reference.video, state);
+    (void)ReadTrackPayloads(plugin, FirstAudioTrack(mediaInfo, selectedTrackIds), buffer.mediaAVBuffer,
+        MAX_WEBVTT_SAMPLE_READ_COUNT, reference.audio, state);
+    plugin->Reset();
+    close(fd);
+}
+
+size_t ParkedCacheSampleCount(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin)
+{
+    std::lock_guard<std::mutex> cacheLock(plugin->cacheSamplesMutex_);
+    return plugin->cacheSamples_.size();
+}
+
+struct SplitVideoResult {
+    size_t splitCount = 0;
+    std::vector<std::vector<uint8_t>> samples;
+};
+
+// Reads video samples through a 16-byte buffer followed by a full-size one, so every sample goes
+// through the split path of cacheSamples_.
+void ReadSplitVideoSamples(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, uint32_t trackId, size_t count,
+    SplitVideoResult& result)
+{
+    AVBufferWrapper head(SPLIT_HEAD_BYTES);
+    AVBufferWrapper tail(0);
+    for (size_t index = 0; index < count; ++index) {
+        if (plugin->ReadSample(trackId, head.mediaAVBuffer) != Status::OK ||
+            plugin->ReadSample(trackId, tail.mediaAVBuffer) != Status::OK) {
+            return;
+        }
+        std::vector<uint8_t> payload = BufferBytes(head.mediaAVBuffer);
+        ++result.splitCount;
+        const std::vector<uint8_t> tailBytes = BufferBytes(tail.mediaAVBuffer);
+        payload.insert(payload.end(), tailBytes.begin(), tailBytes.end());
+        result.samples.push_back(std::move(payload));
+    }
+}
+
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CacheSamples_SplitSampleContinueRead_001
+ * @tc.desc: Verify a sample split by a short output buffer stays cached across reads of another track and
+ *           the next read of the same track delivers exactly the remaining bytes
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CacheSamples_SplitSampleContinueRead_001, TestSize.Level1)
+{
+    CacheSamplesReference reference;
+    PrepareCacheSamplesBaseline(1, reference);
+    ASSERT_EQ(reference.video.size(), 1U);
+    ASSERT_GT(reference.video.front().size(), SPLIT_HEAD_BYTES);
+    ASSERT_FALSE(reference.audio.empty());
+
+    int fd = -1;
+    MediaInfo mediaInfo;
+    std::vector<uint32_t> selectedTrackIds;
+    auto plugin = InitCacheSamplesPlugin(fd, mediaInfo, selectedTrackIds);
+    ASSERT_NE(plugin, nullptr);
+    const uint32_t videoTrackId = FindFirstVideoTrack(mediaInfo, selectedTrackIds);
+    const uint32_t audioTrackId = FirstAudioTrack(mediaInfo, selectedTrackIds);
+    ASSERT_NE(videoTrackId, INVALID_TRACK_ID);
+    ASSERT_NE(audioTrackId, INVALID_TRACK_ID);
+    AVBufferWrapper head(SPLIT_HEAD_BYTES);
+    ASSERT_EQ(plugin->ReadSample(videoTrackId, head.mediaAVBuffer), Status::OK);
+    const std::vector<uint8_t> headBytes = BufferBytes(head.mediaAVBuffer);
+    EXPECT_EQ(headBytes.size(), SPLIT_HEAD_BYTES);
+    EXPECT_NE(head.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::PARTIAL_FRAME), 0U);
+    // The split sample is parked under the leaf mutex until the rest of it is consumed.
+    EXPECT_EQ(ParkedCacheSampleCount(plugin), 1U);
+    // Reading another track to EOS in between must not disturb the parked sample.
+    std::vector<std::vector<uint8_t>> audio;
+    AVBufferWrapper audioBuffer(0);
+    TrackReadState state;
+    ASSERT_EQ(ReadTrackPayloads(plugin, audioTrackId, audioBuffer.mediaAVBuffer, MAX_WEBVTT_SAMPLE_READ_COUNT,
+        audio, state), static_cast<int64_t>(reference.audio.size()));
+    EXPECT_TRUE(state.eos);
+    EXPECT_EQ(ParkedCacheSampleCount(plugin), 1U);
+    AVBufferWrapper tail(0);
+    ASSERT_EQ(plugin->ReadSample(videoTrackId, tail.mediaAVBuffer), Status::OK);
+    const std::vector<uint8_t> tailBytes = BufferBytes(tail.mediaAVBuffer);
+    EXPECT_EQ(tail.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::PARTIAL_FRAME), 0U);
+    EXPECT_TRUE(std::equal(headBytes.begin(), headBytes.end(), reference.video.front().begin()));
+    EXPECT_TRUE(std::equal(tailBytes.begin(), tailBytes.end(), reference.video.front().begin() + headBytes.size()));
+    EXPECT_EQ(headBytes.size() + tailBytes.size(), reference.video.front().size());
+    EXPECT_EQ(ParkedCacheSampleCount(plugin), 0U);
+    // The track then continues with its second sample.
+    std::vector<std::vector<uint8_t>> next;
+    ASSERT_EQ(ReadTrackPayloads(plugin, videoTrackId, tail.mediaAVBuffer, 1, next, state), 1);
+    plugin->Reset();
+    close(fd);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CacheSamples_ConcurrentSplitRead_001
+ * @tc.desc: Verify one track reading split samples while another track reads its own samples yields the
+ *           same payloads as sequential reads
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CacheSamples_ConcurrentSplitRead_001, TestSize.Level1)
+{
+    constexpr size_t videoSampleCount = 120;
+    CacheSamplesReference reference;
+    PrepareCacheSamplesBaseline(videoSampleCount, reference);
+    ASSERT_EQ(reference.video.size(), videoSampleCount);
+    ASSERT_FALSE(reference.audio.empty());
+
+    auto flights = std::make_shared<ReadAtFlightCounter>();
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    MediaInfo mediaInfo;
+    auto source = std::make_shared<GatedReadAtDataSource>(ReadFileBytes(TEST_MP4_PATH_WEBVTT), flights);
+    ASSERT_EQ(plugin->SetDataSource(source), Status::OK);
+    ASSERT_EQ(plugin->GetMediaInfo(mediaInfo), Status::OK);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    const uint32_t videoTrackId = FindFirstVideoTrack(mediaInfo, selectedTrackIds);
+    const uint32_t audioTrackId = FirstAudioTrack(mediaInfo, selectedTrackIds);
+    ASSERT_NE(videoTrackId, INVALID_TRACK_ID);
+    ASSERT_NE(audioTrackId, INVALID_TRACK_ID);
+    // Only EXPECT after the thread is started: it must always be joined.
+    SplitVideoResult video;
+    std::thread videoThread(ReadSplitVideoSamples, plugin, videoTrackId, videoSampleCount, std::ref(video));
+    std::vector<std::vector<uint8_t>> audio;
+    AVBufferWrapper audioBuffer(0);
+    TrackReadState state;
+    const int64_t audioCount = ReadTrackPayloads(plugin, audioTrackId, audioBuffer.mediaAVBuffer,
+        MAX_WEBVTT_SAMPLE_READ_COUNT, audio, state);
+    videoThread.join();
+    EXPECT_EQ(video.splitCount, videoSampleCount);
+    EXPECT_EQ(video.samples, reference.video);
+    EXPECT_EQ(audioCount, static_cast<int64_t>(reference.audio.size()));
+    EXPECT_EQ(audio, reference.audio);
+    plugin->Reset();
+}
 } // namespace OHOS
