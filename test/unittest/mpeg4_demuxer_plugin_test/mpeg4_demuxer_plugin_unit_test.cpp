@@ -16033,7 +16033,20 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_WebVttTailProbe_TailCueD
     close(fd);
 }
 
+// The test body below lives in OHOS::Media, so these reopen that namespace and its children.
+namespace Media {
+namespace Plugins {
+namespace MPEG4 {
+// Free function with external linkage defined in mpeg4_sample_helper.cpp (previous = 0, next = 1).
+int64_t GetClosestSync(int64_t prevTime, int64_t nextTime, int64_t reqTime);
+} // namespace MPEG4
+} // namespace Plugins
+} // namespace Media
+
 namespace {
+constexpr int64_t CLOSEST_SYNC_PREVIOUS = 0;
+constexpr int64_t CLOSEST_SYNC_NEXT = 1;
+
 // tfdt payload: version/flags then the baseMediaDecodeTime (8 bytes for v1, 4 bytes for v0).
 std::vector<uint8_t> BuildTfdtPayload(uint8_t version, const std::vector<uint8_t>& timeBytes)
 {
@@ -16083,5 +16096,84 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TfdtDecodeTime_ReadFailu
     EXPECT_EQ(decodeTime, 0x1000);
     EXPECT_EQ(ReadTfdt(BuildTfdtPayload(0, {0, 1, 0, 0}), 8, helper, decodeTime), Status::OK);
     EXPECT_EQ(decodeTime, 0x10000);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_GetClosestSync_ExtremeDts_001
+ * @tc.desc: Verify the closest-sync choice stays exact when the previous sync sample carries an extreme dts
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_GetClosestSync_ExtremeDts_001, TestSize.Level1)
+{
+    struct ClosestSyncCase {
+        int64_t prevTime;
+        int64_t nextTime;
+        int64_t reqTime;
+        int64_t expected;
+    };
+    // Both callers pass prev <= req <= next, so the distances are the unsigned differences.
+    const std::vector<ClosestSyncCase> cases = {
+        {INT64_MIN, 100, 0, CLOSEST_SYNC_NEXT},
+        {INT64_MIN + 1000, 50000, 1000, CLOSEST_SYNC_NEXT},
+        {INT64_MIN, INT64_MAX, 0, CLOSEST_SYNC_NEXT},
+        {INT64_MIN, INT64_MIN + 1, INT64_MIN, CLOSEST_SYNC_PREVIOUS},
+        {INT64_MAX - 5, INT64_MAX, INT64_MAX - 2, CLOSEST_SYNC_NEXT},
+        {INT64_MAX - 2, INT64_MAX, INT64_MAX - 1, CLOSEST_SYNC_PREVIOUS},
+        {-1, 1, 0, CLOSEST_SYNC_PREVIOUS},
+        {5, 10, 7, CLOSEST_SYNC_PREVIOUS},
+        {5, 10, 8, CLOSEST_SYNC_NEXT},
+    };
+    for (const auto& item : cases) {
+        EXPECT_EQ(Plugins::MPEG4::GetClosestSync(item.prevTime, item.nextTime, item.reqTime), item.expected)
+            << "prev=" << item.prevTime << " next=" << item.nextTime << " req=" << item.reqTime;
+    }
+    // Through the public seek entry: the extreme sample is a sync candidate but not the closest one.
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.allSamplesSync_ = true;
+    auto entry = [](int64_t dts) {
+        Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry sample {};
+        sample.dts = dts;
+        return sample;
+    };
+    helper.sampleIndexEntry_ = {entry(INT64_MIN), entry(INT64_MIN + 1024), entry(50000)};
+    uint32_t sampleIndex = 0;
+    ASSERT_EQ(helper.FindSyncSampleByPts(1000, true, SeekMode::SEEK_CLOSEST_SYNC, sampleIndex), Status::OK);
+    EXPECT_EQ(sampleIndex, 2U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_InsertSampleEntry_DtsGapOverflow_001
+ * @tc.desc: Verify inserting a sample whose dts gap to its predecessor does not fit in int64 keeps the
+ *           predecessor's stored duration instead of comparing a wrapped value
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_InsertSampleEntry_DtsGapOverflow_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    auto entry = [](int64_t pos, int64_t dts) {
+        Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry sample {};
+        sample.pos = pos;
+        sample.dts = dts;
+        sample.SetSize(1);
+        return sample;
+    };
+    constexpr int64_t baseDts = static_cast<int64_t>(1) << 62;
+    helper.sampleIndexEntry_ = {entry(100, baseDts), entry(300, baseDts + 100)};
+    auto inserted = entry(200, -baseDts - 1);
+    // -2^62 - 1 minus 2^62 is below INT64_MIN: the derived gap overflows and must not be compared.
+    ASSERT_TRUE(helper.InsertSampleEntry(std::move(inserted), 50, true));
+    ASSERT_EQ(helper.sampleIndexEntry_.size(), 3U);
+    int64_t duration = 0;
+    EXPECT_EQ(helper.GetSampleDurationTicks(0, duration), Status::OK);
+    EXPECT_EQ(duration, 100);
+    EXPECT_EQ(helper.GetSampleDurationTicks(1, duration), Status::OK);
+    EXPECT_EQ(duration, 50);
+    // Control: a gap that fits is compared as before; equal to the derived duration, nothing is stored for it.
+    Plugins::MPEG4::MPEG4SampleHelper control;
+    control.sampleIndexEntry_ = {entry(100, 0), entry(300, 100)};
+    ASSERT_TRUE(control.InsertSampleEntry(entry(200, 100), 50, true));
+    ASSERT_EQ(control.durationOverrides_.size(), 1U);
+    EXPECT_EQ(control.durationOverrides_[0].sampleIndex, 1U);
 }
 } // namespace OHOS

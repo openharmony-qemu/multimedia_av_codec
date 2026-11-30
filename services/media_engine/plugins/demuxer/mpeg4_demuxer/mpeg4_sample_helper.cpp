@@ -208,8 +208,10 @@ Status ConvertTimeScaleRoundNearest(int64_t multiplicand, int64_t multiplier, in
     
 int64_t GetClosestSync(int64_t prevTime, int64_t nextTime, int64_t reqTime)
 {
-    int64_t prevDiff = std::abs(reqTime - prevTime);
-    int64_t nextDiff = std::abs(nextTime - reqTime);
+    // Both callers pass prev <= req <= next, so the unsigned differences are the exact distances; the
+    // signed difference overflows as soon as the previous sync sample carries an extreme (fragment) dts.
+    uint64_t prevDiff = static_cast<uint64_t>(reqTime) - static_cast<uint64_t>(prevTime);
+    uint64_t nextDiff = static_cast<uint64_t>(nextTime) - static_cast<uint64_t>(reqTime);
     
     return (prevDiff <= nextDiff) ? PREVIOUS_FRAME : NEXT_FRAME;
 }
@@ -1498,8 +1500,10 @@ bool MPEG4SampleHelper::InsertSampleEntry(SampleIndexEntry&& sample, uint32_t du
         if (durationIt != durationOverrides_.end() && durationIt->sampleIndex == sampleIndex - 1) {
             durationOverrides_.erase(durationIt);
         }
-        int64_t derived = sampleIndexEntry_[sampleIndex].dts - sampleIndexEntry_[sampleIndex - 1].dts;
-        if (derived != previousDuration) {
+        int64_t derived = 0;
+        const bool derivedOverflow = __builtin_sub_overflow(sampleIndexEntry_[sampleIndex].dts,
+            sampleIndexEntry_[sampleIndex - 1].dts, &derived);
+        if (derivedOverflow || derived != previousDuration) {
             FALSE_RETURN_V_NOLOG(AddDurationOverride(sampleIndex - 1, previousDuration) == Status::OK, false);
         }
     }
