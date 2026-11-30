@@ -468,13 +468,13 @@ private:
     std::map<int32_t, std::vector<int32_t>> referenceIdsMap_ {};
     
     void ResetParametersOfPTSAndIndexConversion();
-    uint32_t GetSampleCount(uint32_t trackIndex);
+    Status GetSampleCount(uint32_t trackIndex, uint32_t& sampleCount);
     Status GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode mode, uint32_t trackIndex,
-        int64_t absolutePTS, uint32_t sampleIndex);
+        int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
     Status ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
-        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex);
+        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
     Status ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
-        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex);
+        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
     void ProcessConversionByMode(IndexAndPTSConversionMode mode, int64_t pts, int64_t absolutePTS,
         uint32_t sampleIndex);
     Status UpdatePTSBySttsAndCtts(int64_t& pts, int64_t dts, int32_t timeScale,

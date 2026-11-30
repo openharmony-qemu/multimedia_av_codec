@@ -89,7 +89,7 @@ public:
     void SetTimeOffset(int64_t timeOffset);
     void CalculateDtsShift();
 
-    uint32_t CalculateSampleCount();
+    Status CalculateSampleCount(uint32_t& sampleCount);
     // FFmpeg mov.c sanity_checks：sample table 结构不一致（broken header）判定。
     bool IsBrokenSampleTable() const;
     uint32_t GetSttsEntryCount();

@@ -11151,7 +11151,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_PtsIndexConversionConcur
     ASSERT_NE(plugin, nullptr);
     plugin->firstTrack_ = BuildWideCttsOffsetTrack();
     ASSERT_NE(plugin->firstTrack_, nullptr);
-    const uint32_t sampleCount = plugin->GetSampleCount(0);
+    uint32_t sampleCount = 0;
+    ASSERT_EQ(plugin->GetSampleCount(0, sampleCount), Status::OK);
     ASSERT_GT(sampleCount, 0U);
 
     constexpr int32_t threadCount = 3;
@@ -11178,9 +11179,11 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CttsOffsetNormalization_
     ASSERT_NE(plugin, nullptr);
     plugin->firstTrack_ = BuildWideCttsOffsetTrack();
     ASSERT_NE(plugin->firstTrack_, nullptr);
+    uint32_t sampleCount = 0;
+    ASSERT_EQ(plugin->GetSampleCount(0, sampleCount), Status::OK);
 
     EXPECT_EQ(plugin->GetPresentationTimeUsByMpeg4BoxParser(
-        MPEG4DemuxerPlugin::GET_FIRST_SAMPLE_PTS, 0, 0, 0), Status::OK);
+        MPEG4DemuxerPlugin::GET_FIRST_SAMPLE_PTS, 0, 0, 0, sampleCount), Status::OK);
     // Before the widening fix, INT32_MAX - (-1) wrapped to INT32_MIN and the minimum PTS became negative.
     EXPECT_EQ(plugin->absolutePTSOfIndexZero_, WIDE_CTTS_EXPECTED_MIN_PTS_US);
 }
@@ -16047,6 +16050,47 @@ namespace {
 constexpr int64_t CLOSEST_SYNC_PREVIOUS = 0;
 constexpr int64_t CLOSEST_SYNC_NEXT = 1;
 
+// Sample track used by the file-level stts cases: one 1024-byte sample in one chunk.
+constexpr uint32_t SAMPLE_TRACK_TIME_SCALE = 12800;
+constexpr uint32_t SAMPLE_TRACK_WIDTH = 640;
+constexpr uint32_t SAMPLE_TRACK_HEIGHT = 360;
+constexpr uint32_t SAMPLE_TRACK_SAMPLE_BYTES = 1024;
+
+// moov{mvhd, trak{mdia{mdhd, hdlr(vide), minf{stbl{stsd(avc1), stts, stsc, stsz, stco}}}}[, mvex]}
+std::vector<uint8_t> BuildMp4WithSampleTrack(const std::vector<std::pair<uint32_t, uint32_t>>& sttsEntries,
+    bool withMvex)
+{
+    auto wrap = [](uint32_t type, std::vector<uint8_t> payload) {
+        std::vector<uint8_t> atom = BuildAtomHeader(payload.size(), type, false);
+        atom.insert(atom.end(), payload.begin(), payload.end());
+        return atom;
+    };
+    auto append = [](std::vector<uint8_t>& target, const std::vector<uint8_t>& atom) {
+        target.insert(target.end(), atom.begin(), atom.end());
+    };
+    auto fourcc = [](const auto& type) { return static_cast<uint32_t>(Plugins::MPEG4::FourccType(type)); };
+    std::vector<uint8_t> stblPayload = BuildStsdWithAvc1(SAMPLE_TRACK_WIDTH, SAMPLE_TRACK_HEIGHT);
+    append(stblPayload, wrap(fourcc("stts"), BuildSttsData(sttsEntries)));
+    append(stblPayload, wrap(fourcc("stsc"), BuildStscData({{1U, 1U, 1U}})));
+    append(stblPayload, wrap(fourcc("stsz"), BuildStszData(0, 1, {SAMPLE_TRACK_SAMPLE_BYTES})));
+    std::vector<uint8_t> stcoPayload;
+    AppendU32(stcoPayload, 0); // version/flags
+    AppendU32(stcoPayload, 1); // entry count
+    AppendU32(stcoPayload, 0); // chunk offset
+    append(stblPayload, wrap(fourcc("stco"), stcoPayload));
+    std::vector<uint8_t> mdiaPayload = BuildMinimalMdhdAtom(SAMPLE_TRACK_TIME_SCALE);
+    append(mdiaPayload, BuildMinimalHdlrAtom(fourcc("vide")));
+    append(mdiaPayload, wrap(fourcc("minf"), stblPayload));
+    std::vector<uint8_t> moovPayload = BuildMinimalMvhdAtom();
+    append(moovPayload, wrap(fourcc("trak"), wrap(fourcc("mdia"), mdiaPayload)));
+    if (withMvex) {
+        append(moovPayload, wrap(fourcc("mvex"), {0, 0, 0, 0}));
+    }
+    std::vector<uint8_t> file = BuildFtypAtom();
+    append(file, wrap(fourcc("moov"), moovPayload));
+    return file;
+}
+
 std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper> BuildDenseIndexTestHelper(bool withChunkOffsets,
     bool withStsc, bool fragmented)
 {
@@ -16078,6 +16122,19 @@ Status ReadTfdt(const std::vector<uint8_t>& bytes, int64_t dataSize, Plugins::MP
     Status ret = helper.SetTrackFragmentDecodeTimeParams(0, dataSize);
     decodeTime = helper.tfdtDts_;
     return ret;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> BuildConversionTestTrack(bool withCtts)
+{
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    track->trackIndex = 0;
+    track->timeScale = 1000;
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    // A single stts entry whose count overflows the sample total (the folded result used to be 0).
+    track->sampleHelper->sttsEntry_ = {{0xFFFFFFFFU, 0}};
+    track->sampleHelper->cttsEntry_ = withCtts ? std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> {{1, 0}}
+                                               : std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> {};
+    return track;
 }
 
 // Runs ReadSaioOffsetEntries over 'payload' (entry count followed by the offsets); 'declaredSize' is
@@ -16302,5 +16359,93 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SaioOffsetEntriesEntryBu
     EXPECT_EQ(ReadSaioEntries(SaioPayload(1, 1, 8), 12, 1, count), Status::OK);
     EXPECT_EQ(count, 1U);
     EXPECT_EQ(ReadSaioEntries(SaioPayload(2, 1, 8), 12, 1, count), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetDataSource_SttsCountOverflowRejected_001
+ * @tc.desc: Verify a regular track whose stts count overflows the sample total is refused while the header
+ *           is parsed, and the same track with an honest count is accepted
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetDataSource_SttsCountOverflowRejected_001, TestSize.Level1)
+{
+    AtomParserTestContext overflow(BuildMp4WithSampleTrack({{0xFFFFFFFFU, 1024U}}, false));
+    EXPECT_NE(overflow.parser.MPEG4ParseHeader(overflow.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    AtomParserTestContext honest(BuildMp4WithSampleTrack({{1U, 1024U}}, false));
+    EXPECT_EQ(honest.parser.MPEG4ParseHeader(honest.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetDataSource_FragmentedMoovRejected_001
+ * @tc.desc: Verify a moov carrying mvex is still refused as a fragmented container, which keeps the fragment
+ *           only sample paths out of reach for file input
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetDataSource_FragmentedMoovRejected_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    auto dataSource = CreateDataSourceForBytes(BuildMp4WithSampleTrack({{1U, 1024U}}, true));
+    EXPECT_EQ(plugin->SetDataSource(dataSource), Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_RelativePts_SttsCountOverflowRejected_001
+ * @tc.desc: Verify the PTS/index conversions refuse an stts table whose sample count overflows and one
+ *           with no samples, instead of treating either as a valid count
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_RelativePts_SttsCountOverflowRejected_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    // With a ctts table the conversion stops after one sample, so the call returns quickly either way.
+    plugin->firstTrack_ = BuildConversionTestTrack(true);
+    ASSERT_NE(plugin->firstTrack_, nullptr);
+    uint32_t index = UINT32_MAX;
+    EXPECT_EQ(plugin->GetIndexByRelativePresentationTimeUs(0, 0, index), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(index, UINT32_MAX);
+    EXPECT_EQ(plugin->absolutePTSOfIndexZero_, INT64_MAX);
+    uint64_t relativePts = 42;
+    EXPECT_EQ(plugin->GetRelativePresentationTimeUsByIndex(0, 0, relativePts), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(relativePts, 42U);
+    // An empty table is refused as well: there is nothing to convert.
+    plugin->firstTrack_ = BuildConversionTestTrack(true);
+    plugin->firstTrack_->sampleHelper->sttsEntry_.clear();
+    EXPECT_EQ(plugin->GetIndexByRelativePresentationTimeUs(0, 0, index), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(plugin->GetRelativePresentationTimeUsByIndex(0, 0, relativePts), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(relativePts, 42U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SttsConversion_IterationBudget_001
+ * @tc.desc: Verify both stts conversion loops are bounded by the validated sample count passed to them
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SttsConversion_IterationBudget_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    plugin->firstTrack_ = BuildConversionTestTrack(false);
+    ASSERT_NE(plugin->firstTrack_, nullptr);
+    plugin->firstTrack_->sampleHelper->sttsEntry_ = {{4, 0}};
+    // Four samples are four visits: the count itself is accepted, one less stops the last sample.
+    EXPECT_EQ(plugin->ConvertPTSAndIndexOnlyByStts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 4), Status::OK);
+    plugin->ResetParametersOfPTSAndIndexConversion();
+    EXPECT_EQ(plugin->ConvertPTSAndIndexOnlyByStts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 3),
+        Status::ERROR_INVALID_DATA);
+    // Same table with a ctts entry covering the samples: the combined loop takes the same budget.
+    plugin->firstTrack_->sampleHelper->cttsEntry_ = {{4, 0}};
+    plugin->ResetParametersOfPTSAndIndexConversion();
+    EXPECT_EQ(plugin->ConvertPTSAndIndexBySttsAndCtts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 4), Status::OK);
+    plugin->ResetParametersOfPTSAndIndexConversion();
+    EXPECT_EQ(plugin->ConvertPTSAndIndexBySttsAndCtts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 3),
+        Status::ERROR_INVALID_DATA);
 }
 } // namespace OHOS

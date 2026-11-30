@@ -2219,20 +2219,21 @@ Status MPEG4SampleHelper::ApplyEditList()
     return Status::OK;
 }
 
-uint32_t MPEG4SampleHelper::CalculateSampleCount()
+Status MPEG4SampleHelper::CalculateSampleCount(uint32_t& sampleCount)
 {
     constexpr uint32_t maxTotalSampleCount =
         std::numeric_limits<uint32_t>::max() / sizeof(SampleIndexEntry);
-    uint32_t sampleCount = 0;
+    sampleCount = 0;
     for (const auto& entry : sttsEntry_) {
         uint32_t temp = 0;
+        // Report the overflow: a folded 0 would pass every "count <= limit" check of the callers.
         FALSE_RETURN_V_MSG_E(entry.count > 0 && entry.count <= maxTotalSampleCount &&
             !__builtin_add_overflow(sampleCount, entry.count, &temp) && temp <= maxTotalSampleCount,
-            0, "sampleCount overflow");
+            Status::ERROR_INVALID_DATA, "sampleCount overflow");
         sampleCount = temp;
     }
     MEDIA_LOG_I("sampleCount is " PUBLIC_LOG_U32, sampleCount);
-    return sampleCount;
+    return Status::OK;
 }
 
 bool MPEG4SampleHelper::IsBrokenSampleTable() const
