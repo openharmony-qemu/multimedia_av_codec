@@ -16032,4 +16032,56 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_WebVttTailProbe_TailCueD
     plugin->Reset();
     close(fd);
 }
+
+namespace {
+// tfdt payload: version/flags then the baseMediaDecodeTime (8 bytes for v1, 4 bytes for v0).
+std::vector<uint8_t> BuildTfdtPayload(uint8_t version, const std::vector<uint8_t>& timeBytes)
+{
+    std::vector<uint8_t> payload = {version, 0, 0, 0};
+    payload.insert(payload.end(), timeBytes.begin(), timeBytes.end());
+    return payload;
+}
+
+// Calls SetTrackFragmentDecodeTimeParams over the given bytes; returns its status and the member value.
+Status ReadTfdt(const std::vector<uint8_t>& bytes, int64_t dataSize, Plugins::MPEG4::MPEG4SampleHelper& helper,
+    int64_t& decodeTime)
+{
+    helper.dataReader_ = CreateReaderForBytes(bytes);
+    Status ret = helper.SetTrackFragmentDecodeTimeParams(0, dataSize);
+    decodeTime = helper.tfdtDts_;
+    return ret;
+}
+
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TfdtDecodeTime_ReadFailureKeepsValue_001
+ * @tc.desc: Verify a tfdt whose payload cannot be read reports the failure and leaves tfdtDts_ untouched
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TfdtDecodeTime_ReadFailureKeepsValue_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    int64_t decodeTime = 123;
+    // v1: the payload is cut after four of its eight bytes, so the read fails with a partial prefix.
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(1, {0, 0, 0, 0}), 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, -1);
+    // v0: nothing behind the header.
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(0, {}), 8, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, -1);
+    // The header itself is missing.
+    EXPECT_NE(ReadTfdt({}, 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, -1);
+
+    // A good v1 tfdt is published, a later failed one keeps it, and the next good one replaces it.
+    EXPECT_EQ(ReadTfdt(BuildTfdtPayload(1, {0, 0, 0, 0, 0, 0, 0x10, 0}), 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x1000);
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(1, {0, 0, 0, 0}), 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x1000);
+    // A failed v0 read keeps the published value as well, then a good v0 tfdt replaces it.
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(0, {}), 8, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x1000);
+    EXPECT_EQ(ReadTfdt(BuildTfdtPayload(0, {0, 1, 0, 0}), 8, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x10000);
+}
 } // namespace OHOS

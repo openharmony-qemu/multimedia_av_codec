@@ -1234,16 +1234,14 @@ Status MPEG4SampleHelper::SetTrackFragmentDecodeTimeParams(int64_t dataOffset, i
     FALSE_RETURN_V_NOLOG((!version || dataSize - sizeof(header) >= sizeof(uint64_t)) &&
         (version || dataSize - sizeof(header) >= sizeof(uint32_t)), Status::ERROR_INVALID_DATA);
 
-    if (version) {
-        uint8_t data[8];
-        ret = dataReader_->ReadUintData(currentOffset, data, sizeof(data));
-        tfdtDts_ = static_cast<int64_t>(GetU64Value(data, sizeof(data)));
-    } else {
-        uint8_t data[4];
-        ret = dataReader_->ReadUintData(currentOffset, data, sizeof(data));
-        tfdtDts_ = GetU32Value(data, sizeof(data));
-    }
-    return ret;
+    // Publish the decode time only after the payload was really read: a failed read leaves part of
+    // the buffer unwritten, and the value outlives this call.
+    const size_t payloadSize = version ? sizeof(uint64_t) : sizeof(uint32_t);
+    uint8_t data[sizeof(uint64_t)] = {0};
+    ret = dataReader_->ReadUintData(currentOffset, data, payloadSize);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tfdt failed");
+    tfdtDts_ = version ? static_cast<int64_t>(GetU64Value(data, sizeof(data))) : GetU32Value(data, sizeof(data));
+    return Status::OK;
 }
 // LCOV_EXCL_STOP
 
