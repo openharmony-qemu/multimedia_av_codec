@@ -2258,7 +2258,7 @@ Status MPEG4DemuxerPlugin::ConvertElstTimescaleToMs()
 
         if (track->isSitTrack && track->elstInitEmptyEdit > 0 && fileTimeScale > 0) {
             int64_t coverTimeMs = track->elstInitEmptyEdit * 1000 / fileTimeScale;
-            userformat_->SetData(Tag::MEDIA_SIT_TRACK_COVER_TIME>(), static_cast<int32_t>(coverTimeMs));
+            userformat_->SetData(Tag::MEDIA_SIT_TRACK_COVER_TIME>(static_cast<int32_t>(coverTimeMs)));
             MEDIA_LOG_I("SIT cover time: " PUBLIC_LOG_D64 " us", coverTimeMs);
         }
 

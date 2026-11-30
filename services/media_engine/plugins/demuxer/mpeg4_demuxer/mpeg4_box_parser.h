@@ -105,7 +105,6 @@ public:
         int64_t sidxDuration = 0; // sidx box的dts
         int64_t sidxReferencedSize = 0; // sum of referenced_size from sidx entries
         int64_t elstInitEmptyEdit = 0;
-        bool isSitTrack = false;
         int64_t elstShiftStartTime = 0;
         std::vector<MPEG4SampleHelper::EditListEntry> editListEntries;
         uint32_t tkhdWidth = 0;

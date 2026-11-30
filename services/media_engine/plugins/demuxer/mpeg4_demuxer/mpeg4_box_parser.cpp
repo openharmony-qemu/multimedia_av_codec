@@ -3049,14 +3049,8 @@ Status MPEG4AtomParser::ParseMebx(MPEG4Atom currentAtom, int32_t depth, ParseCon
         }
         readSize += atomSize;
     }
-    // if (!timedMetadataKey.empty()) {
-    //     mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::TIMED_METADATA_KEY>(timedMetadataKey);
-    // }
     if (!timedMetadataKey.empty()) {
         mediaInfo_.tracks[lastTrack_->trackIndex].Set<Tag::TIMED_METADATA_KEY>(timedMetadataKey);
-        if (timedMetadataKey == "com.apple.quicktime.still-image-time") {
-            lastTrack_->isSitTrack = true;
-        }
     }
     ctx->offset += static_cast<int64_t>(currentAtom.size);
     MEDIA_LOG_D("Mebx parsing completed. Key: " PUBLIC_LOG_S, timedMetadataKey.c_str());
