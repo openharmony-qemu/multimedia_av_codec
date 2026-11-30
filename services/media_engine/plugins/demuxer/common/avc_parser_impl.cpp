@@ -123,7 +123,7 @@ bool SkipH264ScalingList(RbspContext& reader, uint32_t sizeOfScalingList)
     for (uint32_t j = 0; j < sizeOfScalingList; ++j) {
         if (nextScale != 0) {
             int32_t deltaScale = 0;
-            FALSE_RETURN_V(reader.RbspReadSE(deltaScale), false);
+            FALSE_RETURN_V_NOLOG(reader.RbspReadSE(deltaScale), false);
             const int64_t scaleSum = static_cast<int64_t>(lastScale) + deltaScale + H264_SCALING_LIST_MOD;
             // % 的符号与被除数一致：deltaScale 由 RbspReadSE 读出可为负，scaleSum 可能为负，
             // 需取非负余数（与 FFmpeg 的 (x + 256) & 255 等价），避免 nextScale 为负值破坏后续解析。
@@ -171,16 +171,16 @@ bool IsH264HighProfile(uint32_t profileIdc)
 bool ReadH264HighProfileSyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 {
     uint32_t chromaFormatIdc = 0;
-    FALSE_RETURN_V(reader.RbspReadUE(chromaFormatIdc), false); // chroma_format_idc
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(chromaFormatIdc), false); // chroma_format_idc
     if (chromaFormatIdc == H264_CHROMA_FORMAT_444) {
-        FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // residual_color_transform_flag
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // residual_color_transform_flag
     }
     info.chromaFormatIdc = chromaFormatIdc;
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // bit_depth_luma
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // bit_depth_chroma
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // transform_bypass
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // bit_depth_luma
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // bit_depth_chroma
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // transform_bypass
     uint32_t seqScalingMatrixPresent = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(seqScalingMatrixPresent), false); // present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(seqScalingMatrixPresent), false); // present_flag
     if (!seqScalingMatrixPresent) {
         return true;
     }
@@ -188,7 +188,7 @@ bool ReadH264HighProfileSyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& 
         H264_DEFAULT_SCALING_LIST_COUNT : H264_SEPARATE_COLOUR_SCALING_LIST_COUNT;
     for (uint32_t i = 0; i < scalingListCount; ++i) {
         uint32_t scalingListPresent = 0;
-        FALSE_RETURN_V(reader.RbspReadBit(scalingListPresent), false);
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(scalingListPresent), false);
         uint32_t scalingListSize = i < H264_SCALING_LIST_4X4_COUNT ?
             H264_SCALING_LIST_4X4_SIZE : H264_SCALING_LIST_8X8_SIZE;
         if (scalingListPresent && !SkipH264ScalingList(reader, scalingListSize)) {
@@ -200,23 +200,23 @@ bool ReadH264HighProfileSyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& 
 
 bool SkipH264PictureOrderSyntax(RbspContext& reader, uint32_t& tmp)
 {
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // log2_max_frame_num_minus4
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // log2_max_frame_num_minus4
     uint32_t picOrderCntType = 0;
-    FALSE_RETURN_V(reader.RbspReadUE(picOrderCntType), false); // poc_type
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(picOrderCntType), false); // poc_type
     if (picOrderCntType == 0) {
         return reader.RbspReadUE(tmp); // t
     }
     if (picOrderCntType != 1) {
         return true;
     }
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // delta_pic_order_always_zero_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // delta_pic_order_always_zero_flag
     int32_t signedTmp = 0;
-    FALSE_RETURN_V(reader.RbspReadSE(signedTmp), false); // offset_for_non_ref_pic
-    FALSE_RETURN_V(reader.RbspReadSE(signedTmp), false); // offset_for_top_to_bottom_field
+    FALSE_RETURN_V_NOLOG(reader.RbspReadSE(signedTmp), false); // offset_for_non_ref_pic
+    FALSE_RETURN_V_NOLOG(reader.RbspReadSE(signedTmp), false); // offset_for_top_to_bottom_field
     uint32_t cycleCount = 0;
-    FALSE_RETURN_V(reader.RbspReadUE(cycleCount), false); // poc_cycle_length
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(cycleCount), false); // poc_cycle_length
     for (uint32_t i = 0; i < cycleCount; ++i) {
-        FALSE_RETURN_V(reader.RbspReadSE(signedTmp), false); // offset_for_ref_frame
+        FALSE_RETURN_V_NOLOG(reader.RbspReadSE(signedTmp), false); // offset_for_ref_frame
     }
     return true;
 }
@@ -224,15 +224,15 @@ bool SkipH264PictureOrderSyntax(RbspContext& reader, uint32_t& tmp)
 bool ReadH264VuiBeforeRestriction(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 {
     uint32_t flag = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // aspect_ratio_info_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // aspect_ratio_info_present_flag
     if (flag) {
         uint32_t aspectRatioIdc = 0;
-        FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, aspectRatioIdc), false); // aspect_ratio_idc
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, aspectRatioIdc), false); // aspect_ratio_idc
         if (aspectRatioIdc == H264_EXTENDED_SAR) {
             uint32_t sarWidth = 0;
             uint32_t sarHeight = 0;
-            FALSE_RETURN_V(reader.RbspReadBits(H264_SHORT_BITS, sarWidth), false); // sar.num
-            FALSE_RETURN_V(reader.RbspReadBits(H264_SHORT_BITS, sarHeight), false); // sar.den
+            FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_SHORT_BITS, sarWidth), false); // sar.num
+            FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_SHORT_BITS, sarHeight), false); // sar.den
             if (sarWidth > 0 && sarHeight > 0) {
                 info.sar = static_cast<double>(sarWidth) / static_cast<double>(sarHeight);
             }
@@ -242,26 +242,26 @@ bool ReadH264VuiBeforeRestriction(RbspContext& reader, uint32_t& tmp, H264SpsInf
             info.sar = static_cast<double>(entry.width) / static_cast<double>(entry.height);
         }
     }
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // overscan_info_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // overscan_info_present_flag
     if (flag) {
-        FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // overscan_appropriate_flag
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // overscan_appropriate_flag
     }
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // video_signal_type_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // video_signal_type_present_flag
     if (flag) {
-        FALSE_RETURN_V(reader.RbspReadBits(H264_CHROMA_FORMAT_444, tmp), false); // video_format
-        FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // video_full_range_flag
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_CHROMA_FORMAT_444, tmp), false); // video_format
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // video_full_range_flag
         uint32_t colourDescriptionPresent = 0;
-        FALSE_RETURN_V(reader.RbspReadBit(colourDescriptionPresent), false); // colour_description_present_flag
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(colourDescriptionPresent), false); // colour_description_present_flag
         if (colourDescriptionPresent) {
-            FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // colour_primaries
-            FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // transfer_characteristics
-            FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // matrix_coeffs
+            FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // colour_primaries
+            FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // transfer_characteristics
+            FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // matrix_coeffs
         }
     }
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // chroma_loc_info_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // chroma_loc_info_present_flag
     if (flag) {
-        FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // chroma_sample_loc_type_top_field
-        FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // chroma_sample_loc_type_bottom_field
+        FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // chroma_sample_loc_type_top_field
+        FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // chroma_sample_loc_type_bottom_field
     }
     return true;
 }
@@ -269,17 +269,17 @@ bool ReadH264VuiBeforeRestriction(RbspContext& reader, uint32_t& tmp, H264SpsInf
 bool ReadH264SpsFrameRate(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 {
     uint32_t flag = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // timing_info_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // timing_info_present_flag
     if (!flag) {
         return true;
     }
     uint32_t numUnitsInTick = 0;
     uint32_t timeScale = 0;
-    FALSE_RETURN_V(reader.RbspReadBits(H264_WORD_BITS, numUnitsInTick), false); // num_units_in_tick
-    FALSE_RETURN_V(reader.RbspReadBits(H264_WORD_BITS, timeScale), false); // time_scale
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_WORD_BITS, numUnitsInTick), false); // num_units_in_tick
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_WORD_BITS, timeScale), false); // time_scale
     // FFmpeg h264_parser derives the codec framerate whenever timing_info_present_flag is set and
     // never consults fixed_frame_rate_flag, so its value is intentionally not used here.
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // fixed_frame_rate_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // fixed_frame_rate_flag
     if (numUnitsInTick == 0 || timeScale == 0) {
         return true;
     }
@@ -306,27 +306,27 @@ bool ReadH264SpsFrameRate(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 bool ReadH264GeometrySyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 {
     uint32_t picWidthInMbsMinus1 = 0;
-    FALSE_RETURN_V(reader.RbspReadUE(picWidthInMbsMinus1), false); // mb_width
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(picWidthInMbsMinus1), false); // mb_width
     uint32_t picHeightInMapUnitsMinus1 = 0;
-    FALSE_RETURN_V(reader.RbspReadUE(picHeightInMapUnitsMinus1), false); // mb_height
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(picHeightInMapUnitsMinus1), false); // mb_height
     uint32_t frameMbsOnlyFlag = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(frameMbsOnlyFlag), false); // frame_mbs_only_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(frameMbsOnlyFlag), false); // frame_mbs_only_flag
     if (!frameMbsOnlyFlag) {
-        FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // mb_aff
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // mb_aff
     }
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // direct_8x8_inference_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // direct_8x8_inference_flag
 
     uint32_t frameCropLeftOffset = 0;
     uint32_t frameCropRightOffset = 0;
     uint32_t frameCropTopOffset = 0;
     uint32_t frameCropBottomOffset = 0;
     uint32_t frameCroppingFlag = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(frameCroppingFlag), false); // crop
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(frameCroppingFlag), false); // crop
     if (frameCroppingFlag) {
-        FALSE_RETURN_V(reader.RbspReadUE(frameCropLeftOffset), false); // crop_left
-        FALSE_RETURN_V(reader.RbspReadUE(frameCropRightOffset), false); // crop_right
-        FALSE_RETURN_V(reader.RbspReadUE(frameCropTopOffset), false); // crop_top
-        FALSE_RETURN_V(reader.RbspReadUE(frameCropBottomOffset), false); // crop_bottom
+        FALSE_RETURN_V_NOLOG(reader.RbspReadUE(frameCropLeftOffset), false); // crop_left
+        FALSE_RETURN_V_NOLOG(reader.RbspReadUE(frameCropRightOffset), false); // crop_right
+        FALSE_RETURN_V_NOLOG(reader.RbspReadUE(frameCropTopOffset), false); // crop_top
+        FALSE_RETURN_V_NOLOG(reader.RbspReadUE(frameCropBottomOffset), false); // crop_bottom
     }
     info.frameCropLeftOffset = frameCropLeftOffset;
     info.frameCropTopOffset = frameCropTopOffset;
@@ -353,56 +353,56 @@ bool ReadH264GeometrySyntax(RbspContext& reader, uint32_t& tmp, H264SpsInfo& inf
 // before max_dec_frame_buffering etc.
 bool ReadH264ReorderDelayFromVui(RbspContext& reader, uint32_t& tmp, H264SpsInfo& info)
 {
-    FALSE_RETURN_V(ReadH264VuiBeforeRestriction(reader, tmp, info), false);
+    FALSE_RETURN_V_NOLOG(ReadH264VuiBeforeRestriction(reader, tmp, info), false);
     uint32_t flag = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // timing_info_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // timing_info_present_flag
     if (flag) {
-        FALSE_RETURN_V(reader.RbspReadBits(H264_WORD_BITS, tmp), false); // num_units_in_tick
-        FALSE_RETURN_V(reader.RbspReadBits(H264_WORD_BITS, tmp), false); // time_scale
-        FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // fixed_frame_rate_flag
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_WORD_BITS, tmp), false); // num_units_in_tick
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_WORD_BITS, tmp), false); // time_scale
+        FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // fixed_frame_rate_flag
     }
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // nal_hrd_parameters_present_flag
-    if (flag) {
-        return false;
-    }
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // vcl_hrd_parameters_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // nal_hrd_parameters_present_flag
     if (flag) {
         return false;
     }
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // pic_struct_present_flag
-    FALSE_RETURN_V(reader.RbspReadBit(flag), false); // bitstream_restriction_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // vcl_hrd_parameters_present_flag
+    if (flag) {
+        return false;
+    }
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // pic_struct_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(flag), false); // bitstream_restriction_flag
     if (!flag) {
         return false;
     }
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // motion_vectors_over_pic_boundaries_flag
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // max_bytes_per_pic_denom
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // max_bits_per_mb_denom
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // log2_max_mv_length_horizontal
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // log2_max_mv_length_vertical
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // motion_vectors_over_pic_boundaries_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // max_bytes_per_pic_denom
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // max_bits_per_mb_denom
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // log2_max_mv_length_horizontal
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // log2_max_mv_length_vertical
     return reader.RbspReadUE(info.reorderDelay); // num_reorder_frames
 }
 
 bool ParseH264SpsInfo(const uint8_t* sps, size_t size, H264SpsInfo& info, bool readFrameRate = false)
 {
-    FALSE_RETURN_V(sps != nullptr && size > AVC_NAL_HEADER_SIZE, false);
+    FALSE_RETURN_V_NOLOG(sps != nullptr && size > AVC_NAL_HEADER_SIZE, false);
     RbspContext reader(sps + AVC_NAL_HEADER_SIZE, static_cast<int32_t>(size - AVC_NAL_HEADER_SIZE), true);
     uint32_t profileIdc = 0;
     uint32_t tmp = 0;
-    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, profileIdc), false); // profile_idc
-    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // constraint + reserved
-    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // level_idc
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // sps_id
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, profileIdc), false); // profile_idc
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // constraint + reserved
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // level_idc
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // sps_id
 
     if (IsH264HighProfile(profileIdc) && !ReadH264HighProfileSyntax(reader, tmp, info)) {
         return false;
     }
 
-    FALSE_RETURN_V(SkipH264PictureOrderSyntax(reader, tmp), false);
-    FALSE_RETURN_V(reader.RbspReadUE(tmp), false); // ref_frame_count
-    FALSE_RETURN_V(reader.RbspReadBit(tmp), false); // gaps_in_frame_num_allowed_flag
-    FALSE_RETURN_V(ReadH264GeometrySyntax(reader, tmp, info), false);
+    FALSE_RETURN_V_NOLOG(SkipH264PictureOrderSyntax(reader, tmp), false);
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(tmp), false); // ref_frame_count
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(tmp), false); // gaps_in_frame_num_allowed_flag
+    FALSE_RETURN_V_NOLOG(ReadH264GeometrySyntax(reader, tmp, info), false);
     uint32_t vuiParametersPresent = 0;
-    FALSE_RETURN_V(reader.RbspReadBit(vuiParametersPresent), false); // vui_parameters_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(vuiParametersPresent), false); // vui_parameters_present_flag
     if (!vuiParametersPresent) {
         return false;
     }
@@ -449,8 +449,8 @@ AvcParserImpl::~AvcParserImpl()
 
 bool AvcParserImpl::IsAnnexbFrame(const uint8_t *sample, int32_t size)
 {
-    FALSE_RETURN_V(size >= SIZE_CODE_LEN, false);
-    FALSE_RETURN_V(sample != nullptr, false);
+    FALSE_RETURN_V_NOLOG(size >= SIZE_CODE_LEN, false);
+    FALSE_RETURN_V_NOLOG(sample != nullptr, false);
     auto *iter = std::search(sample, sample + SIZE_CODE_LEN, START_CODE, START_CODE + sizeof(START_CODE));
     if (iter == sample || (iter == sample + 1 && sample[0] == 0x00)) {
         return true;
@@ -466,23 +466,6 @@ void AvcParserImpl::WriteStartCode(std::vector<uint8_t> &vec)
     vec.emplace_back(0x01);
 }
 
-void AvcParserImpl::AppendOutOfBandPs(std::vector<uint8_t> &vec, const std::vector<uint8_t> &ps)
-{
-    if (!ps.empty()) {
-        vec.insert(vec.end(), ps.begin(), ps.end());
-    }
-}
-
-void AvcParserImpl::AppendNalUnit(std::vector<uint8_t> &vec, const uint8_t *data, uint32_t size, PsSource ps)
-{
-    if (ps == PS_OUT_OF_BAND) {
-        vec.insert(vec.end(), data, data + size);
-    } else {
-        WriteStartCode(vec);
-        vec.insert(vec.end(), data, data + size);
-    }
-}
-
 void AvcParserImpl::SavePs(std::vector<uint8_t> &dst, const uint8_t *nal, uint32_t nalSize, bool first)
 {
     if (first) {
@@ -496,7 +479,7 @@ bool AvcParserImpl::SavePsVector(
     uint8_t *extraData, int32_t extraDataSize, std::vector<DataAddrInfo> src, AvcNalType nalType)
 {
     for (auto iter : src) {
-        FALSE_RETURN_V_MSG_E(iter.bytesIndex <= static_cast<uint32_t>(extraDataSize) &&
+        FALSE_RETURN_V_MSG_D(iter.bytesIndex <= static_cast<uint32_t>(extraDataSize) &&
             iter.bufferSize <= static_cast<uint32_t>(extraDataSize) - iter.bytesIndex, false, "Error size");
         if (nalType == AvcNalType::AVC_NAL_SPS) {
             WriteStartCode(spsVec_);
@@ -515,7 +498,7 @@ bool AvcParserImpl::ConvertExtraDataToAnnexb(uint8_t *extraData, int32_t extraDa
     ppsVec_.clear();
     annexbExtraDataVec_.clear();
     extradataParsed_ = false;
-    FALSE_RETURN_V_MSG_W(extraData != nullptr && extraDataSize > 0, false, "AVC extradata is empty");
+    FALSE_RETURN_V_MSG_D(extraData != nullptr && extraDataSize > 0, false, "AVC extradata is empty");
     (void)ParseMaxReorderPicFromAvcConfig(extraData, extraDataSize);
     if (IsAnnexbFrame(extraData, extraDataSize)) {
         annexbExtraDataVec_.insert(annexbExtraDataVec_.end(), extraData, extraData + extraDataSize);
@@ -524,7 +507,7 @@ bool AvcParserImpl::ConvertExtraDataToAnnexb(uint8_t *extraData, int32_t extraDa
     std::vector<DataAddrInfo> spsAddrInfoVec;
     std::vector<DataAddrInfo> ppsAddrInfoVec;
     std::shared_ptr<RbspContext> rbspContext = std::make_shared<RbspContext>(extraData, extraDataSize);
-    FALSE_RETURN_V_MSG_E(rbspContext != nullptr, false, "rbspContext is nullptr");
+    FALSE_RETURN_V_MSG_D(rbspContext != nullptr, false, "rbspContext is nullptr");
 
     // configurationVersion, AVCProfileIndication, profile_compatibility, AVCLevelIndication, reserverd
     ParseAvcConfigNalUnits(rbspContext, extraDataSize, spsAddrInfoVec, ppsAddrInfoVec);
@@ -537,7 +520,7 @@ bool AvcParserImpl::ConvertExtraDataToAnnexb(uint8_t *extraData, int32_t extraDa
 
 void AvcParserImpl::ParseAnnexbExtraData(const uint8_t *sample, int32_t size)
 {
-    FALSE_RETURN_MSG(sample != nullptr && size > 0, "Annexb sample is invalid");
+    FALSE_RETURN_MSG_D(sample != nullptr && size > 0, "Annexb sample is invalid");
     size_t sampleSize = static_cast<size_t>(size);
     size_t start = FindAnnexbStartCode(sample, 0u, sampleSize);
     while (start < sampleSize) {
@@ -626,7 +609,7 @@ void AvcParserImpl::SetPsFlag()
 bool AvcParserImpl::ParseMaxReorderPicFromAvcConfig(const uint8_t *extraData, int32_t extraDataSize)
 {
     maxReorderPic_ = 0;
-    FALSE_RETURN_V(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
+    FALSE_RETURN_V_NOLOG(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
     size_t offset = AVC_CONFIG_SPS_OFFSET;
     uint8_t spsCount = extraData[offset++] & AVC_CONFIG_SPS_COUNT_MASK;
     for (uint8_t i = 0; i < spsCount; ++i) {
@@ -656,7 +639,7 @@ bool AvcParserImpl::ParseMaxReorderPicFromAvcConfig(const uint8_t *extraData, in
 bool AvcParserImpl::ParseSpsFrameRateFromAvcConfig(const uint8_t *extraData, int32_t extraDataSize,
     uint32_t &frameRateNum, uint32_t &frameRateDen)
 {
-    FALSE_RETURN_V(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
+    FALSE_RETURN_V_NOLOG(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
     size_t offset = AVC_CONFIG_SPS_OFFSET;
     uint8_t spsCount = extraData[offset++] & AVC_CONFIG_SPS_COUNT_MASK;
     for (uint8_t i = 0; i < spsCount; ++i) {
@@ -682,7 +665,7 @@ bool AvcParserImpl::ParseSpsFrameRateFromAvcConfig(const uint8_t *extraData, int
 bool AvcParserImpl::ParseSpsMaxNumRefFrames(const uint8_t *nal, uint32_t nalSize,
     uint32_t &spsId, uint32_t &maxNumRefFrames)
 {
-    FALSE_RETURN_V(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
+    FALSE_RETURN_V_NOLOG(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
         (nal[0] & AVC_NAL_TYPE_MASK) == AVC_NAL_SPS &&
         nalSize <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), false);
     RbspContext reader(nal + AVC_NAL_HEADER_SIZE,
@@ -690,21 +673,21 @@ bool AvcParserImpl::ParseSpsMaxNumRefFrames(const uint8_t *nal, uint32_t nalSize
     H264SpsInfo info;
     uint32_t profileIdc = 0;
     uint32_t tmp = 0;
-    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, profileIdc), false); // profile_idc
-    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // constraint + reserved
-    FALSE_RETURN_V(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // level_idc
-    FALSE_RETURN_V(reader.RbspReadUE(spsId), false); // seq_parameter_set_id
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, profileIdc), false); // profile_idc
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // constraint + reserved
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBits(H264_BYTE_BITS, tmp), false); // level_idc
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(spsId), false); // seq_parameter_set_id
     if (IsH264HighProfile(profileIdc) && !ReadH264HighProfileSyntax(reader, tmp, info)) {
         return false;
     }
-    FALSE_RETURN_V(SkipH264PictureOrderSyntax(reader, tmp), false);
+    FALSE_RETURN_V_NOLOG(SkipH264PictureOrderSyntax(reader, tmp), false);
     return reader.RbspReadUE(maxNumRefFrames); // max_num_ref_frames
 }
 
 bool AvcParserImpl::ParsePpsNumRefIdxL0(const uint8_t *nal, uint32_t nalSize,
     uint32_t &ppsId, uint32_t &spsId, uint32_t &numRefIdxL0)
 {
-    FALSE_RETURN_V(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
+    FALSE_RETURN_V_NOLOG(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
         (nal[0] & AVC_NAL_TYPE_MASK) == AVC_NAL_PPS &&
         nalSize <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), false);
     RbspContext reader(nal + AVC_NAL_HEADER_SIZE,
@@ -712,17 +695,17 @@ bool AvcParserImpl::ParsePpsNumRefIdxL0(const uint8_t *nal, uint32_t nalSize,
     uint32_t dummy = 0;
     uint32_t sliceGroupsMinus1 = 0;
     uint32_t refCountMinus1 = 0;
-    FALSE_RETURN_V(reader.RbspReadUE(ppsId), false); // pic_parameter_set_id
-    FALSE_RETURN_V(reader.RbspReadUE(spsId), false); // seq_parameter_set_id
-    FALSE_RETURN_V(reader.RbspReadBit(dummy), false); // entropy_coding_mode_flag
-    FALSE_RETURN_V(reader.RbspReadBit(dummy), false); // bottom_field_pic_order_in_frame_present_flag
-    FALSE_RETURN_V(reader.RbspReadUE(sliceGroupsMinus1), false); // num_slice_groups_minus1
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(ppsId), false); // pic_parameter_set_id
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(spsId), false); // seq_parameter_set_id
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(dummy), false); // entropy_coding_mode_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadBit(dummy), false); // bottom_field_pic_order_in_frame_present_flag
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(sliceGroupsMinus1), false); // num_slice_groups_minus1
     if (sliceGroupsMinus1 > 0) {
         // FMO streams: slice group fields must be skipped, ref counts are not directly usable.
         return false;
     }
-    FALSE_RETURN_V(reader.RbspReadUE(refCountMinus1), false); // num_ref_idx_l0_default_active_minus1
-    FALSE_RETURN_V(refCountMinus1 <= H264_MAX_NUM_REF_IDX_L0, false);
+    FALSE_RETURN_V_NOLOG(reader.RbspReadUE(refCountMinus1), false); // num_ref_idx_l0_default_active_minus1
+    FALSE_RETURN_V_NOLOG(refCountMinus1 <= H264_MAX_NUM_REF_IDX_L0, false);
     numRefIdxL0 = refCountMinus1 + 1;
     return true;
 }
@@ -731,7 +714,7 @@ bool AvcParserImpl::ParseSliceHeaderInfo(const uint8_t *nal, uint32_t nalSize,
     uint32_t &firstMbInSlice, uint32_t &sliceType, uint32_t &ppsId)
 {
     const uint8_t nalType = nal != nullptr ? nal[0] & AVC_NAL_TYPE_MASK : 0;
-    FALSE_RETURN_V(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
+    FALSE_RETURN_V_NOLOG(nal != nullptr && nalSize > static_cast<uint32_t>(AVC_NAL_HEADER_SIZE) &&
         (nalType == AVC_NAL_SLICE || nalType == AVC_NAL_IDR_SLICE) &&
         nalSize <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), false);
     RbspContext reader(nal + AVC_NAL_HEADER_SIZE,
@@ -803,7 +786,7 @@ bool AvcParserImpl::ParseAvcConfigRefCounts(const uint8_t *extraData, int32_t ex
     spsRefFrameCounts.clear();
     ppsSpsIds.clear();
     ppsRefCountsL0.clear();
-    FALSE_RETURN_V(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
+    FALSE_RETURN_V_NOLOG(extraData != nullptr && extraDataSize >= AVC_CONFIG_HEADER_SIZE, false);
     size_t offset = AVC_CONFIG_SPS_OFFSET;
     if (!ParseAvcConfigSpsRefCounts(extraData, extraDataSize, offset, spsRefFrameCounts)) {
         return false;
@@ -881,85 +864,14 @@ void AvcParserImpl::FilterPsFromPacket(const uint8_t *packet, int32_t packetSize
     }
 }
 
-void AvcParserImpl::HandleNalPsState(NalUnitInfo nal)
-{
-    if (nal.nalType == AvcNalType::AVC_NAL_SPS) {
-        idrSpsSeen_ = true;
-        newIdr_ = true;
-    } else if (nal.nalType == AvcNalType::AVC_NAL_PPS) {
-        idrPpsSeen_ = true;
-        newIdr_ = true;
-        if (!idrSpsSeen_) {
-            if (!spsVec_.empty()) {
-                AppendOutOfBandPs(annexbFrameVec_, spsVec_);
-                idrSpsSeen_ = true;
-            }
-        }
-    }
-}
-
-void AvcParserImpl::HandleNalIdrDetect(NalUnitInfo nal)
-{
-    if (!newIdr_ && nal.nalType == AvcNalType::AVC_NAL_IDR_SLICE && (nal.size > 1 && (nal.data[1] & 0x80))) {
-        newIdr_ = true;
-    }
-}
-
-void AvcParserImpl::InsertPsBeforeIdr(NalUnitInfo nal)
-{
-    if (nal.nalType == AvcNalType::AVC_NAL_SEI && nal.size > 1 && nal.data[1] == SEI_TYPE_BUFFERING_PERIOD &&
-        !idrSpsSeen_ && !idrPpsSeen_) {
-        if (!spsVec_.empty()) {
-            AppendOutOfBandPs(annexbFrameVec_, spsVec_);
-            idrSpsSeen_ = true;
-        }
-        if (!ppsVec_.empty()) {
-            AppendOutOfBandPs(annexbFrameVec_, ppsVec_);
-            idrPpsSeen_ = true;
-        }
-        return;
-    }
-    if (!newIdr_ || nal.nalType != AvcNalType::AVC_NAL_IDR_SLICE) {
-        return;
-    }
-    if (!idrSpsSeen_ && !idrPpsSeen_) {
-        if (!spsVec_.empty()) {
-            AppendOutOfBandPs(annexbFrameVec_, spsVec_);
-        }
-        if (!ppsVec_.empty()) {
-            AppendOutOfBandPs(annexbFrameVec_, ppsVec_);
-        }
-        newIdr_ = false;
-    } else if (idrSpsSeen_ && !idrPpsSeen_) {
-        if (!ppsVec_.empty()) {
-            AppendOutOfBandPs(annexbFrameVec_, ppsVec_);
-        }
-    }
-}
-
-void AvcParserImpl::HandleNal(NalUnitInfo nal)
-{
-    HandleNalPsState(nal);
-    HandleNalIdrDetect(nal);
-    InsertPsBeforeIdr(nal);
-    PsSource ps =
-        (nal.nalType == AvcNalType::AVC_NAL_SPS || nal.nalType == AvcNalType::AVC_NAL_PPS) ? PS_IN_BAND : PS_NONE;
-    AppendNalUnit(annexbFrameVec_, nal.data, nal.size, ps);
-    if (nal.nalType == AvcNalType::AVC_NAL_SLICE) {
-        newIdr_ = true;
-        idrSpsSeen_ = false;
-        idrPpsSeen_ = false;
-    }
-}
-
 bool AvcParserImpl::AppendPacketData(uint8_t *outBuffer, int32_t outBufferSize, int32_t &outDataSize,
     const uint8_t *data, size_t size) const
 {
-    FALSE_RETURN_V(data != nullptr || size == 0, false);
-    FALSE_RETURN_V(size <= static_cast<size_t>(INT32_MAX - outDataSize), false);
+    FALSE_RETURN_V_NOLOG(data != nullptr || size == 0, false);
+    FALSE_RETURN_V_NOLOG(size <= static_cast<size_t>(INT32_MAX - outDataSize), false);
     int32_t writeSize = static_cast<int32_t>(size);
     if (outBuffer != nullptr) {
-        FALSE_RETURN_V(outBufferSize >= 0 && outDataSize <= outBufferSize - writeSize, false);
+        FALSE_RETURN_V_NOLOG(outBufferSize >= 0 && outDataSize <= outBufferSize - writeSize, false);
         if (size > 0) {
             std::copy(data, data + size, outBuffer + outDataSize);
         }
@@ -985,7 +897,7 @@ bool AvcParserImpl::FilterPsFromPacket(const uint8_t *packet, int32_t packetSize
             nalSize = (nalSize << 0x08) | buf[i];
         }
         buf += naluLength_;
-        FALSE_RETURN_V(static_cast<int64_t>(nalSize) <= bufEnd - buf, false);
+        FALSE_RETURN_V_NOLOG(static_cast<int64_t>(nalSize) <= bufEnd - buf, false);
         if (nalSize == 0) {
             continue;
         }
@@ -1028,7 +940,8 @@ bool AvcParserImpl::HandlePacketParameterSet(const NalUnitInfo &nal, PacketState
     if (state.idrSpsSeen || state.sps.empty()) {
         return true;
     }
-    FALSE_RETURN_V(AppendPacketData(outBuffer, outBufferSize, outDataSize, state.sps.data(), state.sps.size()), false);
+    FALSE_RETURN_V_NOLOG(AppendPacketData(outBuffer, outBufferSize, outDataSize, state.sps.data(),
+        state.sps.size()), false);
     state.idrSpsSeen = true;
     return true;
 }
@@ -1049,12 +962,12 @@ bool AvcParserImpl::InsertPsBeforeBufferingPeriod(const NalUnitInfo &nal, Packet
         return true;
     }
     if (!state.sps.empty()) {
-        FALSE_RETURN_V(AppendPacketData(outBuffer, outBufferSize, outDataSize,
+        FALSE_RETURN_V_NOLOG(AppendPacketData(outBuffer, outBufferSize, outDataSize,
             state.sps.data(), state.sps.size()), false);
         state.idrSpsSeen = true;
     }
     if (!state.pps.empty()) {
-        FALSE_RETURN_V(AppendPacketData(outBuffer, outBufferSize, outDataSize,
+        FALSE_RETURN_V_NOLOG(AppendPacketData(outBuffer, outBufferSize, outDataSize,
             state.pps.data(), state.pps.size()), false);
         state.idrPpsSeen = true;
     }
@@ -1088,8 +1001,8 @@ bool AvcParserImpl::InsertPsBeforePacketIdr(const NalUnitInfo &nal, PacketState 
 bool AvcParserImpl::AppendPacketNalUnit(const NalUnitInfo &nal, PacketState &state,
     uint8_t *outBuffer, int32_t outBufferSize, int32_t &outDataSize) const
 {
-    FALSE_RETURN_V(AppendStartCode(outBuffer, outBufferSize, outDataSize), false);
-    FALSE_RETURN_V(AppendPacketData(outBuffer, outBufferSize, outDataSize, nal.data, nal.size), false);
+    FALSE_RETURN_V_NOLOG(AppendStartCode(outBuffer, outBufferSize, outDataSize), false);
+    FALSE_RETURN_V_NOLOG(AppendPacketData(outBuffer, outBufferSize, outDataSize, nal.data, nal.size), false);
     if (nal.nalType == AvcNalType::AVC_NAL_SLICE) {
         state.newIdr = true;
         state.idrSpsSeen = false;
@@ -1101,10 +1014,10 @@ bool AvcParserImpl::AppendPacketNalUnit(const NalUnitInfo &nal, PacketState &sta
 bool AvcParserImpl::HandlePacketNal(const NalUnitInfo &nal, PacketState &state,
     uint8_t *outBuffer, int32_t outBufferSize, int32_t &outDataSize)
 {
-    FALSE_RETURN_V(HandlePacketParameterSet(nal, state, outBuffer, outBufferSize, outDataSize), false);
+    FALSE_RETURN_V_NOLOG(HandlePacketParameterSet(nal, state, outBuffer, outBufferSize, outDataSize), false);
     DetectPacketIdr(nal, state);
-    FALSE_RETURN_V(InsertPsBeforeBufferingPeriod(nal, state, outBuffer, outBufferSize, outDataSize), false);
-    FALSE_RETURN_V(InsertPsBeforePacketIdr(nal, state, outBuffer, outBufferSize, outDataSize), false);
+    FALSE_RETURN_V_NOLOG(InsertPsBeforeBufferingPeriod(nal, state, outBuffer, outBufferSize, outDataSize), false);
+    FALSE_RETURN_V_NOLOG(InsertPsBeforePacketIdr(nal, state, outBuffer, outBufferSize, outDataSize), false);
     return AppendPacketNalUnit(nal, state, outBuffer, outBufferSize, outDataSize);
 }
 
@@ -1127,12 +1040,12 @@ bool AvcParserImpl::BuildAnnexbPacket(const uint8_t *packet, int32_t packetSize,
     PacketOutputInfo &output)
 {
     output.dataSize = 0;
-    FALSE_RETURN_V(extradataParsed_ && packet != nullptr && packetSize > 0, false);
-    FALSE_RETURN_V(naluLength_ > 0 && naluLength_ <= SIZE_CODE_LEN, false);
-    FALSE_RETURN_V(FilterPsFromPacket(packet, packetSize, state), false);
+    FALSE_RETURN_V_NOLOG(extradataParsed_ && packet != nullptr && packetSize > 0, false);
+    FALSE_RETURN_V_NOLOG(naluLength_ > 0 && naluLength_ <= SIZE_CODE_LEN, false);
+    FALSE_RETURN_V_NOLOG(FilterPsFromPacket(packet, packetSize, state), false);
     std::vector<NalUnitInfo> nalUnits;
-    FALSE_RETURN_V_MSG_W(ParseNalUnits(nalUnits, packet, packetSize), false, "ParseNalUnits failed");
-    FALSE_RETURN_V(!nalUnits.empty() || IsZeroLengthAvccPacket(packet, packetSize), false);
+    FALSE_RETURN_V_MSG_D(ParseNalUnits(nalUnits, packet, packetSize), false, "ParseNalUnits failed");
+    FALSE_RETURN_V_NOLOG(!nalUnits.empty() || IsZeroLengthAvccPacket(packet, packetSize), false);
     for (const auto &nal : nalUnits) {
         // Same filtering rule as FilterPsFromPacket above: drop invalid in-band
         // PPS from the output. If every NAL is filtered the result is an empty
@@ -1141,24 +1054,24 @@ bool AvcParserImpl::BuildAnnexbPacket(const uint8_t *packet, int32_t packetSize,
         if (nal.nalType == AvcNalType::AVC_NAL_PPS && !IsValidH264Pps(nal.data, nal.size)) {
             continue;
         }
-        FALSE_RETURN_V(HandlePacketNal(nal, state, output.buffer, output.bufferSize, output.dataSize), false);
+        FALSE_RETURN_V_NOLOG(HandlePacketNal(nal, state, output.buffer, output.bufferSize, output.dataSize), false);
     }
     return true;
 }
 
 bool AvcParserImpl::ConvertPacketCore(uint8_t **packet, int32_t &packetSize)
 {
-    FALSE_RETURN_V(packet != nullptr && *packet != nullptr, false);
+    FALSE_RETURN_V_NOLOG(packet != nullptr && *packet != nullptr, false);
     PacketState initialState {spsVec_, ppsVec_, newIdr_, idrSpsSeen_, idrPpsSeen_};
     PacketState countState = initialState;
     PacketOutputInfo countOutput;
-    FALSE_RETURN_V(BuildAnnexbPacket(*packet, packetSize, countState, countOutput), false);
+    FALSE_RETURN_V_NOLOG(BuildAnnexbPacket(*packet, packetSize, countState, countOutput), false);
 
     annexbFrameVec_.resize(static_cast<size_t>(countOutput.dataSize));
     PacketState outputState = initialState;
     uint8_t *outData = countOutput.dataSize > 0 ? annexbFrameVec_.data() : nullptr;
     PacketOutputInfo output {outData, countOutput.dataSize};
-    FALSE_RETURN_V(BuildAnnexbPacket(*packet, packetSize, outputState, output), false);
+    FALSE_RETURN_V_NOLOG(BuildAnnexbPacket(*packet, packetSize, outputState, output), false);
     spsVec_ = std::move(outputState.sps);
     ppsVec_ = std::move(outputState.pps);
     newIdr_ = outputState.newIdr;
@@ -1188,19 +1101,20 @@ bool AvcParserImpl::ConvertPacketToAnnexb(
 bool AvcParserImpl::ConvertPacketToAnnexb(const PacketConvertToBufferInfo &convertInfo)
 {
     convertInfo.outDataSize = 0;
-    FALSE_RETURN_V(convertInfo.srcData != nullptr && convertInfo.srcDataSize >= 0 &&
+    FALSE_RETURN_V_NOLOG(convertInfo.srcData != nullptr && convertInfo.srcDataSize >= 0 &&
         convertInfo.outBufferSize >= 0, false);
     PacketState initialState {spsVec_, ppsVec_, newIdr_, idrSpsSeen_, idrPpsSeen_};
     PacketState countState = initialState;
     PacketOutputInfo countOutput;
-    FALSE_RETURN_V(BuildAnnexbPacket(convertInfo.srcData, convertInfo.srcDataSize, countState, countOutput), false);
+    FALSE_RETURN_V_NOLOG(BuildAnnexbPacket(convertInfo.srcData, convertInfo.srcDataSize, countState, countOutput),
+        false);
     convertInfo.outDataSize = countOutput.dataSize;
-    FALSE_RETURN_V(convertInfo.outBuffer != nullptr || countOutput.dataSize == 0, false);
-    FALSE_RETURN_V(countOutput.dataSize <= convertInfo.outBufferSize, false);
+    FALSE_RETURN_V_NOLOG(convertInfo.outBuffer != nullptr || countOutput.dataSize == 0, false);
+    FALSE_RETURN_V_NOLOG(countOutput.dataSize <= convertInfo.outBufferSize, false);
 
     PacketState outputState = initialState;
     PacketOutputInfo output {convertInfo.outBuffer, convertInfo.outBufferSize};
-    FALSE_RETURN_V(BuildAnnexbPacket(convertInfo.srcData, convertInfo.srcDataSize, outputState, output), false);
+    FALSE_RETURN_V_NOLOG(BuildAnnexbPacket(convertInfo.srcData, convertInfo.srcDataSize, outputState, output), false);
     spsVec_ = std::move(outputState.sps);
     ppsVec_ = std::move(outputState.pps);
     newIdr_ = outputState.newIdr;

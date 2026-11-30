@@ -16,10 +16,15 @@
 #ifndef MPEG4_DEMUXER_PLUGIN_INTERNAL_H
 #define MPEG4_DEMUXER_PLUGIN_INTERNAL_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include "buffer/avbuffer.h"
+#include "demuxer_log_compressor.h"
 #include "mpeg4_box_parser.h"
 #include "mpeg4_sample_helper.h"
 #include "plugin/demuxer_plugin.h"
@@ -33,6 +38,12 @@ namespace detail {
 enum class CachePhase : uint8_t {
     BOOTSTRAP,
     RUNTIME,
+};
+
+enum IndexAndPTSConversionMode : unsigned int {
+    GET_FIRST_SAMPLE_PTS,
+    INDEX_TO_RELATIVEPTS,
+    RELATIVEPTS_TO_INDEX,
 };
 
 struct ReadCursor {
@@ -50,6 +61,15 @@ struct SampleReadInfo {
     uint32_t sampleIndex = 0;
     MPEG4SampleHelper::SampleIndexView view;
     bool found = false;
+};
+
+struct ReadSampleFinalizeContext {
+    uint32_t trackId;
+    std::shared_ptr<MPEG4AtomParser::Track> track;
+    std::shared_ptr<MPEG4Sample> sample;
+    bool useCache;
+    bool isEos;
+    Status status;
 };
 
 struct TrackDfxInfo {
@@ -129,6 +149,45 @@ struct WebVttReadContext {
     std::shared_ptr<AVBuffer> outBuffer;
 };
 
+struct FailureLogState {
+    DemuxerLog::RateLimitState rateLimit {};
+    int64_t lastFailureMs {-1};
+    uint32_t lastTrackId {0};
+    Status lastRet {Status::OK};
+    int64_t lastPts {INT64_MIN};
+    int64_t lastPos {-1};
+    std::atomic<bool> summaryPending {false};
+};
+
+struct ReadLogState {
+    std::mutex mutex;
+    FailureLogState sample;
+    FailureLogState sampleZeroCopy;
+    FailureLogState nextSampleSize;
+    std::unordered_map<uint32_t, FailureLogState> syncConvert;
+    std::unordered_map<uint32_t, FailureLogState> asyncConvert;
+    std::atomic<bool> syncConvertFailurePending {false};
+    std::atomic<bool> asyncConvertFailurePending {false};
+};
+
+struct SeekLogState {
+    DemuxerLog::RateLimitState rateLimit {};
+    Status lastRet {Status::OK};
+    int32_t lastMode {0};
+    bool active {false};
+};
+
+struct DumpRuntimeState {
+    DumpMode mode {DumpMode::DUMP_NONE};
+    int avpacketIndex {0};
+};
+
+struct ContainerFormatState {
+    bool isIsom {false};
+    bool hasQtBrand {false};
+    bool hasMoofBox {false};
+};
+
 enum class ThreadState : uint32_t {
     NOT_STARTED,
     WAITING,
@@ -140,6 +199,11 @@ enum class ReadMode : uint32_t {
     SYNC = 1U << 0,
     ASYNC = 1U << 1,
 };
+
+constexpr uint32_t ReadModeToFlags(ReadMode mode)
+{
+    return static_cast<uint32_t>(mode);
+}
 
 enum class AVReadPacketStopState : uint32_t {
     UNSET = 0,

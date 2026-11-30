@@ -200,17 +200,17 @@ MpegAudioFrameInfo ParseMpegAudioFrameHeader(const uint8_t* data, uint32_t size)
 
 bool SkipAacFillElementPayload(DemuxerBitReader& bitReader)
 {
-    FALSE_RETURN_V(bitReader.HasBits(AAC_FILL_COUNT_BITS), false);
+    FALSE_RETURN_V_NOLOG(bitReader.HasBits(AAC_FILL_COUNT_BITS), false);
     uint32_t fillBytes = bitReader.ReadBits(AAC_FILL_COUNT_BITS);
     if (fillBytes == AAC_FIL_ESCAPE_COUNT) {
-        FALSE_RETURN_V(bitReader.HasBits(AAC_FILL_BYTE_BITS), false);
+        FALSE_RETURN_V_NOLOG(bitReader.HasBits(AAC_FILL_BYTE_BITS), false);
         uint32_t escapedFillBytes = bitReader.ReadBits(AAC_FILL_BYTE_BITS);
-        FALSE_RETURN_V(escapedFillBytes > 0, false);
+        FALSE_RETURN_V_NOLOG(escapedFillBytes > 0, false);
         fillBytes += escapedFillBytes - AAC_FILL_ESCAPE_ADJUSTMENT;
     }
     while (fillBytes > 0) {
-        FALSE_RETURN_V(bitReader.HasBits(AAC_FILL_BYTE_BITS), false);
-        FALSE_RETURN_V(bitReader.SkipBits(AAC_FILL_BYTE_BITS), false);
+        FALSE_RETURN_V_NOLOG(bitReader.HasBits(AAC_FILL_BYTE_BITS), false);
+        FALSE_RETURN_V_NOLOG(bitReader.SkipBits(AAC_FILL_BYTE_BITS), false);
         --fillBytes;
     }
     return true;
@@ -262,7 +262,7 @@ bool SkipAacSamplingFrequency(const uint8_t* data, size_t totalBits, size_t& bit
         return true;
     }
 
-    if (bitOffset > totalBits || AAC_EXPLICIT_SAMPLING_FREQUENCY_BITS > totalBits - bitOffset) {
+    if (bitOffset > totalBits || totalBits - bitOffset < AAC_EXPLICIT_SAMPLING_FREQUENCY_BITS) {
         return false;
     }
     bitOffset += AAC_EXPLICIT_SAMPLING_FREQUENCY_BITS;
@@ -288,7 +288,7 @@ bool SkipAacLcSpecificConfig(const uint8_t* data, size_t totalBits, size_t& bitO
     }
     bitOffset += AAC_LC_INITIAL_GA_FLAGS_BITS;
     if ((initialGaFlags & 0x01) != 0) {
-        if (bitOffset > totalBits || AAC_CORE_CODER_DELAY_BITS > totalBits - bitOffset) {
+        if (bitOffset > totalBits || totalBits - bitOffset < AAC_CORE_CODER_DELAY_BITS) {
             return false;
         }
         bitOffset += AAC_CORE_CODER_DELAY_BITS;
@@ -479,10 +479,10 @@ bool ParseAacRawDataBlockChannels(const uint8_t* data, uint32_t size, int32_t& c
     while (bitReader.HasBits(AAC_ELEMENT_HEADER_BITS)) {
         uint8_t elementType = bitReader.ReadBits(AAC_ELEMENT_TYPE_BITS);
         if (elementType == AAC_ELEMENT_TYPE_FIL) {
-            FALSE_RETURN_V(SkipAacFillElementPayload(bitReader), false);
+            FALSE_RETURN_V_NOLOG(SkipAacFillElementPayload(bitReader), false);
             continue;
         }
-        FALSE_RETURN_V(bitReader.HasBits(AAC_ELEMENT_INSTANCE_TAG_BITS), false);
+        FALSE_RETURN_V_NOLOG(bitReader.HasBits(AAC_ELEMENT_INSTANCE_TAG_BITS), false);
         bitReader.SkipBits(AAC_ELEMENT_INSTANCE_TAG_BITS);
         if (elementType == AAC_ELEMENT_TYPE_SCE || elementType == AAC_ELEMENT_TYPE_LFE) {
             channels = AAC_MONO_CHANNELS;
@@ -506,12 +506,10 @@ bool ParseAacRawDataBlockChannels(const uint8_t* data, uint32_t size, int32_t& c
 
 MPEG4AudioParser::MPEG4AudioParser()
 {
-    MEDIA_LOG_D("In");
 }
 
 MPEG4AudioParser::~MPEG4AudioParser()
 {
-    MEDIA_LOG_D("In");
 }
 
 AudioChannelLayout MPEG4AudioParser::FindValidChannelLayout(uint64_t layoutMask)
@@ -538,7 +536,6 @@ AudioChannelLayout MPEG4AudioParser::GetDefaultChannelLayout(int32_t channels)
 Status MPEG4AudioParser::ParseAudioFrame(uint8_t* data, uint32_t size, std::string mime, uint32_t trackIndex,
     MediaInfo& mediaInfo)
 {
-    MEDIA_LOG_D("In");
     audioData_ = data;
     dataSize_ = size;
     index_ = trackIndex;
@@ -554,10 +551,19 @@ Status MPEG4AudioParser::ParseAudioFrame(uint8_t* data, uint32_t size, std::stri
 
 Status MPEG4AudioParser::ParseMpegAudio(MediaInfo& mediaInfo)
 {
-    MEDIA_LOG_D("In");
     MpegAudioFrameInfo frameInfo = ParseMpegAudioFrameHeader(audioData_, dataSize_);
     if (!frameInfo.valid) {
-        MEDIA_LOG_W("Invalid MPEG audio frame header");
+        uint32_t& invalidCount = invalidMpegHeaderCounts_[index_];
+        if (invalidCount != UINT32_MAX) {
+            ++invalidCount;
+        }
+        if (invalidCount == 1) {
+            MEDIA_LOG_D("MPEG audio header invalid: trackId=" PUBLIC_LOG_U32 ", fallback=SAMPLE_F32P"
+                ", count=" PUBLIC_LOG_U32, index_, invalidCount);
+        } else {
+            MEDIA_LOG_D("MPEG audio header invalid: trackId=" PUBLIC_LOG_U32 ", count=" PUBLIC_LOG_U32,
+                index_, invalidCount);
+        }
         mediaInfo.tracks[index_].Set<Tag::AUDIO_SAMPLE_FORMAT>(AudioSampleFormat::SAMPLE_F32P);
         return Status::OK;
     }
@@ -575,7 +581,6 @@ Status MPEG4AudioParser::ParseMpegAudio(MediaInfo& mediaInfo)
 
 Status MPEG4AudioParser::ParseAacAudio(MediaInfo& mediaInfo)
 {
-    MEDIA_LOG_D("In");
     int32_t channels = 0;
     AudioChannelLayout layout = AudioChannelLayout::UNKNOWN;
     AacRawDataBlockInfo frameInfo;
@@ -643,8 +648,9 @@ void MPEG4AudioParser::ApplyImplicitAacSbr(MediaInfo& mediaInfo, uint32_t trackI
     samplesPerFrame *= AAC_SBR_SAMPLE_RATE_MULTIPLIER;
     mediaInfo.tracks[trackIndex].Set<Tag::AUDIO_SAMPLE_RATE>(sampleRate);
     mediaInfo.tracks[trackIndex].Set<Tag::AUDIO_SAMPLE_PER_FRAME>(samplesPerFrame);
-    MEDIA_LOG_I("AAC raw frame SBR extension detected, output sample rate=" PUBLIC_LOG_D32
-        ", samples per frame=" PUBLIC_LOG_D32, sampleRate, samplesPerFrame);
+    if (sbrLoggedTracks_.insert(trackIndex).second) {
+        MEDIA_LOG_D("AAC SBR applied: trackId=" PUBLIC_LOG_U32 ", source=inband", trackIndex);
+    }
 }
 } // namespace MPEG4
 } // namespace Plugins

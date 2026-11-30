@@ -58,6 +58,69 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace MPEG4 {
+bool MPEG4SampleHelper::SampleIndexEntry::SetPts(int64_t value)
+{
+    int64_t offset = 0;
+    return !__builtin_sub_overflow(value, dts, &offset) && offset >= 0 &&
+        static_cast<uint64_t>(offset) <= std::numeric_limits<uint32_t>::max() &&
+        (ptsOffset = static_cast<uint32_t>(offset), true);
+}
+
+bool MPEG4SampleHelper::SampleIndexEntry::SetSize(uint32_t value)
+{
+    if (value > sizeMask) {
+        return false;
+    }
+    sizeAndDiscard = (sizeAndDiscard & discardMask) | value;
+    return true;
+}
+
+void MPEG4SampleHelper::SampleIndexEntry::SetDiscard(bool discard)
+{
+    sizeAndDiscard = discard ? sizeAndDiscard | discardMask : sizeAndDiscard & sizeMask;
+}
+
+bool MPEG4SampleHelper::SampleIndexEntry::IsDiscard() const
+{
+    return (sizeAndDiscard & discardMask) != 0;
+}
+
+bool MPEG4SampleHelper::HasAppliedEditList() const
+{
+    return editListApplied_;
+}
+
+int64_t MPEG4SampleHelper::GetRawTotalSize() const
+{
+    return rawTotalSize_;
+}
+
+int64_t MPEG4SampleHelper::GetRawTotalDuration() const
+{
+    return rawTotalDuration_;
+}
+
+int64_t MPEG4SampleHelper::GetRawSampleCount() const
+{
+    return rawSampleCount_;
+}
+
+bool MPEG4SampleHelper::HasTrailingZeroSttsDuration() const
+{
+    return !sttsEntry_.empty() && sttsEntry_.back().delta == 0;
+}
+
+bool MPEG4SampleHelper::HasSkipSamplesInfo(uint32_t sampleIndex) const
+{
+    return skipSamplesInfoMap_.find(sampleIndex) != skipSamplesInfoMap_.end();
+}
+
+const std::vector<uint8_t>* MPEG4SampleHelper::GetSkipSamplesInfo(uint32_t sampleIndex) const
+{
+    auto iter = skipSamplesInfoMap_.find(sampleIndex);
+    return iter == skipSamplesInfoMap_.end() ? nullptr : &iter->second;
+}
+
 // Dense sample index entry ceiling: 256 MiB / sizeof(SampleIndexEntry) ~ 11M entries, which is
 // about 2.8x MAX_TIMING_TABLE_SAMPLE_COUNT (4M). Linux overcommit makes a nothrow allocation probe
 // succeed even when physical memory is insufficient, so this entry ceiling is the primary guard
@@ -715,7 +778,6 @@ Status MPEG4SampleHelper::CalculateGroupedSampleTableSummary(int64_t& maxPts)
         sampleTableSummary_.maxDtsEnd = std::max(sampleTableSummary_.maxDtsEnd, dtsEnd);
         sampleTableSummary_.maxPtsEnd = std::max(sampleTableSummary_.maxPtsEnd, ptsEnd);
         sampleTableSummary_.rawTotalSize = totalSize;
-        sampleTableSummary_.maxSampleSize = std::max(sampleTableSummary_.maxSampleSize, view.size);
         maxPts = std::max(maxPts, view.pts);
     }
     return Status::OK;
@@ -728,7 +790,6 @@ Status MPEG4SampleHelper::CalculateFlatSampleSizeSummary(uint64_t rawCount)
         FALSE_RETURN_V_NOLOG(defaultSize >= 0 && defaultSize <= SampleIndexEntry::sizeMask &&
             !__builtin_mul_overflow(defaultSize, static_cast<int64_t>(rawCount), &sampleTableSummary_.rawTotalSize),
             Status::ERROR_INVALID_DATA);
-        sampleTableSummary_.maxSampleSize = static_cast<int32_t>(defaultSize);
         return Status::OK;
     }
     // The stts sample count must stay within the parsed stsz table.
@@ -741,7 +802,6 @@ Status MPEG4SampleHelper::CalculateFlatSampleSizeSummary(uint64_t rawCount)
             !__builtin_add_overflow(sampleTableSummary_.rawTotalSize, static_cast<int64_t>(sampleSize), &totalSize),
             Status::ERROR_INVALID_DATA);
         sampleTableSummary_.rawTotalSize = totalSize;
-        sampleTableSummary_.maxSampleSize = std::max(sampleTableSummary_.maxSampleSize, sampleSize);
     }
     return Status::OK;
 }
@@ -1230,6 +1290,11 @@ Status MPEG4SampleHelper::FinalizeSampleTables()
     if (sampleTableStatus_ != Status::OK) {
         return sampleTableStatus_;
     }
+    if (sampleTableRepaired_) {
+        MEDIA_LOG_D("Sample table repaired: trackId=" PUBLIC_LOG_U32 ", stts=" PUBLIC_LOG_U32
+            ", ctts=" PUBLIC_LOG_U32 ", stsc=" PUBLIC_LOG_U32 ", trimmed=" PUBLIC_LOG_U32,
+            trackIndex_, sttsRepairCount_, cttsRepairCount_, stscRepairCount_, trimmedSampleCount_);
+    }
     if (sttsEntry_.empty()) {
         return Status::OK;
     }
@@ -1508,14 +1573,14 @@ uint32_t MPEG4SampleHelper::GetSttsEntryCount()
 
 uint32_t MPEG4SampleHelper::GetSampleCountOfSttsEntry(uint32_t sttsEntryIndex)
 {
-    FALSE_RETURN_V_MSG_E(sttsEntryIndex >= 0 && sttsEntryIndex < sttsEntry_.size(), 0,
+    FALSE_RETURN_V_MSG_D(sttsEntryIndex >= 0 && sttsEntryIndex < sttsEntry_.size(), 0,
         "sttsEntryIndex(%{public}d) is invalid", sttsEntryIndex);
     return sttsEntry_[sttsEntryIndex].count;
 }
 
 uint32_t MPEG4SampleHelper::GetSampleDeltaOfSttsEntry(uint32_t sttsEntryIndex)
 {
-    FALSE_RETURN_V_MSG_E(sttsEntryIndex >= 0 && sttsEntryIndex < sttsEntry_.size(), 0,
+    FALSE_RETURN_V_MSG_D(sttsEntryIndex >= 0 && sttsEntryIndex < sttsEntry_.size(), 0,
         "sttsEntryIndex(%{public}d) is invalid", sttsEntryIndex);
     return sttsEntry_[sttsEntryIndex].delta;
 }
@@ -1527,14 +1592,14 @@ uint32_t MPEG4SampleHelper::GetCttsEntryCount()
 
 uint32_t MPEG4SampleHelper::GetSampleCountOfCttsEntry(uint32_t cttsEntryIndex)
 {
-    FALSE_RETURN_V_MSG_E(cttsEntryIndex >= 0 && cttsEntryIndex < cttsEntry_.size(), 0,
+    FALSE_RETURN_V_MSG_D(cttsEntryIndex >= 0 && cttsEntryIndex < cttsEntry_.size(), 0,
         "cttsEntryIndex(%{public}d) is invalid", cttsEntryIndex);
     return cttsEntry_[cttsEntryIndex].count;
 }
 
 int32_t MPEG4SampleHelper::GetSampleOffsetOfCttsEntry(uint32_t cttsEntryIndex)
 {
-    FALSE_RETURN_V_MSG_E(cttsEntryIndex >= 0 && cttsEntryIndex < cttsEntry_.size(), 0,
+    FALSE_RETURN_V_MSG_D(cttsEntryIndex >= 0 && cttsEntryIndex < cttsEntry_.size(), 0,
         "cttsEntryIndex(%{public}d) is invalid", cttsEntryIndex);
     return cttsEntry_[cttsEntryIndex].delta;
 }
@@ -1575,27 +1640,25 @@ MPEG4SampleHelper::SdtpEntry MPEG4SampleHelper::GetSdtpEntry()
     return sdtpEntry_;
 }
 
-Status MPEG4SampleHelper::GetPtsOfFirstSample(int64_t& startPtsBasedOnTimescale)
-{
-    return GetSamplePts(0, startPtsBasedOnTimescale);
-}
-
 void MPEG4SampleHelper::SetFragmented(bool fragmented)
 {
-    MEDIA_LOG_I("SetFragmented in");
+    if (isFragmented_ == fragmented) {
+        return;
+    }
     isFragmented_ = fragmented;
+    MEDIA_LOG_D("SetFragmented changed: fragmented=" PUBLIC_LOG_D32, static_cast<int32_t>(fragmented));
 }
 
 Status MPEG4SampleHelper::UpdateSampleDurationAndDts(uint32_t sttsDelta, uint32_t samplesPerFrame,
     int64_t& duration, int64_t& currentDts) const
 {
-    FALSE_RETURN_V_MSG_E(samplesPerFrame > 0, Status::ERROR_INVALID_DATA, "Invalid samples per frame");
+    FALSE_RETURN_V_MSG_D(samplesPerFrame > 0, Status::ERROR_INVALID_DATA, "Invalid samples per frame");
     int64_t delta = static_cast<int64_t>(sttsDelta);
     int64_t frameCount = static_cast<int64_t>(samplesPerFrame);
-    FALSE_RETURN_V_MSG_E(delta <= std::numeric_limits<int64_t>::max() / frameCount,
+    FALSE_RETURN_V_MSG_D(delta <= std::numeric_limits<int64_t>::max() / frameCount,
         Status::ERROR_INVALID_DATA, "Sample duration is too large");
     duration = delta * frameCount;
-    FALSE_RETURN_V_MSG_E(currentDts <= std::numeric_limits<int64_t>::max() - duration,
+    FALSE_RETURN_V_MSG_D(currentDts <= std::numeric_limits<int64_t>::max() - duration,
         Status::ERROR_INVALID_DATA, "Sample dts is too large");
     currentDts += duration;
     return Status::OK;
@@ -1667,7 +1730,7 @@ Status MPEG4SampleHelper::AdvanceChunkIfNeeded(SampleIndexBuildContext& buildCtx
     if (buildCtx.processedSttsSamples >= buildCtx.totalSttsSamples) {
         return Status::OK;
     }
-    FALSE_RETURN_V_MSG_E(buildCtx.chunkIndex < chunkOffsets_.size(), Status::ERROR_INVALID_DATA,
+    FALSE_RETURN_V_MSG_D(buildCtx.chunkIndex < chunkOffsets_.size(), Status::ERROR_INVALID_DATA,
         "Chunk index is out of range");
     buildCtx.stscIndex = (buildCtx.stscIndex < stscEntry_.size() - 1 &&
         buildCtx.chunkIndex == stscEntry_[buildCtx.stscIndex + 1].first) ? buildCtx.stscIndex + 1 :
@@ -1690,7 +1753,7 @@ Status MPEG4SampleHelper::AppendSampleIndexEntry(const SttsEntry& sttsEntry, uin
     sampleIndexEntry_.emplace_back(SampleIndexEntry {});
     sampleIndexEntry_.back().pos = buildCtx.currentOffset;
     sampleIndexEntry_.back().dts = buildCtx.currentDts;
-    FALSE_RETURN_V_MSG_E(GetSampleSize(buildCtx.sampleIndex, buildCtx.samplesPerFrame, sampleIndexEntry_.back(),
+    FALSE_RETURN_V_MSG_D(GetSampleSize(buildCtx.sampleIndex, buildCtx.samplesPerFrame, sampleIndexEntry_.back(),
         buildCtx.remainSamples), Status::ERROR_INVALID_DATA, "Sample size is too large");
     int64_t ptsOffset = 0;
     if (!cttsEntry_.empty()) {
@@ -1701,7 +1764,7 @@ Status MPEG4SampleHelper::AppendSampleIndexEntry(const SttsEntry& sttsEntry, uin
         Status::ERROR_INVALID_DATA);
     int64_t duration = 0;
     Status ret = UpdateSampleDurationAndDts(sttsEntry.delta, buildCtx.samplesPerFrame, duration, buildCtx.currentDts);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Update sample duration failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Update sample duration failed");
     if (duration == 0) {
         FALSE_RETURN_V_NOLOG(AddDurationOverride(buildCtx.sampleIndex, 0) == Status::OK,
             Status::ERROR_INVALID_DATA);
@@ -1710,7 +1773,7 @@ Status MPEG4SampleHelper::AppendSampleIndexEntry(const SttsEntry& sttsEntry, uin
     FALSE_RETURN_V_NOLOG(!__builtin_add_overflow(buildCtx.currentOffset,
         static_cast<int64_t>(sampleIndexEntry_.back().GetSize()), &buildCtx.currentOffset),
         Status::ERROR_INVALID_DATA);
-    FALSE_RETURN_V_MSG_E(buildCtx.currentOffset >= 0, Status::ERROR_INVALID_DATA, "Sample Offset is negative");
+    FALSE_RETURN_V_MSG_D(buildCtx.currentOffset >= 0, Status::ERROR_INVALID_DATA, "Sample Offset is negative");
     buildCtx.previousDuration = duration;
     buildCtx.hasPreviousDuration = true;
     ++buildCtx.sampleIndex;
@@ -1730,6 +1793,8 @@ Status MPEG4SampleHelper::BuildSampleIndexEntries()
         return denseStatus_;
     }
     denseAttempted_ = true;
+    denseFallbackReason_ = DenseFallbackReason::INDEX_BUILD_FAILED;
+    denseFallbackSampleCount_ = 0;
     sampleIndexEntry_.clear();
     durationOverrides_.clear();
     if (isFragmented_ && sttsEntry_.empty()) {
@@ -1743,6 +1808,25 @@ Status MPEG4SampleHelper::BuildSampleIndexEntries()
         ReleaseSparseStorageLocked();
         sampleIndexState_.store(SampleIndexState::DENSE, std::memory_order_release);
     } else {
+        const char* reason = "INDEX_BUILD_FAILED";
+        if (denseFallbackReason_ == DenseFallbackReason::NO_MEMORY) {
+            reason = "NO_MEMORY";
+        } else if (denseFallbackReason_ == DenseFallbackReason::ENTRY_LIMIT) {
+            reason = "ENTRY_LIMIT";
+        } else if (denseFallbackReason_ == DenseFallbackReason::EDIT_LIST_INVALID) {
+            MEDIA_LOG_D("Edit list fallback: trackId=" PUBLIC_LOG_U32 ", reason=EDIT_LIST_INVALID"
+                ", fallback=DENSE_INDEX_DROP", trackIndex_);
+            sampleIndexEntry_.clear();
+            durationOverrides_.clear();
+            return denseStatus_;
+        }
+        if (denseFallbackSampleCount_ > 0) {
+            MEDIA_LOG_D("Dense index fallback: trackId=" PUBLIC_LOG_U32 ", reason=" PUBLIC_LOG_S
+                ", sampleCount=" PUBLIC_LOG_U64, trackIndex_, reason, denseFallbackSampleCount_);
+        } else {
+            MEDIA_LOG_D("Dense index fallback: trackId=" PUBLIC_LOG_U32 ", reason=" PUBLIC_LOG_S,
+                trackIndex_, reason);
+        }
         sampleIndexEntry_.clear();
         durationOverrides_.clear();
     }
@@ -1756,9 +1840,12 @@ Status MPEG4SampleHelper::EnsureDenseIndex()
 
 Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
 {
-    FALSE_RETURN_V_MSG_E(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
+    denseFallbackReason_ = DenseFallbackReason::INDEX_BUILD_FAILED;
+    denseFallbackSampleCount_ = 0;
+    FALSE_RETURN_V_MSG_D(PreBuildProcessAndCheck() == Status::OK, Status::ERROR_INVALID_DATA, "PreCheck failed");
     uint64_t expectedSampleCount = CountSttsSamples();
-    FALSE_RETURN_V_MSG_E(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
+    FALSE_RETURN_V_MSG_D(expectedSampleCount > 0, Status::ERROR_INVALID_DATA, "Invalid sample index entry count");
+    denseFallbackSampleCount_ = expectedSampleCount;
     // Dense materialization is probed with nothrow first: std::vector reserve() aborts on
     // std::bad_alloc under -fno-exceptions, so an index too large for the device memory returns
     // an error instead of crashing (equivalent to FFmpeg's av_reallocp_array failure). Sample count
@@ -1767,25 +1854,29 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     // the index; the failed status is cached (denseAttempted_/denseStatus_) and surfaced on demand
     // by EnsureDenseIndex() instead of failing moov parsing.
     size_t denseBytes = 0;
-    FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
+    denseFallbackReason_ = DenseFallbackReason::NO_MEMORY;
+    FALSE_RETURN_V_MSG_D(!__builtin_mul_overflow(static_cast<size_t>(expectedSampleCount),
         sizeof(SampleIndexEntry), &denseBytes), Status::ERROR_NO_MEMORY, "Dense index size overflow");
     // Entry ceiling before any allocation: overcommit makes the nothrow probe below unreliable,
     // so cap the materialized index so a small crafted file cannot force a multi-GB dense index.
-    FALSE_RETURN_V_MSG_E(expectedSampleCount <= MAX_DENSE_INDEX_ENTRIES, Status::ERROR_NO_MEMORY,
+    denseFallbackReason_ = DenseFallbackReason::ENTRY_LIMIT;
+    FALSE_RETURN_V_MSG_D(expectedSampleCount <= MAX_DENSE_INDEX_ENTRIES, Status::ERROR_NO_MEMORY,
         "Dense index exceeds entry ceiling, count=" PUBLIC_LOG_U64, expectedSampleCount);
-    FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
+    denseFallbackReason_ = DenseFallbackReason::NO_MEMORY;
+    FALSE_RETURN_V_MSG_D(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
         "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
+    denseFallbackReason_ = DenseFallbackReason::INDEX_BUILD_FAILED;
     sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
     SampleIndexBuildContext buildCtx;
     FALSE_RETURN_V_MSG_E(CreateSampleIndexBuildContext(buildCtx) == Status::OK, Status::ERROR_INVALID_DATA,
         "Sample tables are incomplete for the dense index");
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
-        FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,
+        FALSE_RETURN_V_MSG_D(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,
             Status::ERROR_INVALID_DATA, "Invalid stts sample count");
         uint32_t sampleInSttsEntry = 0;
         while (sampleInSttsEntry < sttsEntry.count) {  // 根据sttsEntry.count进行循环
             Status ret = AppendSampleIndexEntry(sttsEntry, sampleInSttsEntry, buildCtx);
-            FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Append sample index entry failed");
+            FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Append sample index entry failed");
         }
     }
 
@@ -1808,8 +1899,10 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     }
 
     UpdateRawSampleStats();
+    denseFallbackReason_ = DenseFallbackReason::EDIT_LIST_INVALID;
     Status ret = ApplyEditList();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Apply edit list failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Apply edit list failed");
+    denseFallbackReason_ = DenseFallbackReason::INDEX_BUILD_FAILED;
     return Status::OK;
 }
 
@@ -1844,11 +1937,11 @@ Status MPEG4SampleHelper::GetSampleDuration(uint32_t index, uint32_t &duration)
             }
             duration = sttsEntry_[sttsIndex].delta;
         } else {
-            FALSE_RETURN_V_MSG_E(index >= numMoovSamples_ && firstMoofSttsIndex_ > 0,
+            FALSE_RETURN_V_MSG_D(index >= numMoovSamples_ && firstMoofSttsIndex_ > 0,
                 Status::ERROR_INVALID_PARAMETER, "Invalid sample index");
             uint64_t sttsIndex = static_cast<uint64_t>(index) - numMoovSamples_ +
                                  static_cast<uint64_t>(firstMoofSttsIndex_) - 1;
-            FALSE_RETURN_V_MSG_E(sttsIndex < sttsEntry_.size(), Status::ERROR_INVALID_PARAMETER,
+            FALSE_RETURN_V_MSG_D(sttsIndex < sttsEntry_.size(), Status::ERROR_INVALID_PARAMETER,
                 "sttsIndex out of range");
             duration = sttsEntry_[sttsIndex].delta;
         }

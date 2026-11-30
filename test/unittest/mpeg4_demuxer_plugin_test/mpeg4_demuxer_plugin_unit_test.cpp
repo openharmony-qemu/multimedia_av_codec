@@ -9468,6 +9468,61 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SampleMemoryInvalidBranc
 }
 
 /**
+ * @tc.name: Mpeg4DemuxerPlugin_ConvertFailureSummaryDrain_001
+ * @tc.desc: Verify pending convert failure sequences are summarized and cleared at lifecycle reset
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ConvertFailureSummaryDrain_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin(MPEG4_PLUGIN_NAME);
+    constexpr uint32_t trackId = 0;
+
+    for (uint32_t index = 0; index < 11; ++index) {
+        plugin.RecordConvertFailure("ReadSample", trackId, nullptr);
+    }
+    auto iter = plugin.syncConvertLogStates_.find(trackId);
+    ASSERT_NE(iter, plugin.syncConvertLogStates_.end());
+    EXPECT_EQ(iter->second.rateLimit.total, 11U);
+    EXPECT_EQ(iter->second.rateLimit.suppressed, 0U);
+    EXPECT_TRUE(iter->second.summaryPending.load());
+    EXPECT_TRUE(plugin.syncConvertFailurePending_.load());
+
+    plugin.ResetReadLogStates();
+    EXPECT_TRUE(plugin.syncConvertLogStates_.empty());
+    EXPECT_FALSE(plugin.syncConvertFailurePending_.load());
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ConvertFailureSummaryQuietPeriod_001
+ * @tc.desc: Verify intermittent successful reads do not split one convert failure sequence
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ConvertFailureSummaryQuietPeriod_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin(MPEG4_PLUGIN_NAME);
+    constexpr uint32_t trackId = 0;
+
+    plugin.RecordConvertFailure("ReadSample", trackId, nullptr);
+    plugin.LogReadBoundaryResult("ReadSample", trackId, -1, Status::OK);
+    auto iter = plugin.syncConvertLogStates_.find(trackId);
+    ASSERT_NE(iter, plugin.syncConvertLogStates_.end());
+    EXPECT_EQ(iter->second.rateLimit.total, 1U);
+    EXPECT_TRUE(iter->second.summaryPending.load());
+
+    plugin.RecordConvertFailure("ReadSample", trackId, nullptr);
+    EXPECT_EQ(iter->second.rateLimit.total, 2U);
+    iter->second.lastFailureMs = DemuxerLog::CurrentTimeMs() - DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS;
+    plugin.LogReadBoundaryResult("ReadSample", trackId, -1, Status::OK);
+    EXPECT_TRUE(plugin.syncConvertLogStates_.empty());
+    EXPECT_FALSE(plugin.syncConvertFailurePending_.load());
+
+    plugin.RecordConvertFailure("ReadSample", trackId, nullptr);
+    plugin.LogReadBoundaryResult("ReadSample", trackId, -1, Status::END_OF_STREAM);
+    EXPECT_TRUE(plugin.syncConvertLogStates_.empty());
+    EXPECT_FALSE(plugin.syncConvertFailurePending_.load());
+}
+
+/**
  * @tc.name: Mpeg4DemuxerPlugin_ZeroLengthAacSample_001
  * @tc.desc: Verify a legal zero-length AAC sample does not read payload and uses AAC duration fallback
  * @tc.type: FUNC
@@ -11183,7 +11238,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CttsOffsetNormalization_
     ASSERT_EQ(plugin->GetSampleCount(0, sampleCount), Status::OK);
 
     EXPECT_EQ(plugin->GetPresentationTimeUsByMpeg4BoxParser(
-        MPEG4DemuxerPlugin::GET_FIRST_SAMPLE_PTS, 0, 0, 0, sampleCount), Status::OK);
+        MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 0, sampleCount),
+        Status::OK);
     // Before the widening fix, INT32_MAX - (-1) wrapped to INT32_MIN and the minimum PTS became negative.
     EXPECT_EQ(plugin->absolutePTSOfIndexZero_, WIDE_CTTS_EXPECTED_MIN_PTS_US);
 }

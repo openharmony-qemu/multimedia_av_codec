@@ -137,8 +137,8 @@ static bool ConvertHexStrToBuffer(const std::string hexStr, std::vector<uint8_t>
     for (size_t i = 0; i < len; i++) {
         int8_t high = HexCharToValue(hexStr[i * VALUE_2]);
         int8_t low = HexCharToValue(hexStr[i * VALUE_2 + POS_1]);
-        FALSE_RETURN_V_MSG_E(high >= 0 && low >= 0, false,
-            "invalid hexChar" PUBLIC_LOG_U8 " " PUBLIC_LOG_U8, hexStr[i * VALUE_2], hexStr[i * VALUE_2 + POS_1]);
+        FALSE_RETURN_V_MSG_D(high >= 0 && low >= 0, false,
+            "Convert hex string failed: position=" PUBLIC_LOG_ZU, i * VALUE_2);
         buffer[i] = (static_cast<uint8_t>(high) << VALUE_4) | static_cast<uint8_t>(low);
     }
     return true;
@@ -181,12 +181,12 @@ void SetToFormatIfConvertSuccess(Meta& format, const TagType& tag, std::string v
             break;
         }
         default:
-            MEDIA_LOG_W("Unsupport value type " PUBLIC_LOG_D32, static_cast<int32_t>(valueType));
+            MEDIA_LOG_D("Unsupported value type=" PUBLIC_LOG_D32, static_cast<int32_t>(valueType));
             break;
     }
     if (!convertSuccess) {
-        MEDIA_LOG_W("Parse failed key[" PUBLIC_LOG_S "] value[" PUBLIC_LOG_S "] type[" PUBLIC_LOG_D32 "]",
-            std::string(tag).c_str(), valueStr.c_str(), static_cast<int32_t>(valueType));
+        MEDIA_LOG_D("Parse failed: tagId=" PUBLIC_LOG_S ", type=" PUBLIC_LOG_D32 ", valueBytes=" PUBLIC_LOG_ZU,
+            std::string(tag).c_str(), static_cast<int32_t>(valueType), valueStr.size());
     }
 }
 } // namespace Plugins

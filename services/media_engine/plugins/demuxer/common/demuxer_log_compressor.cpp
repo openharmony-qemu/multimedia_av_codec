@@ -110,7 +110,7 @@ static std::unordered_map<TagType, std::string> g_formatToIndex = {
     {Tag::VIDEO_STATIC_METADATA_SMPT2086,  "smpt2086"},
 };
 
-std::vector<TagType> g_supportSourceFormat = {
+static const std::vector<TagType> g_privateMetaTags = {
     Tag::MEDIA_TITLE,
     Tag::MEDIA_ARTIST,
     Tag::MEDIA_ALBUM,
@@ -125,14 +125,53 @@ std::vector<TagType> g_supportSourceFormat = {
     Tag::MEDIA_AUTHOR,
     Tag::MEDIA_COMPOSER,
     Tag::MEDIA_CREATION_TIME,
-    Tag::MEDIA_AIGC
+    Tag::MEDIA_AIGC,
+    Tag::MEDIA_CONTAINER_START_TIME,
+    Tag::MEDIA_START_TIME,
+    Tag::MEDIA_LATITUDE,
+    Tag::MEDIA_LONGITUDE,
+    Tag::MEDIA_ALTITUDE,
+    Tag::TIMED_METADATA_KEY,
+    Tag::TRACK_DESCRIPTION,
+    Tag::REFERENCE_TRACK_IDS,
+    Tag::TIMED_METADATA_SRC_TRACK
 };
+
+namespace DemuxerLog {
+bool ShouldEmitRateLimited(RateLimitState& state, int64_t nowMs, int64_t windowMs, uint32_t maxCount)
+{
+    IncrementSaturated(state.total);
+    if (maxCount == 0) {
+        IncrementSaturated(state.suppressed);
+        return false;
+    }
+    if (windowMs <= 0) {
+        IncrementSaturated(state.emittedInWindow);
+        return true;
+    }
+
+    const int64_t sanitizedNowMs = nowMs < 0 ? 0 : nowMs;
+    const bool restartWindow = !state.windowInitialized || sanitizedNowMs < state.windowStartMs ||
+        sanitizedNowMs - state.windowStartMs >= windowMs;
+    if (restartWindow) {
+        state.windowInitialized = true;
+        state.windowStartMs = sanitizedNowMs;
+        state.emittedInWindow = 0;
+    }
+    if (state.emittedInWindow >= maxCount) {
+        IncrementSaturated(state.suppressed);
+        return false;
+    }
+    IncrementSaturated(state.emittedInWindow);
+    return true;
+}
+} // namespace DemuxerLog
 
 std::string DemuxerLogCompressor::FormatTagSerialize(Format& format)
 {
     std::stringstream dumpStr;
     auto meta = format.GetMeta();
-    FALSE_RETURN_V_MSG_E(meta != nullptr, "", "Meta is nullptr");
+    FALSE_RETURN_V_MSG_D(meta != nullptr, "", "Meta is nullptr");
     for (auto iter = meta->begin(); iter != meta->end(); ++iter) {
         if (g_formatToIndex.find(iter->first) == g_formatToIndex.end()) {
             continue;
@@ -162,7 +201,7 @@ std::string DemuxerLogCompressor::FormatTagSerialize(Format& format)
                 break;
             }
             default:
-                MEDIA_LOG_E("Stringify failed, Key " PUBLIC_LOG_S, iter->first.c_str());
+                MEDIA_LOG_D("Stringify failed: key=" PUBLIC_LOG_S, iter->first.c_str());
         }
     }
     return dumpStr.str();
@@ -171,37 +210,10 @@ std::string DemuxerLogCompressor::FormatTagSerialize(Format& format)
 void DemuxerLogCompressor::StringifyMeta(Meta meta, int32_t trackIndex)
 {
     OHOS::Media::Format format;
-    for (TagType key: g_supportSourceFormat) {
-        if (meta.Find(std::string(key)) != meta.end()) {
-            meta.SetData(std::string(key), "*");
+    for (const auto& key : g_privateMetaTags) {
+        if (meta.Find(key) != meta.end()) {
+            meta.SetData(key, "*");
         }
-    }
-    if (meta.Find(std::string(Tag::MEDIA_CONTAINER_START_TIME)) != meta.end()) {
-        meta.SetData(std::string(Tag::MEDIA_CONTAINER_START_TIME), "*");
-    }
-    if (meta.Find(std::string(Tag::MEDIA_START_TIME)) != meta.end()) {
-        meta.SetData(std::string(Tag::MEDIA_START_TIME), "*");
-    }
-    if (meta.Find(std::string(Tag::MEDIA_LATITUDE)) != meta.end()) {
-        meta.SetData(std::string(Tag::MEDIA_LATITUDE), "*");
-    }
-    if (meta.Find(std::string(Tag::MEDIA_LONGITUDE)) != meta.end()) {
-        meta.SetData(std::string(Tag::MEDIA_LONGITUDE), "*");
-    }
-    if (meta.Find(std::string(Tag::MEDIA_ALTITUDE)) != meta.end()) {
-        meta.SetData(std::string(Tag::MEDIA_ALTITUDE), "*");
-    }
-    if (meta.Find(std::string(Tag::TIMED_METADATA_KEY)) != meta.end()) {
-        meta.SetData(std::string(Tag::TIMED_METADATA_KEY), "*");
-    }
-    if (meta.Find(std::string(Tag::TRACK_DESCRIPTION)) != meta.end()) {
-        meta.SetData(std::string(Tag::TRACK_DESCRIPTION), "*");
-    }
-    if (meta.Find(std::string(Tag::REFERENCE_TRACK_IDS)) != meta.end()) {
-        meta.SetData(std::string(Tag::REFERENCE_TRACK_IDS), "*");
-    }
-    if (meta.Find(std::string(Tag::TIMED_METADATA_SRC_TRACK)) != meta.end()) {
-        meta.SetData(std::string(Tag::TIMED_METADATA_SRC_TRACK), "*");
     }
     format.SetMeta(std::make_shared<Meta>(meta));
     if (trackIndex < 0) {

@@ -67,23 +67,33 @@ MultiStreamParserManager::~MultiStreamParserManager()
 Status MultiStreamParserManager::Create(uint32_t trackId, VideoStreamType videoStreamType)
 {
     std::lock_guard<std::mutex> lock(mtx_);
-    MEDIA_LOG_D("Create parser " PUBLIC_LOG_D32, videoStreamType);
-    if (!Init(videoStreamType)) {
-        return Status::ERROR_UNKNOWN;
-    }
+    MEDIA_LOG_D("Create parser: type=" PUBLIC_LOG_D32, videoStreamType);
+    const bool initRet = Init(videoStreamType);
+    FALSE_RETURN_V_MSG_E(initRet, Status::ERROR_UNKNOWN,
+        "Create parser failed: component=STREAM_PARSER_MANAGER, stage=INIT, trackId=" PUBLIC_LOG_U32
+        ", streamType=" PUBLIC_LOG_D32 ", ret=" PUBLIC_LOG_D32 ", reason=INIT_FAILED", trackId,
+        static_cast<int32_t>(videoStreamType), static_cast<int32_t>(Status::ERROR_UNKNOWN));
     auto createIt = createFuncMap_.find(videoStreamType);
     auto destroyIt = destroyFuncMap_.find(videoStreamType);
     FALSE_RETURN_V_MSG_E(createIt != createFuncMap_.end() && destroyIt != destroyFuncMap_.end(),
-        Status::ERROR_UNKNOWN, "Create or destroy func is invalid:" PUBLIC_LOG_D32, videoStreamType);
+        Status::ERROR_UNKNOWN, "Create parser failed: component=STREAM_PARSER_MANAGER, stage=HANDLER_LOOKUP"
+        ", trackId=" PUBLIC_LOG_U32 ", streamType=" PUBLIC_LOG_D32 ", ret=" PUBLIC_LOG_D32
+        ", reason=HANDLER_MISSING", trackId, static_cast<int32_t>(videoStreamType),
+        static_cast<int32_t>(Status::ERROR_UNKNOWN));
     std::unique_ptr<StreamParser, DestroyFunc> streamParser(createIt->second(), destroyIt->second);
-    FALSE_RETURN_V_MSG_E(streamParser != nullptr, Status::ERROR_UNKNOWN, "Create failed:" PUBLIC_LOG_D32,
-        videoStreamType);
+    FALSE_RETURN_V_MSG_E(streamParser != nullptr, Status::ERROR_UNKNOWN,
+        "Create parser failed: component=STREAM_PARSER_MANAGER, stage=INSTANCE_CREATE, trackId="
+        PUBLIC_LOG_U32 ", streamType=" PUBLIC_LOG_D32 ", ret=" PUBLIC_LOG_D32 ", reason=INSTANCE_NULL",
+        trackId, static_cast<int32_t>(videoStreamType), static_cast<int32_t>(Status::ERROR_UNKNOWN));
     auto streamIt = streamMap_.find(trackId);
     if (streamIt != streamMap_.end() && streamIt->second.parser != nullptr) {
         auto oldDestroyIt = destroyFuncMap_.find(streamIt->second.type);
         FALSE_RETURN_V_MSG_E(oldDestroyIt != destroyFuncMap_.end() && oldDestroyIt->second != nullptr,
-            Status::ERROR_UNKNOWN,
-            "Destroy func is invalid:" PUBLIC_LOG_D32, streamIt->second.type);
+            Status::ERROR_UNKNOWN, "Create parser failed: component=STREAM_PARSER_MANAGER, stage=REPLACE"
+            ", trackId=" PUBLIC_LOG_U32 ", streamType=" PUBLIC_LOG_D32 ", oldStreamType=" PUBLIC_LOG_D32
+            ", ret=" PUBLIC_LOG_D32 ", reason=DESTROY_HANDLER_MISSING", trackId,
+            static_cast<int32_t>(videoStreamType), static_cast<int32_t>(streamIt->second.type),
+            static_cast<int32_t>(Status::ERROR_UNKNOWN));
         oldDestroyIt->second(streamIt->second.parser);
         streamIt->second.parser = nullptr;
     }
@@ -112,7 +122,7 @@ bool MultiStreamParserManager::Init(VideoStreamType videoStreamType)
     } else if (videoStreamType == VideoStreamType::VVC) {
         streamParserPath = VVC_LIB_PATH;
     } else {
-        MEDIA_LOG_E("Unsupport stream parser type");
+        MEDIA_LOG_D("Unsupported stream parser type=" PUBLIC_LOG_D32, static_cast<int32_t>(videoStreamType));
         return false;
     }
     if (videoStreamType != VideoStreamType::AVC) {
@@ -121,7 +131,7 @@ bool MultiStreamParserManager::Init(VideoStreamType videoStreamType)
         }
         void *handler = handlerMap_[videoStreamType];
         if (!CheckSymbol(handler, videoStreamType)) {
-            MEDIA_LOG_E("Load stream parser failed");
+            MEDIA_LOG_D("Load stream parser failed: type=" PUBLIC_LOG_D32, static_cast<int32_t>(videoStreamType));
             if (handler != nullptr) {
                 dlclose(handler);
             }
@@ -136,7 +146,7 @@ void *MultiStreamParserManager::LoadLib(const std::string &path)
 {
     auto ptr = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (ptr == nullptr) {
-        MEDIA_LOG_E("Dlopen failed: %{public}s", ::dlerror());
+        MEDIA_LOG_D("Dlopen failed: reason=UNAVAILABLE");
     }
     return ptr;
 }
@@ -183,105 +193,107 @@ bool MultiStreamParserManager::AllParserInited()
 
 bool MultiStreamParserManager::IsHdrVivid(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), false, "Stream parser is invalid");
     return streamMap_[trackId].parser->IsHdrVivid();
 }
 
 bool MultiStreamParserManager::IsHdr10Plus(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), false, "Stream parser is invalid");
     return streamMap_[trackId].parser->IsHdr10Plus();
 }
 
 bool MultiStreamParserManager::IsSyncFrame(uint32_t trackId, const uint8_t *sample, int32_t size)
 {
-    FALSE_RETURN_V_MSG_E(sample != nullptr && size >= 0 && size < INT32_MAX, false, "Sample is nullptr");
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(sample != nullptr && size >= 0 && size < INT32_MAX, false,
+        "Invalid sync frame sample: trackId=" PUBLIC_LOG_U32 ", sizeBytes=" PUBLIC_LOG_D32
+        ", reason=SAMPLE_INVALID", trackId, size);
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), false, "Stream parser is invalid");
     return streamMap_[trackId].parser->IsSyncFrame(sample, size);
 }
 
 bool MultiStreamParserManager::GetColorRange(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), false, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetColorRange();
 }
 
 uint8_t MultiStreamParserManager::GetColorPrimaries(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetColorPrimaries();
 }
 
 uint8_t MultiStreamParserManager::GetColorTransfer(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetColorTransfer();
 }
 
 uint8_t MultiStreamParserManager::GetColorMatrixCoeff(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetColorMatrixCoeff();
 }
 
 uint8_t MultiStreamParserManager::GetProfileIdc(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetProfileIdc();
 }
 
 uint8_t MultiStreamParserManager::GetLevelIdc(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetLevelIdc();
 }
 
 uint32_t MultiStreamParserManager::GetChromaLocation(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetChromaLocation();
 }
 
 uint32_t MultiStreamParserManager::GetPicWidInLumaSamples(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetPicWidInLumaSamples();
 }
 
 double MultiStreamParserManager::GetSar(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetSar();
 }
 
 uint32_t MultiStreamParserManager::GetPicHetInLumaSamples(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetPicHetInLumaSamples();
 }
 
 uint32_t MultiStreamParserManager::GetSpsCropLeftOffset(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetSpsCropLeftOffset();
 }
 
 uint32_t MultiStreamParserManager::GetSpsCropTopOffset(uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), 0, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), 0, "Stream parser is invalid");
     return streamMap_[trackId].parser->GetSpsCropTopOffset();
 }
 
 void MultiStreamParserManager::ResetXPSSendStatus(uint32_t trackId)
 {
-    FALSE_RETURN_MSG(ParserIsInited(trackId), "Stream parser is invalid");
+    FALSE_RETURN_MSG_D(ParserIsInited(trackId), "Stream parser is invalid");
     streamMap_[trackId].parser->ResetXPSSendStatus();
 }
 
 bool MultiStreamParserManager::ConvertExtraDataToAnnexb(uint32_t trackId, uint8_t *extraData, int32_t extraDataSize)
 {
-    FALSE_RETURN_V_MSG_E(extraDataSize >= 0 && extraDataSize < INT32_MAX, false, "Invalid extra data");
-    FALSE_RETURN_V_MSG_E(ParserIsCreated(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(extraDataSize >= 0 && extraDataSize < INT32_MAX, false, "Invalid extra data");
+    FALSE_RETURN_V_MSG_D(ParserIsCreated(trackId), false, "Stream parser is invalid");
     bool ret = streamMap_[trackId].parser->ConvertExtraDataToAnnexb(extraData, extraDataSize);
     if (ret) {
         streamMap_[trackId].inited = true;
@@ -292,8 +304,11 @@ bool MultiStreamParserManager::ConvertExtraDataToAnnexb(uint32_t trackId, uint8_
 bool MultiStreamParserManager::ConvertPacketToAnnexb(
     uint32_t trackId, uint8_t **hvccPacket, int32_t &hvccPacketSize, const PacketConvertInfo &packetInfo)
 {
-    FALSE_RETURN_V_MSG_W(hvccPacket != nullptr && hvccPacketSize > 0, false, "Packet is invalid");
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(hvccPacket != nullptr, false, "Packet is invalid: reason=NULL_POINTER");
+    FALSE_RETURN_V_MSG_D(hvccPacketSize > 0, false,
+        "Packet is invalid: reason=EMPTY_PACKET, trackId=" PUBLIC_LOG_U32 ", sizeBytes=" PUBLIC_LOG_D32,
+        trackId, hvccPacketSize);
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), false, "Stream parser is invalid");
     return streamMap_[trackId].parser->ConvertPacketToAnnexb(hvccPacket, hvccPacketSize, packetInfo.sideData,
         packetInfo.sideDataSize, packetInfo.isExtradata);
 }
@@ -301,15 +316,19 @@ bool MultiStreamParserManager::ConvertPacketToAnnexb(
 bool MultiStreamParserManager::ConvertPacketToAnnexb(
     uint32_t trackId, const PacketConvertToBufferInfo &convertInfo)
 {
-    FALSE_RETURN_V_MSG_W(convertInfo.srcData != nullptr && convertInfo.srcDataSize > 0, false, "Packet is invalid");
-    FALSE_RETURN_V_MSG_E(ParserIsInited(trackId), false, "Stream parser is invalid");
+    FALSE_RETURN_V_MSG_D(convertInfo.srcData != nullptr, false,
+        "Packet is invalid: reason=NULL_POINTER, trackId=" PUBLIC_LOG_U32, trackId);
+    FALSE_RETURN_V_MSG_D(convertInfo.srcDataSize > 0, false,
+        "Packet is invalid: reason=EMPTY_PACKET, trackId=" PUBLIC_LOG_U32 ", sizeBytes=" PUBLIC_LOG_D32,
+        trackId, convertInfo.srcDataSize);
+    FALSE_RETURN_V_MSG_D(ParserIsInited(trackId), false, "Stream parser is invalid");
     return streamMap_[trackId].parser->ConvertPacketToAnnexb(convertInfo);
 }
 
 void MultiStreamParserManager::ParseAnnexbExtraData(uint32_t trackId, const uint8_t *sample, int32_t size)
 {
-    FALSE_RETURN_MSG(sample != nullptr && size > 0, "Invalid extra data");
-    FALSE_RETURN_MSG(ParserIsInited(trackId), "Stream parser is invalid");
+    FALSE_RETURN_MSG_D(sample != nullptr && size > 0, "Invalid extra data");
+    FALSE_RETURN_MSG_D(ParserIsInited(trackId), "Stream parser is invalid");
     streamMap_[trackId].parser->ParseAnnexbExtraData(sample, size);
 }
 

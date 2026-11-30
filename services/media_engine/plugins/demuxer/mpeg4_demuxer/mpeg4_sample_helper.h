@@ -19,7 +19,6 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -58,7 +57,6 @@ public:
         int64_t firstPts = 0;
         int64_t maxDtsEnd = 0;
         int64_t maxPtsEnd = 0;
-        int32_t maxSampleSize = 0;
     };
 
     MPEG4SampleHelper();
@@ -74,8 +72,9 @@ public:
     Status SetSampleDependencyTypeParams(int64_t ctxOffset, int64_t dataOffset, size_t dataSize);
     Status SetRapSampleGroupParams(int64_t dataOffset, size_t dataSize);
     Status SetPartialSyncSampleParams(int64_t dataOffset, size_t dataSize);
-    Status SetTrackExtendsParams(int64_t dataOffset, size_t dataSize);
     Status SetTrackFragmentHeaderParams(int64_t dataOffset, int64_t dataSize, uint32_t flag, int64_t moofOffset);
+    void SetTrackId(uint32_t trackId) { trackId_ = trackId; }
+    void SetTrackIndex(uint32_t trackIndex) { trackIndex_ = trackIndex; }
     Status SetTrackFragmentDecodeTimeParams(int64_t dataOffset, int64_t dataSize);
     Status SetTrackFragmentRunParams(int64_t dataOffset, int64_t dataSize, int64_t sidxDts, int64_t &moofDts,
         int64_t &duration);
@@ -100,7 +99,6 @@ public:
     int32_t GetSampleOffsetOfCttsEntry(uint32_t cttsEntryIndex);
     int32_t GetMinOffsetOfCttsEntry();
     std::vector<uint32_t> GetSyncSamplesIndexFromStssEntry();
-    Status GetPtsOfFirstSample(int64_t& startPtsBasedOnTimescale);
 
     struct EditListEntry {
         int64_t mediaTime = 0;
@@ -117,14 +115,7 @@ public:
         static constexpr uint32_t discardMask = 1U << 31;
         static constexpr uint32_t sizeMask = discardMask - 1;
 
-        bool SetPts(int64_t value)
-        {
-            int64_t offset = 0;
-            return !__builtin_sub_overflow(value, dts, &offset) && offset >= 0 &&
-                static_cast<uint64_t>(offset) <= std::numeric_limits<uint32_t>::max() &&
-                (ptsOffset = static_cast<uint32_t>(offset), true);
-        }
-
+        bool SetPts(int64_t value);
         bool GetPts(int64_t& value) const
         {
             return !__builtin_add_overflow(dts, static_cast<int64_t>(ptsOffset), &value);
@@ -137,29 +128,14 @@ public:
             return value;
         }
 
-        bool SetSize(uint32_t value)
-        {
-            if (value > sizeMask) {
-                return false;
-            }
-            sizeAndDiscard = (sizeAndDiscard & discardMask) | value;
-            return true;
-        }
-
+        bool SetSize(uint32_t value);
         int32_t GetSize() const
         {
             return static_cast<int32_t>(sizeAndDiscard & sizeMask);
         }
 
-        void SetDiscard(bool discard)
-        {
-            sizeAndDiscard = discard ? sizeAndDiscard | discardMask : sizeAndDiscard & sizeMask;
-        }
-
-        bool IsDiscard() const
-        {
-            return (sizeAndDiscard & discardMask) != 0;
-        }
+        void SetDiscard(bool discard);
+        bool IsDiscard() const;
     };
     static_assert(sizeof(SampleIndexEntry) == 24, "SampleIndexEntry must remain compact");
 
@@ -173,7 +149,6 @@ public:
     
     void SetEditListParams(const std::vector<EditListEntry>& editListEntries, int32_t movieTimeScale,
         int32_t trackTimeScale);
-    bool HasEditList() const;
     bool HasAppliedEditList() const;
     int64_t GetRawTotalSize() const;
     int64_t GetRawTotalDuration() const;
@@ -364,7 +339,23 @@ private:
     int64_t rawSampleCount_ = 0;
     int32_t movieTimeScale_ = 0;
     int32_t trackTimeScale_ = 0;
+    uint32_t trackId_ = 0;
+    uint32_t trackIndex_ = 0;
     bool isFragmented_ = false;
+    mutable bool sampleTableRepaired_ = false;
+    mutable uint32_t sttsRepairCount_ = 0;
+    uint32_t cttsRepairCount_ = 0;
+    uint32_t stscRepairCount_ = 0;
+    uint32_t trimmedSampleCount_ = 0;
+    bool editFallbackLogged_ = false;
+    enum class DenseFallbackReason : uint8_t {
+        INDEX_BUILD_FAILED,
+        NO_MEMORY,
+        ENTRY_LIMIT,
+        EDIT_LIST_INVALID,
+    };
+    DenseFallbackReason denseFallbackReason_ = DenseFallbackReason::INDEX_BUILD_FAILED;
+    uint64_t denseFallbackSampleCount_ = 0;
     bool emptyStss_ = false;
     bool hasExplicitSyncSamples_ = false;
     bool chunkOffsetsSorted_ = true;

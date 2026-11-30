@@ -15,6 +15,8 @@
 
 #ifndef MPEG4_AUDIO_PARSER_H
 #define MPEG4_AUDIO_PARSER_H
+#include <unordered_map>
+#include <unordered_set>
 #include "plugin/plugin_definition.h"
 #include "plugin/plugin_info.h"
 
@@ -38,6 +40,8 @@ private:
     uint8_t* audioData_ = nullptr;
     uint32_t dataSize_ = 0;
     uint32_t index_ = 0;
+    std::unordered_map<uint32_t, uint32_t> invalidMpegHeaderCounts_ {};
+    std::unordered_set<uint32_t> sbrLoggedTracks_ {};
     Status ParseMpegAudio(MediaInfo& mediaInfo);
     Status ParseAacAudio(MediaInfo& mediaInfo);
 };

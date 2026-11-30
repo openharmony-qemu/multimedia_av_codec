@@ -150,19 +150,6 @@ public:
         ClearUnprotected();
     }
 
-    void SetActive(bool active, bool cleanData = true)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        MEDIA_LOG_D("SetActive " PUBLIC_LOG_S ": " PUBLIC_LOG_D32, name_.c_str(), isActive_.load());
-        isActive_ = active;
-        if (!active) {
-            if (cleanData) {
-                ClearUnprotected();
-            }
-            condEmpty_.notify_one();
-        }
-    }
-
 private:
     static constexpr OHOS::HiviewDFX::HiLogLabel LABEL = { LOG_CORE, LOG_DOMAIN_DEMUXER, "BlockQueue" };
     void ClearUnprotected()

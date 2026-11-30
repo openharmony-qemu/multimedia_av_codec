@@ -146,6 +146,8 @@ public:
         uint64_t codecConfigsSize = 0;
         bool hasMultipleCodecConfigs = false;
         bool invalidCodecConfigLogged = false;
+        bool invalidHevcLengthSizeLogged = false;
+        bool invalidMatrixLogged = false;
         uint32_t currentCodecConfigIndex = UINT32_MAX;
         Mpeg4TrackDrmInfo drmInfo;
         std::shared_ptr<SampleCache> cache = nullptr;
@@ -174,7 +176,6 @@ public:
     void GetFragmentEntry(std::vector<FragmentEntry>& entry);
     void SetDataReader(const std::shared_ptr<DemuxerDataReader> dataReader);
     void SetSeekable(const Seekable seekable);
-    bool GetHasSidx();
     bool GetHasMoof();
     int32_t GetMovieTimeScale() const;
     bool IsIsom() const { return isIsom_; }
@@ -192,13 +193,6 @@ private:
     std::shared_ptr<Track> lastTrack_;
     uint32_t currentStsdEntryIndex_ = 0;
     std::shared_ptr<Track> currentTrack_;
-
-    enum ColorRange : uint32_t {
-        UNSPECIFIED = 0,
-        MPEG = 1,
-        JPEG = 2,
-        NB = 3,
-    };
 
     struct Av3aConfigParams {
         int32_t sampleRate = 0;
@@ -243,11 +237,6 @@ private:
     };
     SidxParseContext sidxCtx_;
 
-    struct FrameRate {
-        double value;
-        std::string name;
-    };
-
     struct MvhdInfo {
         uint64_t creationTime = 0;
         uint64_t duration = 0;
@@ -268,7 +257,6 @@ private:
     bool hasMdatBox_;
     bool hasSidxBox_;
     bool isDistributedSidx_;
-    bool hasIncompleteSidxReference_;
     bool hasMoofBox_;
     bool moovFound_;
     bool allowTruncatedMoovChildren_ = false;
@@ -316,8 +304,6 @@ private:
     void NormalizeAudioAttributes(std::shared_ptr<Track> track);
     // FFmpeg probe-window emulation for AAC audio_samples_per_frame.
     void CalculateAacProbeSamplePerFrame();
-    AudioSampleFormat GetAv3aSampleFormat(int32_t bitsPerRawSample) const;
-    AudioChannelLayout GetAv3aChannelLayout(int32_t channelCount, int32_t sampleRate) const;
     void CalculateMPEG4Attributes();
     void ExportInvalidSampleEntryDefaults(std::shared_ptr<Track> track);
     void CalculateAudioTrackInfo(std::shared_ptr<Track> track);
@@ -490,7 +476,6 @@ private:
     Status ParseSdtp(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseSbgp(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseStps(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
-    Status ParseTrex(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseSidx(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseUserDataString(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);
     Status ParseUdta(MPEG4Atom currentAtom, int32_t depth, ParseContext* ctx);

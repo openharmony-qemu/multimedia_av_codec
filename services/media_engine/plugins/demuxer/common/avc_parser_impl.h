@@ -77,12 +77,6 @@ public:
         AVC_NAL_PPS = 8,
     };
 
-    enum PsSource : int8_t {
-        PS_OUT_OF_BAND = -1,
-        PS_NONE = 0,
-        PS_IN_BAND = 1,
-    };
-
 private:
     static bool ParseAvcConfigSpsRefCounts(const uint8_t *extraData, int32_t extraDataSize, size_t &offset,
         std::vector<uint32_t> &spsRefFrameCounts);
@@ -132,8 +126,6 @@ private:
 
     bool IsAnnexbFrame(const uint8_t *sample, int32_t size);
     void WriteStartCode(std::vector<uint8_t> &vec);
-    void AppendOutOfBandPs(std::vector<uint8_t> &vec, const std::vector<uint8_t> &ps);
-    void AppendNalUnit(std::vector<uint8_t> &vec, const uint8_t *data, uint32_t size, PsSource ps);
     void ConvertExtradata(uint8_t **packet, int32_t &packetSize);
     bool ConvertPacketCore(uint8_t **packet, int32_t &packetSize);
     void FilterPsFromPacket(const uint8_t *packet, int32_t packetSize);
@@ -144,10 +136,6 @@ private:
         std::vector<DataAddrInfo> &spsAddrInfoVec, std::vector<DataAddrInfo> &ppsAddrInfoVec);
     bool SaveAvcConfigPs(uint8_t *extraData, int32_t extraDataSize,
         const std::vector<DataAddrInfo> &spsAddrInfoVec, const std::vector<DataAddrInfo> &ppsAddrInfoVec);
-    void HandleNalPsState(NalUnitInfo nal);
-    void HandleNalIdrDetect(NalUnitInfo nal);
-    void InsertPsBeforeIdr(NalUnitInfo nal);
-    void HandleNal(NalUnitInfo nal);
     bool BuildAnnexbPacket(const uint8_t *packet, int32_t packetSize, PacketState &state,
         PacketOutputInfo &output);
     bool HandlePacketParameterSet(const NalUnitInfo &nal, PacketState &state,

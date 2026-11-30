@@ -40,19 +40,18 @@ constexpr uint32_t LOG_MAX_COUNT = 10; // 10 times
 
 Status DemuxerDataReader::SetDataReader(const std::shared_ptr<DataSource>& source)
 {
-    FALSE_RETURN_V_MSG_E(source != nullptr, Status::ERROR_INVALID_PARAMETER, "Source is nullptr");
+    FALSE_RETURN_V_MSG_D(source != nullptr, Status::ERROR_INVALID_PARAMETER, "Source is nullptr");
 
     dataSource_ = source;
     readCache_.clear();
     readCacheOffset_ = -1;
     readCacheSize_ = 0;
-    MEDIA_LOG_D("SetDataReader Finish");
     return Status::OK;
 }
 
 Status DemuxerDataReader::SetReadTimeoutForInitSeek(int64_t timeoutMs)
 {
-    FALSE_RETURN_V_MSG_E(timeoutMs >= 0, Status::ERROR_INVALID_PARAMETER,
+    FALSE_RETURN_V_MSG_D(timeoutMs >= 0, Status::ERROR_INVALID_PARAMETER,
         "Read timeout must be non-negative");
     readTimeoutConfigured_ = true;
     readTimeoutMs_ = timeoutMs;
@@ -72,7 +71,7 @@ bool DemuxerDataReader::IsReadTimeoutExpired()
         return false;
     }
     if (now - readStartTimeMs_ > readTimeoutMs_) {
-        MEDIA_LOG_E("Read timeout, elapsed: " PUBLIC_LOG_D64 "ms, limit: " PUBLIC_LOG_D64 "ms",
+        MEDIA_LOG_D("Read timeout: elapsedMs=" PUBLIC_LOG_D64 ", limitMs=" PUBLIC_LOG_D64,
             now - readStartTimeMs_, readTimeoutMs_);
         return true;
     }
@@ -81,9 +80,9 @@ bool DemuxerDataReader::IsReadTimeoutExpired()
 
 Status DemuxerDataReader::ReadUintData(int64_t offset, uint8_t* buffer, size_t size)
 {
-    FALSE_RETURN_V_MSG_E(offset >= 0, Status::ERROR_INVALID_PARAMETER, "Offset is invalid");
+    FALSE_RETURN_V_MSG_D(offset >= 0, Status::ERROR_INVALID_PARAMETER, "Offset is invalid");
     FALSE_RETURN_V_NOLOG(size > 0, Status::OK);
-    FALSE_RETURN_V_MSG_E(buffer != nullptr, Status::ERROR_INVALID_PARAMETER, "Buffer is nullptr");
+    FALSE_RETURN_V_MSG_D(buffer != nullptr, Status::ERROR_INVALID_PARAMETER, "Buffer is nullptr");
 
     if (size <= READ_CACHE_SIZE) {
         return ReadFromCache(offset, buffer, size);
@@ -101,7 +100,9 @@ Status DemuxerDataReader::ReadFromCache(int64_t offset, uint8_t* buffer, size_t 
             currentOffset < readCacheOffset_ + static_cast<int64_t>(readCacheSize_);
         if (!cacheHit) {
             Status ret = FillReadCache(currentOffset);
-            FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Fill read cache failed");
+            FALSE_RETURN_V_MSG_D(ret == Status::OK, ret,
+                "Fill read cache failed: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU
+                ", ret=" PUBLIC_LOG_D32, currentOffset, size, static_cast<int32_t>(ret));
             continue;
         }
 
@@ -109,7 +110,11 @@ Status DemuxerDataReader::ReadFromCache(int64_t offset, uint8_t* buffer, size_t 
         size_t available = readCacheSize_ - cacheIndex;
         size_t copySize = std::min(size - copied, available);
         auto copyRet = memcpy_s(buffer + copied, copySize, readCache_.data() + cacheIndex, copySize);
-        FALSE_RETURN_V_MSG_E(copyRet == EOK, Status::ERROR_UNKNOWN, "memcpy_s failed");
+        if (copyRet != EOK) {
+            MEDIA_LOG_E("memcpy_s failed: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU
+                ", ret=" PUBLIC_LOG_D32, currentOffset, copySize, static_cast<int32_t>(copyRet));
+            return Status::ERROR_UNKNOWN;
+        }
         copied += copySize;
     }
 
@@ -123,9 +128,9 @@ Status DemuxerDataReader::FillReadCache(int64_t offset)
     }
 
     auto bufferInfo = std::make_shared<Buffer>();
-    FALSE_RETURN_V_MSG_E(bufferInfo != nullptr, Status::ERROR_NO_MEMORY, "bufferInfo is nullptr");
+    FALSE_RETURN_V_MSG_D(bufferInfo != nullptr, Status::ERROR_NO_MEMORY, "bufferInfo is nullptr");
     auto bufferMemory = bufferInfo->WrapMemory(readCache_.data(), readCache_.size(), 0);
-    FALSE_RETURN_V_MSG_E(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "Alloc memory failed");
+    FALSE_RETURN_V_MSG_D(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "Alloc memory failed");
     
     Status ret = Status::ERROR_AGAIN;
     uint32_t count = 0;
@@ -147,9 +152,13 @@ Status DemuxerDataReader::FillReadCache(int64_t offset)
         std::this_thread::sleep_for(std::chrono::microseconds(READ_RETRY_SLEEP_TIME_US));
     }
     ret = hasProgress ? Status::OK : ret;
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read data failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret,
+        "Read data failed: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU ", ret=" PUBLIC_LOG_D32,
+        offset, readCache_.size(), static_cast<int32_t>(ret));
     readCacheSize_ = bufferMemory->GetSize();
-    FALSE_RETURN_V_MSG_E(readCacheSize_ > 0, Status::ERROR_AGAIN, "No enough data");
+    FALSE_RETURN_V_MSG_D(readCacheSize_ > 0, Status::ERROR_AGAIN,
+        "Insufficient data: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU,
+        offset, readCache_.size());
     readCacheSize_ = readCacheSize_ > readCache_.size() ? readCache_.size() : readCacheSize_;
     readCacheOffset_ = offset;
 
@@ -158,18 +167,18 @@ Status DemuxerDataReader::FillReadCache(int64_t offset)
 
 Status DemuxerDataReader::ReadFully(int64_t offset, uint8_t* buffer, size_t size)
 {
-    FALSE_RETURN_V_MSG_E(buffer != nullptr, Status::ERROR_INVALID_PARAMETER, "Buffer is nullptr");
-    FALSE_RETURN_V_MSG_E(size > 0, Status::ERROR_INVALID_PARAMETER, "Size must be greater than 0");
-    FALSE_RETURN_V_MSG_E(offset >= 0, Status::ERROR_INVALID_PARAMETER, "Offset is invalid");
+    FALSE_RETURN_V_MSG_D(buffer != nullptr, Status::ERROR_INVALID_PARAMETER, "Buffer is nullptr");
+    FALSE_RETURN_V_MSG_D(size > 0, Status::ERROR_INVALID_PARAMETER, "Size must be greater than 0");
+    FALSE_RETURN_V_MSG_D(offset >= 0, Status::ERROR_INVALID_PARAMETER, "Offset is invalid");
 
     size_t totalRead = 0;
     MediaAVCodec::AVCodecTrace trace("AVReadPacket_ReadFully");
     while (totalRead < size) {
         size_t remaining = size - totalRead;
         auto bufferInfo = std::make_shared<Buffer>();
-        FALSE_RETURN_V_MSG_E(bufferInfo != nullptr, Status::ERROR_NO_MEMORY, "bufferInfo is nullptr");
+        FALSE_RETURN_V_MSG_D(bufferInfo != nullptr, Status::ERROR_NO_MEMORY, "bufferInfo is nullptr");
         auto bufferMemory = bufferInfo->WrapMemory(buffer + totalRead, remaining, 0);
-        FALSE_RETURN_V_MSG_E(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "Alloc memory failed");
+        FALSE_RETURN_V_MSG_D(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "Alloc memory failed");
 
         Status ret = Status::ERROR_AGAIN;
         uint32_t count = 0;
@@ -194,8 +203,12 @@ Status DemuxerDataReader::ReadFully(int64_t offset, uint8_t* buffer, size_t size
         if (hasProgress) {
             continue;
         }
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read data failed");
-        FALSE_RETURN_V_MSG_E(bufferMemory->GetSize() > 0, Status::ERROR_AGAIN, "No enough data");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret,
+            "Read data failed: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU ", ret=" PUBLIC_LOG_D32,
+            offset + static_cast<int64_t>(totalRead), remaining, static_cast<int32_t>(ret));
+        FALSE_RETURN_V_MSG_D(bufferMemory->GetSize() > 0, Status::ERROR_AGAIN,
+            "Insufficient data: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU,
+            offset + static_cast<int64_t>(totalRead), remaining);
     }
 
     return Status::OK;
@@ -217,7 +230,7 @@ void DemuxerDataReader::NotifyInitializationCompleted()
 {
     initCompleted_ = true;
     if (initDownloadDataSize_ >= INIT_DOWNLOADS_DATA_SIZE_THRESHOLD) {
-        MEDIA_LOG_I("Large init size " PUBLIC_LOG_U64, initDownloadDataSize_);
+        MEDIA_LOG_D("Large init download size: bytes=" PUBLIC_LOG_U64, initDownloadDataSize_);
     }
 }
 
@@ -268,8 +281,8 @@ uint16_t DemuxerBitReader::ShowBits(uint8_t numBits)
 uint8_t DemuxerBitReader::ReadBits(uint8_t numBits)
 {
     FALSE_RETURN_V_NOLOG(numBits > 0, 0);
-    FALSE_RETURN_V(numBits <= BYTE_LENGTH, 0);
-    FALSE_RETURN_V(HasBits(numBits), 0);
+    FALSE_RETURN_V_NOLOG(numBits <= BYTE_LENGTH, 0);
+    FALSE_RETURN_V_NOLOG(HasBits(numBits), 0);
     uint8_t value = 0;
     while (numBits > 0) {
         uint8_t bitsInCurrentByte = BYTE_LENGTH - bitOffset_;
