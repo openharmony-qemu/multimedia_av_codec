@@ -302,6 +302,10 @@ bool AudioCodecWorker::HandInputBuffer(int32_t &ret)
     uint32_t inputIndex;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        if (inBufIndexQue_.empty()) {
+            AVCODEC_LOGW("input buffer queue is empty, skip this round.");
+            return false;
+        }
         inputIndex = inBufIndexQue_.front();
         inBufIndexQue_.pop();
     }

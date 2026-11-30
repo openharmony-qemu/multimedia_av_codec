@@ -438,9 +438,14 @@ bool MediaCodec::HandleOutputBufferInner(Status &ret, uint32_t &bufferStatus, ui
 
 void MediaCodec::ResetBufferStatusInfo()
 {
-    if (cachedOutputBuffer_ && outputBufferQueueProducer_) {
-        outputBufferQueueProducer_->PushBuffer(cachedOutputBuffer_, false);
+    std::shared_ptr<AVBuffer> cachedOutputBuffer;
+    {
+        AutoLock lock(cachedOutputBufferMutex_);
+        cachedOutputBuffer = cachedOutputBuffer_;
         cachedOutputBuffer_ = nullptr;
+    }
+    if (cachedOutputBuffer && outputBufferQueueProducer_) {
+        outputBufferQueueProducer_->PushBuffer(cachedOutputBuffer, false);
     }
     inputBufferEosStatus_.store(0);
     isOutputBufferAvailable_.store(true);
@@ -997,9 +1002,15 @@ Status MediaCodec::HandleOutputBufferOnce(bool &isBufferAvailable, uint32_t eosS
     Status ret = Status::OK;
     std::shared_ptr<AVBuffer> emptyOutputBuffer;
     AVBufferConfig avBufferConfig;
-    if (cachedOutputBuffer_) {
-        std::swap(emptyOutputBuffer, cachedOutputBuffer_);
-    } else {
+    bool hasCachedBuffer = false;
+    {
+        AutoLock lock(cachedOutputBufferMutex_);
+        if (cachedOutputBuffer_) {
+            std::swap(emptyOutputBuffer, cachedOutputBuffer_);
+            hasCachedBuffer = true;
+        }
+    }
+    if (!hasCachedBuffer) {
         if (isSync) {
             MediaAVCodec::AVCodecTrace traceRequestBuffer("MediaCodec::HandleOutputBufferOnce-RequestBuffer-sync");
             do {
@@ -1024,6 +1035,7 @@ Status MediaCodec::HandleOutputBufferOnce(bool &isBufferAvailable, uint32_t eosS
     if (ret == Status::ERROR_NOT_ENOUGH_DATA) {
         AVCODEC_LOGD("QueueOutputBuffer ERROR_NOT_ENOUGH_DATA");
         // To cache the empty OutputBuffer returned by RequestBuffer to improve performance
+        AutoLock lock(cachedOutputBufferMutex_);
         std::swap(emptyOutputBuffer, cachedOutputBuffer_);
     } else if (ret == Status::ERROR_AGAIN) {
         AVCODEC_LOGD("The output data is not completely read, needs to be read again");

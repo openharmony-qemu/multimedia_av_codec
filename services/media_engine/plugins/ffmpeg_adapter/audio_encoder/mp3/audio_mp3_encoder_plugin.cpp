@@ -122,7 +122,14 @@ AudioMp3EncoderPlugin::AudioMp3EncoderPlugin(const std::string& name)
     lameInfo = std::make_unique<LameInfo>();
 }
 
-AudioMp3EncoderPlugin::~AudioMp3EncoderPlugin() {}
+AudioMp3EncoderPlugin::~AudioMp3EncoderPlugin()
+{
+    std::lock_guard<std::mutex> lock(avMutex_);
+    if (lameInfo != nullptr && lameInfo->gfp != nullptr) {
+        (void)lame_close(lameInfo->gfp);
+        lameInfo->gfp = nullptr;
+    }
+}
 
 bool AudioMp3EncoderPlugin::CheckFormat()
 {
@@ -407,6 +414,9 @@ Status AudioMp3EncoderPlugin::Release()
         if (lameInitFlag == 0) {
             if (lame_init_params(lameInfo->gfp) < 0) {
                 AVCODEC_LOGE("AudioMp3EncoderPlugin Release LAME parameter initialization error");
+                (void)lame_close(lameInfo->gfp);
+                lameInfo->gfp = nullptr;
+                lameInitFlag = 0;
                 return Status::ERROR_UNKNOWN;
             }
             lameInitFlag = 1;
@@ -414,6 +424,9 @@ Status AudioMp3EncoderPlugin::Release()
         int ret = lame_encode_flush(lameInfo->gfp, lameMp3Buffer.get(), LAME_BUFFER_SIZE_DEFAULT);
         if (ret < 0) {
             AVCODEC_LOGE("AudioMp3EncoderPlugin Release lame_encode_flush error.");
+            (void)lame_close(lameInfo->gfp);
+            lameInfo->gfp = nullptr;
+            lameInitFlag = 0;
             return Status::ERROR_UNKNOWN;
         }
         (void)lame_close(lameInfo->gfp);
@@ -573,6 +586,7 @@ void AudioMp3EncoderPlugin::ConfigureCache(const std::shared_ptr<Meta>& paramete
 
 Status AudioMp3EncoderPlugin::GetParameter(std::shared_ptr<Meta>& parameter)
 {
+    CHECK_AND_RETURN_RET_LOG(parameter != nullptr, Status::ERROR_INVALID_PARAMETER, "parameter is nullptr");
     std::lock_guard<std::mutex> lock(paramMutex_);
     if (maxInputSize_ <= 0 || maxInputSize_ > INPUT_BUFFER_SIZE_DEFAULT) {
         maxInputSize_ = INPUT_BUFFER_SIZE_DEFAULT;
@@ -600,8 +614,8 @@ Status AudioMp3EncoderPlugin::Prepare()
 Status AudioMp3EncoderPlugin::Stop()
 {
     std::lock_guard<std::mutex> lock(avMutex_);
-    if (!lameInfo || !lameMp3Buffer) {
-        AVCODEC_LOGE("AudioMp3EncoderPlugin Stop lameInfo or lameMp3Buffer is nullptr");
+    if (!lameInfo || !lameMp3Buffer || !lameInfo->gfp) {
+        AVCODEC_LOGE("AudioMp3EncoderPlugin Stop lameInfo, lameMp3Buffer or gfp is nullptr");
         return Status::ERROR_NULL_POINTER;
     }
     int result = lame_encode_flush(lameInfo->gfp, lameMp3Buffer.get(), LAME_BUFFER_SIZE_DEFAULT);

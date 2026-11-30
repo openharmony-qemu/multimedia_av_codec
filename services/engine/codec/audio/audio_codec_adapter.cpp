@@ -335,6 +335,10 @@ int32_t AudioCodecAdapter::QueueInputBuffer(uint32_t index, const AVCodecBufferI
         AVCODEC_LOGE("offset could not less than 0,offset value:%{public}d.", info.offset);
         return AVCodecServiceErrCode::AVCS_ERR_INVALID_VAL;
     }
+    if (worker_ == nullptr) {
+        AVCODEC_LOGE("adapter queue input buffer error, worker not started.");
+        return AVCodecServiceErrCode::AVCS_ERR_INVALID_STATE;
+    }
     auto result = worker_->GetInputBufferInfo(index);
     if (result == nullptr) {
         AVCODEC_LOGE("getMemory failed");
@@ -376,6 +380,10 @@ int32_t AudioCodecAdapter::ReleaseOutputBuffer(uint32_t index)
     }
     CHECK_AND_RETURN_RET_LOG(audioCodec != nullptr, AVCodecServiceErrCode::AVCS_ERR_UNKNOWN,
         "adapter release buffer error, audio codec not initialized .");
+    if (worker_ == nullptr) {
+        AVCODEC_LOGE("adapter release buffer error, worker not started.");
+        return AVCodecServiceErrCode::AVCS_ERR_INVALID_STATE;
+    }
 
     auto outBufferInfo = worker_->GetOutputBufferInfo(index);
     if (outBufferInfo == nullptr) {
@@ -459,6 +467,10 @@ int32_t AudioCodecAdapter::doStart()
 int32_t AudioCodecAdapter::doResume()
 {
     AVCODEC_SYNC_TRACE;
+    if (worker_ == nullptr) {
+        AVCODEC_LOGE("adapter doResume failed, worker is nullptr.");
+        return AVCodecServiceErrCode::AVCS_ERR_INVALID_STATE;
+    }
     AVCODEC_LOGD("adapter doResume, state from %{public}s to RESUMING", stateToString(state_).data());
     state_ = CodecState::RESUMING;
     worker_->Resume();
@@ -472,6 +484,10 @@ int32_t AudioCodecAdapter::doFlush()
     AVCODEC_SYNC_TRACE;
     if (state_ != CodecState::FLUSHING) {
         AVCODEC_LOGE("doFlush failed, state_=%{public}s", stateToString(state_).data());
+        return AVCodecServiceErrCode::AVCS_ERR_INVALID_STATE;
+    }
+    if (worker_ == nullptr) {
+        AVCODEC_LOGE("doFlush failed, worker is nullptr.");
         return AVCodecServiceErrCode::AVCS_ERR_INVALID_STATE;
     }
     worker_->Pause();

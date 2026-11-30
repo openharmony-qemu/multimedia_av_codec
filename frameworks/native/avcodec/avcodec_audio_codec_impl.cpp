@@ -84,6 +84,12 @@ AVCodecAudioCodecImpl::AVCodecAudioCodecImpl()
 
 AVCodecAudioCodecImpl::~AVCodecAudioCodecImpl()
 {
+    if (implConsumer_ != nullptr) {
+        // SetBufferAvailableListener takes sptr<T>& (non-const ref), which cannot
+        // bind nullptr directly; pass an empty sptr lvalue instead.
+        sptr<Media::IConsumerListener> emptyListener;
+        implConsumer_->SetBufferAvailableListener(emptyListener);
+    }
     codecService_ = nullptr;
     AVCODEC_LOGI("AVCodecAudioCodecImpl:%{public}" PRIu64 " Instances destroy", avcodecUniqueId_);
 }
@@ -110,8 +116,10 @@ int32_t AVCodecAudioCodecImpl::Prepare()
 {
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(codecService_ != nullptr, AVCS_ERR_INVALID_STATE, "service died");
+    CHECK_AND_RETURN_RET_LOG(implBufferQueue_ != nullptr, AVCS_ERR_NO_MEMORY, "buffer queue is nullptr");
 
     implProducer_ = implBufferQueue_->GetProducer();
+    CHECK_AND_RETURN_RET_LOG(implProducer_ != nullptr, AVCS_ERR_NO_MEMORY, "get producer failed");
     codecService_->SetOutputBufferQueue(implProducer_);
     int32_t ret = codecService_->Prepare();
     CHECK_AND_RETURN_RET_LOG_LIMIT(ret != AVCS_ERR_TRY_AGAIN, AVCS_ERR_OK,
@@ -119,6 +127,7 @@ int32_t AVCodecAudioCodecImpl::Prepare()
     CHECK_AND_RETURN_RET_LOG(ret == 0, AVCS_ERR_INVALID_STATE, "prepare fail, ret:%{public}d", ret);
 
     implConsumer_ = implBufferQueue_->GetConsumer();
+    CHECK_AND_RETURN_RET_LOG(implConsumer_ != nullptr, AVCS_ERR_NO_MEMORY, "get consumer failed");
     mediaCodecProducer_ = codecService_->GetInputBufferQueue();
     CHECK_AND_RETURN_RET_LOG(mediaCodecProducer_ != nullptr, AVCS_ERR_INVALID_VAL, "mediaCodecProducer_ is nullptr");
 
@@ -196,9 +205,10 @@ int32_t AVCodecAudioCodecImpl::Reset()
     StopTask();
     ClearCache();
     ClearInputBuffer();
-    implBufferQueue_ = Media::AVBufferQueue::Create(DEFAULT_BUFFER_NUM, Media::MemoryType::SHARED_MEMORY,
+    auto newBufferQueue = Media::AVBufferQueue::Create(DEFAULT_BUFFER_NUM, Media::MemoryType::SHARED_MEMORY,
         INPUT_BUFFER_QUEUE_NAME);
-    CHECK_AND_RETURN_RET_LOG(implBufferQueue_ != nullptr, AVCS_ERR_NO_MEMORY, "failed to create buffer queue");
+    CHECK_AND_RETURN_RET_LOG(newBufferQueue != nullptr, AVCS_ERR_NO_MEMORY, "failed to create buffer queue");
+    implBufferQueue_ = newBufferQueue;
 
     inputBufferSize_ = 0;
     isSyncMode_.store(false);
@@ -211,6 +221,12 @@ int32_t AVCodecAudioCodecImpl::Release()
     AVCODEC_LOGI("Instances:%{public}" PRIu64 " Release", avcodecUniqueId_);
     CHECK_AND_RETURN_RET_LOG(codecService_ != nullptr, AVCS_ERR_INVALID_STATE, "service died");
     Stop();
+    if (implConsumer_ != nullptr) {
+        // SetBufferAvailableListener takes sptr<T>& (non-const ref), which cannot
+        // bind nullptr directly; pass an empty sptr lvalue instead.
+        sptr<Media::IConsumerListener> emptyListener;
+        implConsumer_->SetBufferAvailableListener(emptyListener);
+    }
     int32_t ret = codecService_->Release();
     inputBufferSize_ = 0;
     return ret;
@@ -314,7 +330,10 @@ int32_t AVCodecAudioCodecImpl::SetCallback(const std::shared_ptr<MediaCodecCallb
     AVCODEC_SYNC_TRACE;
     CHECK_AND_RETURN_RET_LOG(codecService_ != nullptr, AVCS_ERR_INVALID_STATE, "service died");
     CHECK_AND_RETURN_RET_LOG(callback != nullptr, AVCS_ERR_INVALID_VAL, "callback is nullptr");
-    callback_ = callback;
+    {
+        std::lock_guard lock(callbackMutex_);
+        callback_ = callback;
+    }
     std::shared_ptr<AVCodecInnerCallback> innerCallback = std::make_shared<AVCodecInnerCallback>(this);
     return codecService_->SetCallback(innerCallback);
 }
@@ -655,16 +674,26 @@ AVCodecAudioCodecImpl::AVCodecInnerCallback::AVCodecInnerCallback(AVCodecAudioCo
 
 void AVCodecAudioCodecImpl::AVCodecInnerCallback::OnError(AVCodecErrorType errorType, int32_t errorCode)
 {
-    if (impl_->callback_) {
-        impl_->callback_->OnError(errorType, errorCode);
+    std::shared_ptr<MediaCodecCallback> cb;
+    {
+        std::lock_guard lock(impl_->callbackMutex_);
+        cb = impl_->callback_;
+    }
+    if (cb) {
+        cb->OnError(errorType, errorCode);
     }
 }
 
 void AVCodecAudioCodecImpl::AVCodecInnerCallback::OnOutputFormatChanged(const Format &format)
 {
     if (!impl_->isSyncMode_.load()) {
-        if (impl_->callback_) {
-            impl_->callback_->OnOutputFormatChanged(format);
+        std::shared_ptr<MediaCodecCallback> cb;
+        {
+            std::lock_guard lock(impl_->callbackMutex_);
+            cb = impl_->callback_;
+        }
+        if (cb) {
+            cb->OnOutputFormatChanged(format);
         } else {
             AVCODEC_LOGE("receive format changed, but impl callback is nullptr");
         }
@@ -689,23 +718,38 @@ void AVCodecAudioCodecImpl::AVCodecInnerCallback::OnOutputBufferAvailable(uint32
 {
     std::shared_ptr<AVBuffer> outputBuffer;
     if (!impl_->isSyncMode_.load()) {
-        if (impl_->callback_) {
+        std::shared_ptr<MediaCodecCallback> cb;
+        {
+            std::lock_guard lock(impl_->callbackMutex_);
+            cb = impl_->callback_;
+        }
+        if (cb) {
+            if (impl_->implConsumer_ == nullptr) {
+                AVCODEC_LOGE("implConsumer_ is nullptr");
+                return;
+            }
             Media::Status ret = impl_->implConsumer_->AcquireBuffer(outputBuffer);
             if (ret != Media::Status::OK) {
                 AVCODEC_LOGE("Consumer AcquireBuffer fail,ret=%{public}d", ret);
                 return;
             }
+            uint32_t outIndex;
             {
                 std::unique_lock lock(impl_->outputMutex_);
-                impl_->outputBufferObjMap_[impl_->indexOutput_] = outputBuffer;
+                outIndex = impl_->indexOutput_;
+                impl_->outputBufferObjMap_[outIndex] = outputBuffer;
+                impl_->indexOutput_ = (outIndex >= MAX_INDEX) ? 0 : outIndex + 1;
             }
-            impl_->callback_->OnOutputBufferAvailable(impl_->indexOutput_, outputBuffer);
-            impl_->indexOutput_ = (impl_->indexOutput_ >= MAX_INDEX) ? 0 : ++impl_->indexOutput_;
+            cb->OnOutputBufferAvailable(outIndex, outputBuffer);
         }
         return;
     }
 
     AVCODEC_SYNC_TRACE;
+    if (impl_->implConsumer_ == nullptr) {
+        AVCODEC_LOGE("implConsumer_ is nullptr");
+        return;
+    }
     Media::Status ret = impl_->implConsumer_->AcquireBuffer(outputBuffer);
     if (ret != Media::Status::OK) {
         AVCODEC_LOGE("In sync mode Consumer AcquireBuffer fail,ret=%{public}d", ret);

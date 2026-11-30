@@ -44,7 +44,11 @@ Status Resample::Init(const ResamplePara &resamplePara)
         int32_t error = swr_alloc_set_opts2(&swrContext, &resamplePara_.channelLayout, resamplePara_.destFmt,
                                             resamplePara_.sampleRate, &resamplePara_.channelLayout,
                                             resamplePara_.srcFfFmt, resamplePara_.sampleRate, 0, nullptr);
-        CHECK_AND_RETURN_RET_LOG(error >= 0, Status::ERROR_UNKNOWN, "swr init error");
+        if (error < 0) {
+            MEDIA_LOG_E("swr init error");
+            swr_free(&swrContext);
+            return Status::ERROR_UNKNOWN;
+        }
         if (swr_init(swrContext) != 0) {
             MEDIA_LOG_E("swr init error");
             swr_free(&swrContext);
@@ -69,7 +73,11 @@ Status Resample::InitSwrContext(const ResamplePara &resamplePara)
     int32_t error =
         swr_alloc_set_opts2(&swrContext, &resamplePara_.channelLayout, resamplePara_.destFmt, resamplePara_.sampleRate,
                             &resamplePara_.channelLayout, resamplePara_.srcFfFmt, resamplePara_.sampleRate, 0, nullptr);
-    CHECK_AND_RETURN_RET_LOG(error >= 0, Status::ERROR_UNKNOWN, "swr init error");
+    if (error < 0) {
+        MEDIA_LOG_E("swr init error");
+        swr_free(&swrContext);
+        return Status::ERROR_UNKNOWN;
+    }
     if (swr_init(swrContext) != 0) {
         MEDIA_LOG_E("swr init error");
         swr_free(&swrContext);

@@ -123,6 +123,7 @@ private:
     std::mutex inputMutex2_;
     std::mutex outputMutex_;
     std::mutex outputMutex_2;
+    std::mutex callbackMutex_;
     std::atomic<int32_t> bufferConsumerAvailableCount_ = 0;
     std::atomic<uint32_t> indexInput_ = 0;
     std::atomic<uint32_t> indexOutput_ = 0;

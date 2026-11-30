@@ -93,7 +93,7 @@ void AudioEncPluginUnitTest::SetUp(void)
     flacFormat_.PutIntValue(MediaDescriptionKey::MD_KEY_CHANNEL_COUNT, FLAC_CHANNELS);
     flacFormat_.PutIntValue(MediaDescriptionKey::MD_KEY_AUDIO_SAMPLE_FORMAT, SAMPLE_S16LE);
     flacFormat_.PutIntValue(MediaDescriptionKey::MD_KEY_SAMPLE_RATE, FLAC_ENC_SAMPLE_RATE);
-    flacFormat_.PutIntValue(MediaDescriptionKey::MD_KEY_BITRATE, FLAC_BITRATE);
+    flacFormat_.PutLongValue(MediaDescriptionKey::MD_KEY_BITRATE, FLAC_BITRATE);
     flacFormat_.PutIntValue(MediaDescriptionKey::MD_KEY_BITS_PER_CODED_SAMPLE, SAMPLE_S16LE);
     flacFormat_.PutIntValue(MediaDescriptionKey::MD_KEY_COMPLIANCE_LEVEL, COMPLIANCE_LEVEL);
     flacFormat_.PutLongValue(MediaDescriptionKey::MD_KEY_CHANNEL_LAYOUT, AudioChannelLayout::STEREO);
