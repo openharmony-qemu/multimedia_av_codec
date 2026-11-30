@@ -64,8 +64,8 @@ private:
     sptr<IStandardAVCodecService> GetAVCodecProxy();
     sptr<IStandardAVCodecService> GetTemporaryAVCodecProxy();
     bool IsAlived();
-    static void AVCodecServerDied(pid_t pid);
-    void DoAVCodecServerDied();
+    static void AVCodecServerDied(pid_t pid, uint64_t generation);
+    void DoAVCodecServerDied(uint64_t generation);
     void CancelTimer();
     void TryReleaseResources();
     void ScheduleReleaseResources();
@@ -74,6 +74,7 @@ private:
     sptr<IStandardAVCodecService> avCodecProxy_ = nullptr;
     sptr<AVCodecListenerStub> listenerStub_ = nullptr;
     sptr<AVCodecDeathRecipient> deathRecipient_ = nullptr;
+    uint64_t proxyGeneration_ = 0;
 
 #ifdef SUPPORT_CODEC
     std::list<std::shared_ptr<ICodecService>> codecClientList_;

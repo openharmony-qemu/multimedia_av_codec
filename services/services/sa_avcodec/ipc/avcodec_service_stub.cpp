@@ -211,14 +211,15 @@ int32_t AVCodecServiceStub::GetSystemAbility(MessageParcel &data, MessageParcel 
     AVCodecSystemAbility id = static_cast<AVCodecSystemAbility>(data.ReadInt32());
     sptr<IRemoteObject> stubObj = nullptr;
     int32_t ret = GetSubSystemAbility(id, stubObj);
-    if (ret == AVCS_ERR_OK && stubObj != nullptr && !IsDeathListenerRegistered(pid)) {
+    bool registered = (ret == AVCS_ERR_OK) && (stubObj != nullptr) && IsDeathListenerRegistered(pid);
+    bool writeRet = stubObj == nullptr;
+    writeRet = writeRet || (registered && reply.WriteRemoteObject(stubObj));
+    writeRet = writeRet && reply.WriteInt32(ret);
+    if (!writeRet) {
+        reply.FlushBuffer();
         DestroyStub(id, stubObj);
-        stubObj = nullptr;
-        ret = AVCS_ERR_INVALID_OPERATION;
+        return AVCS_ERR_UNKNOWN;
     }
-
-    (void)reply.WriteRemoteObject(stubObj);
-    (void)reply.WriteInt32(ret);
 
     return AVCS_ERR_OK;
 }

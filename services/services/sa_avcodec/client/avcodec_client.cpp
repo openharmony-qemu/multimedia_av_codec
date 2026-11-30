@@ -277,7 +277,8 @@ sptr<IStandardAVCodecService> AVCodecClient::GetAVCodecProxy()
     sptr<AVCodecDeathRecipient> deathRecipient = new (std::nothrow) AVCodecDeathRecipient(pid);
     CHECK_AND_RETURN_RET_LOG(deathRecipient != nullptr, nullptr, "Failed to create AVCodecDeathRecipient");
 
-    deathRecipient->SetNotifyCb(std::bind(&AVCodecClient::AVCodecServerDied, std::placeholders::_1));
+    const uint64_t generation = ++proxyGeneration_;
+    deathRecipient->SetNotifyCb(std::bind(&AVCodecClient::AVCodecServerDied, std::placeholders::_1, generation));
     CHECK_AND_RETURN_RET_LOG(object->AddDeathRecipient(deathRecipient), nullptr, "Failed to add deathRecipient");
 
     int32_t ret = avCodecProxy->Init(listenerStub->AsObject());
@@ -312,19 +313,22 @@ sptr<IStandardAVCodecService> AVCodecClient::GetTemporaryAVCodecProxy()
     return avCodecProxy;
 }
 
-void AVCodecClient::AVCodecServerDied(pid_t pid)
+void AVCodecClient::AVCodecServerDied(pid_t pid, uint64_t generation)
 {
     std::lock_guard<std::mutex> lock(g_avCodecClientMutex);
     CHECK_AND_RETURN_LOG(!g_isDestructed, "AVCodecClient is destructed");
 
     AVCODEC_LOGE("AVCodec service is died, pid:%{public}d!", pid);
-    g_avCodecClientInstance.DoAVCodecServerDied();
+    g_avCodecClientInstance.DoAVCodecServerDied(generation);
     FaultEventWrite(FaultType::FAULT_TYPE_CRASH, "AVCodec service is died", "AVCodecClient");
 }
 
-void AVCodecClient::DoAVCodecServerDied()
+void AVCodecClient::DoAVCodecServerDied(uint64_t generation)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    CHECK_AND_RETURN_LOGD(generation == proxyGeneration_,
+                          "Ignore stale death callback, generation:%{public}" PRIu64 ", current:%{public}" PRIu64,
+                          generation, proxyGeneration_);
     CancelTimer();
     if (avCodecProxy_ != nullptr) {
         (void)avCodecProxy_->AsObject()->RemoveDeathRecipient(deathRecipient_);
