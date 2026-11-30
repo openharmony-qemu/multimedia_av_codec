@@ -413,6 +413,7 @@ group("av_codec_fuzz_test") {
       "fuzztest/encoderconfigure_fuzzer:EncoderConfigureFuzzTest",
       "fuzztest/encoderinner_fuzzer:EncoderInnerFuzzTest",
       "fuzztest/encoderdual_fuzzer:EncoderDualFuzzTest",
+      "fuzztest/videodec_reclaim_fuzzer:VideoDecReclaimFuzzTest",
       "fuzztest/video_encoder_dual_output_fuzzer:VideoEncoderDualOutputFuzzTest",
       "fuzztest/encodersetparameter_fuzzer:EncoderSetParameterFuzzTest",
       "fuzztest/fcodecsurfaceconfigure_fuzzer:FCodecSurfaceConfigureFuzzTest",

@@ -1,0 +1,87 @@
+# Copyright (c) 2026 Huawei Device Co., Ltd.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+#####################hydra-fuzz###################
+import("//build/config/features.gni")
+import("//build/test.gni")
+import("//foundation/multimedia/av_codec/config.gni")
+module_output_path = "av_codec/av_codec"
+MEDIA_ROOT_DIR = "//foundation/multimedia/av_codec/"
+
+##############################fuzztest##########################################
+ohos_fuzztest("VideoDecReclaimFuzzTest") {
+  module_out_path = module_output_path
+  fuzz_config_file = "$MEDIA_ROOT_DIR/test/fuzztest/videodec_reclaim_fuzzer"
+  include_dirs = [
+    "$MEDIA_ROOT_DIR/interfaces/inner_api/native",
+    "$MEDIA_ROOT_DIR/interfaces/kits/c",
+    "$MEDIA_ROOT_DIR/frameworks/native/avcodec",
+    "$MEDIA_ROOT_DIR/services/dfx/include",
+    "$MEDIA_ROOT_DIR/services/include",
+    "$MEDIA_ROOT_DIR/services/utils/include",
+    "$MEDIA_ROOT_DIR/test/fuzztest/videodec_reclaim_fuzzer",
+  ]
+  cflags = [
+    "-g",
+    "-O0",
+    "-std=c++17",
+    "-Wno-unused-variable",
+    "-fno-omit-frame-pointer",
+  ]
+  sources = [
+    "videodec_reclaim_fuzzer.cpp",
+    "$MEDIA_ROOT_DIR/frameworks/native/avcodec/avcodec_external_comm.cpp",
+    "$MEDIA_ROOT_DIR/frameworks/native/avcodec/avcodec_video_decoder_impl.cpp",
+    "$MEDIA_ROOT_DIR/services/services/sa_avcodec/ipc/avcodec_service_proxy.cpp",
+    "$MEDIA_ROOT_DIR/services/utils/thread_utils.cpp",
+  ]
+
+  deps = [
+    "$MEDIA_ROOT_DIR/interfaces/inner_api/native:av_codec_client",
+    "$MEDIA_ROOT_DIR/interfaces/kits/c:native_media_codecbase",
+    "$MEDIA_ROOT_DIR/interfaces/kits/c:native_media_vdec",
+    "$MEDIA_ROOT_DIR/interfaces/kits/c:native_media_venc",
+    "$MEDIA_ROOT_DIR/services/dfx:av_codec_service_dfx",
+    "$MEDIA_ROOT_DIR/services/utils:av_codec_service_utils",
+  ]
+
+  external_deps = [
+    "bounds_checking_function:libsec_shared",
+    "c_utils:utils",
+    "graphic_surface:surface",
+    "hilog:libhilog",
+    "hitrace:hitrace_meter",
+    "ipc:ipc_single",
+    "media_foundation:media_foundation",
+    "media_foundation:native_media_core",
+  ]
+
+  if (av_codec_support_drm) {
+    external_deps += [
+      "drm_framework:drm_framework",
+      "drm_framework:native_drm",
+    ]
+  }
+
+  resource_config_file =
+      "$MEDIA_ROOT_DIR/test/moduletest/resources/ohos_test.xml"
+}
+
+group("fuzztest") {
+  testonly = true
+  deps = []
+
+  deps += [
+    ":VideoDecReclaimFuzzTest",
+  ]
+}
