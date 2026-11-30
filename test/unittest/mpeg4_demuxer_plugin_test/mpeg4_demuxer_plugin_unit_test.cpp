@@ -15379,4 +15379,37 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_LoadAndReb
     EXPECT_EQ(RebootWithResniff(manager, streamDemuxer), FFMPEG_MP4_PLUGIN_NAME);
 }
 
+/**
+ * @tc.name: Mpeg4SampleBufferPool_Acquire_NoMemoryReturnsNull_001
+ * @tc.desc: Verify Acquire returns nullptr and leaves capacity untouched when the allocation fails, and the pool
+ *           keeps working afterwards and still recycles buffers
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4SampleBufferPool_Acquire_NoMemoryReturnsNull_001, TestSize.Level1)
+{
+    auto& pool = Plugins::MPEG4::Mpeg4SampleBufferPool::Instance();
+    pool.Clear();
+    size_t capacity = 0;
+    uint8_t* buffer = pool.Acquire(4096, capacity);
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_EQ(capacity, 4096U);
+    // Beyond the process address space, so the allocation fails regardless of the overcommit policy.
+    const size_t impossibleSize = sizeof(size_t) == 4 ? static_cast<size_t>(0xFFFF0000U)
+                                                      : static_cast<size_t>(1ULL << 62);
+    size_t failedCapacity = 123;
+    EXPECT_EQ(pool.Acquire(impossibleSize, failedCapacity), nullptr);
+    EXPECT_EQ(failedCapacity, 123U);
+    size_t secondCapacity = 0;
+    uint8_t* second = pool.Acquire(2048, secondCapacity);
+    ASSERT_NE(second, nullptr);
+    pool.Recycle(buffer, capacity);
+    size_t reusedCapacity = 0;
+    uint8_t* reused = pool.Acquire(1024, reusedCapacity);
+    ASSERT_NE(reused, nullptr);
+    EXPECT_EQ(reused, buffer);
+    EXPECT_EQ(reusedCapacity, 4096U);
+    pool.Recycle(second, secondCapacity);
+    pool.Recycle(reused, reusedCapacity);
+    pool.Clear();
+}
 } // namespace OHOS
