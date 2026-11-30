@@ -15602,6 +15602,7 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetCacheLimit_TakesEffec
 
 namespace {
 constexpr int32_t GATE_WAIT_SECONDS = 5;
+constexpr int32_t STATUS_NOT_RETURNED = -1;
 constexpr size_t SPLIT_HEAD_BYTES = 16;
 
 // Counts how many ReadAt calls are in flight at once across the data sources that share it.
@@ -15839,6 +15840,16 @@ void ReadSplitVideoSamples(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, ui
     }
 }
 
+void ReadSampleOnThread(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, uint32_t trackId,
+    const std::shared_ptr<MediaAVBuffer>& buffer, std::atomic<int32_t>& status)
+{
+    status.store(static_cast<int32_t>(plugin->ReadSample(trackId, buffer)));
+}
+
+void ResetOnThread(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, std::atomic<int32_t>& status)
+{
+    status.store(static_cast<int32_t>(plugin->Reset()));
+}
 } // namespace
 
 /**
@@ -15933,5 +15944,92 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CacheSamples_ConcurrentS
     EXPECT_EQ(audioCount, static_cast<int64_t>(reference.audio.size()));
     EXPECT_EQ(audio, reference.audio);
     plugin->Reset();
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_WebVttTailProbe_SerializedWithSampleRead_001
+ * @tc.desc: Verify a WebVTT tail probe parked inside its read excludes the sample read of another track,
+ *           and Reset waits for the probe instead of running against it
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_WebVttTailProbe_SerializedWithSampleRead_001, TestSize.Level1)
+{
+    auto data = ReadFileBytes(TEST_MP4_PATH_WEBVTT);
+    ASSERT_FALSE(data.empty());
+    auto flights = std::make_shared<ReadAtFlightCounter>();
+    auto sampleSource = std::make_shared<GatedReadAtDataSource>(data, flights);
+    auto probeSource = std::make_shared<GatedReadAtDataSource>(data, flights);
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    MediaInfo mediaInfo;
+    ASSERT_EQ(plugin->SetDataSource(sampleSource), Status::OK);
+    ASSERT_EQ(plugin->GetMediaInfo(mediaInfo), Status::OK);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    const uint32_t textTrackId = FindTrackByMime(mediaInfo, WEBVTT_MIME);
+    const uint32_t videoTrackId = FindFirstVideoTrack(mediaInfo, selectedTrackIds);
+    ASSERT_NE(textTrackId, INVALID_TRACK_ID);
+    ASSERT_NE(videoTrackId, INVALID_TRACK_ID);
+    auto textTrack = plugin->FindTrackById(static_cast<int32_t>(textTrackId));
+    ASSERT_NE(textTrack, nullptr);
+    ASSERT_NE(textTrack->sampleHelper->dataReader_, nullptr);
+    // Only the shared reader (tail probe and codec heuristics) goes through the second source.
+    textTrack->sampleHelper->dataReader_->dataSource_ = probeSource;
+    AVBufferWrapper textBuffer(0);
+    AVBufferWrapper videoBuffer(0);
+    std::atomic<int32_t> textStatus {STATUS_NOT_RETURNED};
+    std::atomic<int32_t> videoStatus {STATUS_NOT_RETURNED};
+    std::atomic<int32_t> resetStatus {STATUS_NOT_RETURNED};
+    probeSource->Arm();
+    std::thread textThread(ReadSampleOnThread, plugin, textTrackId, textBuffer.mediaAVBuffer, std::ref(textStatus));
+    // Only EXPECT from here on: every thread must be started, released and joined.
+    const bool held = probeSource->WaitHeld();
+    std::thread videoThread(ReadSampleOnThread, plugin, videoTrackId, videoBuffer.mediaAVBuffer,
+        std::ref(videoStatus));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // While the probe read is parked nothing else may reach the data source: the video read waits.
+    EXPECT_TRUE(held);
+    EXPECT_EQ(flights->maxInFlight.load(), 1);
+    EXPECT_EQ(videoStatus.load(), STATUS_NOT_RETURNED);
+    std::thread resetThread(ResetOnThread, plugin, std::ref(resetStatus));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(resetStatus.load(), STATUS_NOT_RETURNED);
+    probeSource->Release();
+    textThread.join();
+    videoThread.join();
+    resetThread.join();
+    EXPECT_EQ(textStatus.load(), static_cast<int32_t>(Status::OK));
+    EXPECT_EQ(videoStatus.load(), static_cast<int32_t>(Status::OK));
+    EXPECT_EQ(resetStatus.load(), static_cast<int32_t>(Status::OK));
+    EXPECT_LE(flights->maxInFlight.load(), 1);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_WebVttTailProbe_TailCueDuration_001
+ * @tc.desc: Verify the last WebVTT cue of the stream still gets its duration from the tail probe
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_WebVttTailProbe_TailCueDuration_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    int fd = -1;
+    MediaInfo mediaInfo;
+    InitPlugin(TEST_MP4_PATH_WEBVTT, plugin, fd, mediaInfo);
+    const uint32_t textTrackId = FindTrackByMime(mediaInfo, WEBVTT_MIME);
+    ASSERT_NE(textTrackId, INVALID_TRACK_ID);
+    ASSERT_EQ(plugin->SelectTrack(textTrackId), Status::OK);
+    int64_t mediaDurationUs = 0;
+    ASSERT_TRUE(mediaInfo.general.Get<Tag::MEDIA_DURATION>(mediaDurationUs));
+    std::vector<std::vector<uint8_t>> samples;
+    AVBufferWrapper buffer(0);
+    TrackReadState state;
+    ASSERT_NE(ReadTrackPayloads(plugin, textTrackId, buffer.mediaAVBuffer, MAX_WEBVTT_SAMPLE_READ_COUNT, samples,
+        state), -1);
+    EXPECT_TRUE(state.eos);
+    EXPECT_FALSE(samples.empty());
+    // The last cue ends with the media (track header duration, rounded) instead of keeping its
+    // nominal short duration.
+    EXPECT_GE(state.lastPts + state.lastDuration, mediaDurationUs);
+    EXPECT_LE(state.lastPts + state.lastDuration, mediaDurationUs + 1000);
+    plugin->Reset();
+    close(fd);
 }
 } // namespace OHOS

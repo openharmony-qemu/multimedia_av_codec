@@ -5504,6 +5504,9 @@ Status MPEG4DemuxerPlugin::UpdateWebVttCachedSampleDuration(const WebVttReadCont
     WebVttTailDurationContext tailContext {
         mediaInfo_, context.track, context.trackId, nextSampleIndex, movieTimeScale_
     };
+    // The probe reads through the shared DemuxerDataReader, which is not thread safe: keep it
+    // exclusive with the sample reads of the other tracks.
+    std::lock_guard<std::mutex> sLock(syncMutex_);
     (void)UpdateWebVttTailDurationFromStream(tailContext, cacheSample->sample);
     return Status::OK;
 }
@@ -5527,6 +5530,7 @@ Status MPEG4DemuxerPlugin::ReadAndCacheWebVttSample(const WebVttReadContext& con
         WebVttTailDurationContext tailContext {
             mediaInfo_, context.track, context.trackId, context.track->currentSampleIndex + 1, movieTimeScale_
         };
+        std::lock_guard<std::mutex> sLock(syncMutex_);
         (void)UpdateWebVttTailDurationFromStream(tailContext, tempSample->sample);
     } else {
         ret = UpdateWebVttCachedSampleDuration(context, tempSample, context.track->currentSampleIndex + 1);
