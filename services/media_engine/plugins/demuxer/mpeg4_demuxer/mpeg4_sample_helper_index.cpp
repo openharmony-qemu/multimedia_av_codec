@@ -1610,9 +1610,13 @@ uint64_t MPEG4SampleHelper::CountSttsSamples() const
     return totalSttsSamples;
 }
 
-MPEG4SampleHelper::SampleIndexBuildContext MPEG4SampleHelper::CreateSampleIndexBuildContext() const
+Status MPEG4SampleHelper::CreateSampleIndexBuildContext(SampleIndexBuildContext& buildCtx) const
 {
-    SampleIndexBuildContext buildCtx;
+    // Same four-table guard as CreateInitialCursor(): a fragmented track whose stts lists samples but
+    // that lacks one of the tables would otherwise index into an empty vector below.
+    FALSE_RETURN_V_NOLOG(!sttsEntry_.empty() && !stscEntry_.empty() && !chunkOffsets_.empty() &&
+        !sampleSizes_.empty(), Status::ERROR_INVALID_DATA);
+    buildCtx = SampleIndexBuildContext {};
     buildCtx.currentOffset = chunkOffsets_[0];
     buildCtx.currentDts = editListEntries_.empty() ? -timeOffset_ - dtsShift_ : -dtsShift_;
     buildCtx.remainSamples = static_cast<int64_t>(stscEntry_[buildCtx.stscIndex].count);
@@ -1621,7 +1625,7 @@ MPEG4SampleHelper::SampleIndexBuildContext MPEG4SampleHelper::CreateSampleIndexB
         buildCtx.cttsSamplesRemaining = cttsEntry_[0].count;
         buildCtx.cttsDelta = cttsEntry_[0].delta;
     }
-    return buildCtx;
+    return Status::OK;
 }
 
 Status MPEG4SampleHelper::ConsumeCttsSamples(SampleIndexBuildContext& buildCtx, uint32_t sampleCount,
@@ -1772,7 +1776,9 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
     FALSE_RETURN_V_MSG_E(CanAllocateBytes(denseBytes), Status::ERROR_NO_MEMORY,
         "Allocate dense sample index failed, count=" PUBLIC_LOG_U64, expectedSampleCount);
     sampleIndexEntry_.reserve(static_cast<size_t>(expectedSampleCount));
-    SampleIndexBuildContext buildCtx = CreateSampleIndexBuildContext();
+    SampleIndexBuildContext buildCtx;
+    FALSE_RETURN_V_MSG_E(CreateSampleIndexBuildContext(buildCtx) == Status::OK, Status::ERROR_INVALID_DATA,
+        "Sample tables are incomplete for the dense index");
     for (const auto& sttsEntry : sttsEntry_) {  // 遍历sttsEntry
         FALSE_RETURN_V_MSG_E(sttsEntry.count > 0 && sttsEntry.count <= expectedSampleCount,
             Status::ERROR_INVALID_DATA, "Invalid stts sample count");

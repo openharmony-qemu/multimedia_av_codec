@@ -149,9 +149,10 @@ private:
     std::vector<uint32_t> selectedTrackIds_ = {};
     MediaInfo mediaInfo_;
     std::shared_ptr<Meta> userformat_ = nullptr;
-    uint32_t cachelimitSize_ = 0;
+    // SetCacheLimit() updates these without readConfigMutex_ while sync and seek paths read them.
+    std::atomic<uint32_t> cachelimitSize_ {0};
     bool outOfLimit_ = false;
-    bool setLimitByUser_ = false;
+    std::atomic<bool> setLimitByUser_ {false};
     bool readToEnd_ = false;
     std::atomic<bool> isInterruptNeeded_{false};
 
@@ -171,7 +172,10 @@ private:
     bool streamParserInited_ {false};
     std::vector<uint32_t> avTrackIds_ {};
     std::map<int32_t, std::shared_ptr<Sample>> firstFrameMap_ {};
+    // Samples split by a short output buffer. Leaf mutex: the concurrent sync ReadSample tree is the
+    // only runtime reader/writer; the lifecycle clears already hold sharedMutex_ exclusively.
     std::unordered_map<uint32_t, std::shared_ptr<MPEG4Sample>> cacheSamples_ {};
+    std::mutex cacheSamplesMutex_ {};
     std::unordered_map<uint32_t, std::shared_ptr<MPEG4Sample>> pendingWebVttSamples_ {};
     std::unique_ptr<MpegAudioParserStates> mpegAudioParserStates_ {nullptr};
     std::mutex mpegAudioParserMutex_ {};
@@ -464,13 +468,13 @@ private:
     std::map<int32_t, std::vector<int32_t>> referenceIdsMap_ {};
     
     void ResetParametersOfPTSAndIndexConversion();
-    uint32_t GetSampleCount(uint32_t trackIndex);
+    Status GetSampleCount(uint32_t trackIndex, uint32_t& sampleCount);
     Status GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode mode, uint32_t trackIndex,
-        int64_t absolutePTS, uint32_t sampleIndex);
+        int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
     Status ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
-        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex);
+        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
     Status ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
-        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex);
+        IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
     void ProcessConversionByMode(IndexAndPTSConversionMode mode, int64_t pts, int64_t absolutePTS,
         uint32_t sampleIndex);
     Status UpdatePTSBySttsAndCtts(int64_t& pts, int64_t dts, int32_t timeScale,

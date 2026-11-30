@@ -767,16 +767,17 @@ Status MPEG4DemuxerPlugin::GetIndexByRelativePresentationTimeUs(const uint32_t t
     uint32_t trackCount = static_cast<uint32_t>(CountTracks());
     FALSE_RETURN_V_MSG_E(trackIndex < trackCount, Status::ERROR_INVALID_DATA, "Track is out of range");
 
-    uint32_t sampleCount = GetSampleCount(trackIndex);
-    FALSE_RETURN_V_MSG_E(sampleCount <= REFERENCE_PARSER_PTS_LIST_UPPER_LIMIT, Status::ERROR_INVALID_DATA,
-        "Sample count exceeds limit");
+    uint32_t sampleCount = 0;
+    FALSE_RETURN_V_MSG_E(GetSampleCount(trackIndex, sampleCount) == Status::OK && sampleCount > 0 &&
+        sampleCount <= REFERENCE_PARSER_PTS_LIST_UPPER_LIMIT, Status::ERROR_INVALID_DATA,
+        "Sample count is invalid");
     FALSE_RETURN_V_MSG_E(relativePresentationTimeUs <= static_cast<uint64_t>(INT64_MAX),
         Status::ERROR_INVALID_DATA, "Relative PTS is out of range");
     
     ResetParametersOfPTSAndIndexConversion();
     // Obtain the absolute pts of the first sample
     Status ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, trackIndex,
-        static_cast<int64_t>(relativePresentationTimeUs), index);
+        static_cast<int64_t>(relativePresentationTimeUs), index, sampleCount);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN,
         "Failed to get the absolute pts of the first sample");
     FALSE_RETURN_V_MSG_E(absolutePTSOfIndexZero_ != INT64_MAX, Status::ERROR_INVALID_DATA,
@@ -787,7 +788,7 @@ Status MPEG4DemuxerPlugin::GetIndexByRelativePresentationTimeUs(const uint32_t t
         absolutePTSOfIndexZero_, &absolutePTS), Status::ERROR_INVALID_DATA, "Absolute PTS overflow");
 
     ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::RELATIVEPTS_TO_INDEX, trackIndex,
-        absolutePTS, index);
+        absolutePTS, index, sampleCount);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to get pts");
 
     FALSE_RETURN_V_MSG_E(absolutePTS >= minRelativePTS_ && absolutePTS <= maxRelativePTS_, Status::ERROR_INVALID_DATA,
@@ -814,20 +815,21 @@ Status MPEG4DemuxerPlugin::GetRelativePresentationTimeUsByIndex(const uint32_t t
     FALSE_RETURN_V_MSG_E(trackIndex < trackCount, Status::ERROR_INVALID_DATA, "Track is out of range");
     
     FALSE_RETURN_V_MSG_E(index < UINT32_MAX, Status::ERROR_INVALID_DATA, "Index is out of range");
-    uint32_t sampleCount = GetSampleCount(trackIndex);
-    FALSE_RETURN_V_MSG_E(sampleCount <= REFERENCE_PARSER_PTS_LIST_UPPER_LIMIT, Status::ERROR_INVALID_DATA,
-        "Sample count exceeds limit");
+    uint32_t sampleCount = 0;
+    FALSE_RETURN_V_MSG_E(GetSampleCount(trackIndex, sampleCount) == Status::OK && sampleCount > 0 &&
+        sampleCount <= REFERENCE_PARSER_PTS_LIST_UPPER_LIMIT, Status::ERROR_INVALID_DATA,
+        "Sample count is invalid");
     FALSE_RETURN_V_MSG_E(index + 1 <= sampleCount, Status::ERROR_INVALID_DATA, "Index is out of range");
     
     ResetParametersOfPTSAndIndexConversion();
     // Obtain the absolute pts of the first sample
     Status ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, trackIndex,
-        static_cast<int64_t>(relativePresentationTimeUs), index);
+        static_cast<int64_t>(relativePresentationTimeUs), index, sampleCount);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN,
         "Failed to get the absolute pts of the first sample");
 
     ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::INDEX_TO_RELATIVEPTS, trackIndex,
-        static_cast<int64_t>(relativePresentationTimeUs), index);
+        static_cast<int64_t>(relativePresentationTimeUs), index, sampleCount);
     FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to get pts");
 
     // The heap keeps min(converted samples, index + 1): reject an unconverted or under-converted index.
@@ -841,11 +843,11 @@ Status MPEG4DemuxerPlugin::GetRelativePresentationTimeUsByIndex(const uint32_t t
     return Status::OK;
 }
 
-uint32_t MPEG4DemuxerPlugin::GetSampleCount(uint32_t trackIndex)
+Status MPEG4DemuxerPlugin::GetSampleCount(uint32_t trackIndex, uint32_t& sampleCount)
 {
     std::shared_ptr<MPEG4AtomParser::Track> track = FindTrackById(trackIndex);
-    FALSE_RETURN_V_MSG_E(track && track->sampleHelper, 0, "firstTrack_ is nullptr");
-    return track->sampleHelper->CalculateSampleCount();
+    FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "firstTrack_ is nullptr");
+    return track->sampleHelper->CalculateSampleCount(sampleCount);
 }
 
 void MPEG4DemuxerPlugin::ResetParametersOfPTSAndIndexConversion()
@@ -860,7 +862,7 @@ void MPEG4DemuxerPlugin::ResetParametersOfPTSAndIndexConversion()
 }
 
 Status MPEG4DemuxerPlugin::GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode mode, uint32_t trackIndex,
-    int64_t absolutePTS, uint32_t sampleIndex)
+    int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount)
 {
     std::shared_ptr<MPEG4AtomParser::Track> track = FindTrackById(trackIndex);
     FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
@@ -869,12 +871,12 @@ Status MPEG4DemuxerPlugin::GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConv
     FALSE_RETURN_V_MSG_E(sttsEnrtyCount != 0, Status::ERROR_INVALID_DATA, "sttsEnrtyCount is empty");
     uint32_t cttsEnrtyCount = track->sampleHelper->GetCttsEntryCount();
 
-    return (cttsEnrtyCount == 0) ? ConvertPTSAndIndexOnlyByStts(track, mode, absolutePTS, sampleIndex) :
-        ConvertPTSAndIndexBySttsAndCtts(track, mode, absolutePTS, sampleIndex);
+    return (cttsEnrtyCount == 0) ? ConvertPTSAndIndexOnlyByStts(track, mode, absolutePTS, sampleIndex, sampleCount) :
+        ConvertPTSAndIndexBySttsAndCtts(track, mode, absolutePTS, sampleIndex, sampleCount);
 }
 
 Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
-    IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex)
+    IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount)
 {
     MEDIA_LOG_I("absolutePTS is " PUBLIC_LOG_D64 ", sampleIndex is " PUBLIC_LOG_U32, absolutePTS, sampleIndex);
     FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
@@ -888,7 +890,9 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MP
     int64_t pts = 0;
     int64_t dts = 0;
 
-    while (sttsEntryIndex < sttsEntryCount) {
+    // Iteration budget: the loop follows the stts counts, which were validated to sum up to sampleCount.
+    for (uint32_t visited = 0; sttsEntryIndex < sttsEntryCount; ++visited) {
+        FALSE_RETURN_V_MSG_E(visited < sampleCount, Status::ERROR_INVALID_DATA, "stts loop over budget");
         FALSE_RETURN_V_MSG_E(ConvertTrackTimeToUs(dts, timeScale, pts) == Status::OK,
             Status::ERROR_INVALID_DATA, "Convert dts to pts failed");
         ProcessConversionByMode(mode, pts, absolutePTS, sampleIndex);
@@ -913,7 +917,7 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MP
 }
 
 Status MPEG4DemuxerPlugin::ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
-    IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex)
+    IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount)
 {
     FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
 
@@ -932,7 +936,9 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr
     int64_t pts = 0;
     int64_t dts = 0;
 
-    while (sttsEntryIndex < sttsEntryCount && cttsEntryIndex < cttsEntryCount) {
+    // Iteration budget: the loop follows the stts counts, which were validated to sum up to sampleCount.
+    for (uint32_t visited = 0; sttsEntryIndex < sttsEntryCount && cttsEntryIndex < cttsEntryCount; ++visited) {
+        FALSE_RETURN_V_MSG_E(visited < sampleCount, Status::ERROR_INVALID_DATA, "stts loop over budget");
         if (sampleCountOfCurrentCttsEntry == 0) {
             cttsEntryIndex++;
             if (cttsEntryIndex >= cttsEntryCount) {

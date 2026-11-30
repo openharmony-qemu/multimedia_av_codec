@@ -2485,7 +2485,7 @@ Status MPEG4DemuxerPlugin::SetDataSource(const std::shared_ptr<DataSource>& sour
     ret = PrepareTrackMetadata();
     FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "PrepareTrackMetadata failed");
 
-    cachelimitSize_ = DEFAULT_CACHE_LIMIT;
+    cachelimitSize_.store(DEFAULT_CACHE_LIMIT, std::memory_order_relaxed);
     inited_ = true;
     MEDIA_LOG_I("Out");
     return Status::OK;
@@ -4544,9 +4544,16 @@ Status MPEG4DemuxerPlugin::ProcessWebVTTSample(std::shared_ptr<MPEG4Sample> mpeg
 Status MPEG4DemuxerPlugin::ReadSampleData(
     std::shared_ptr<MPEG4Sample>& mpeg4Sample, const SampleReadInfo& sampleInfo)
 {
-    auto it = cacheSamples_.find(sampleInfo.trackId);
-    if (it != cacheSamples_.end()) {
-        mpeg4Sample = it->second;
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> cacheLock(cacheSamplesMutex_);
+        auto it = cacheSamples_.find(sampleInfo.trackId);
+        if (it != cacheSamples_.end()) {
+            mpeg4Sample = it->second;
+            cached = true;
+        }
+    }
+    if (cached) {
         return Status::OK;
     }
     auto sample = std::make_shared<Sample>();
@@ -5255,10 +5262,12 @@ Status MPEG4DemuxerPlugin::AddSampleToCacheQueue(std::shared_ptr<Sample> sample,
 Status MPEG4DemuxerPlugin::CheckCacheDataLimit(uint32_t trackId)
 {
     if (!outOfLimit_) {
+        uint32_t limitSize = cachelimitSize_.load(std::memory_order_relaxed);
         auto cacheDataSize = GetTrackCacheDataSize(trackId);
-        if (cacheDataSize > cachelimitSize_) {
+        if (cacheDataSize > limitSize) {
             MEDIA_LOG_W("Track " PUBLIC_LOG_U32 " cache out of limit: " PUBLIC_LOG_U32 "/" PUBLIC_LOG_U32 ", by user "
-                PUBLIC_LOG_D32, trackId, cacheDataSize, cachelimitSize_, static_cast<int32_t>(setLimitByUser_));
+                PUBLIC_LOG_D32, trackId, cacheDataSize, limitSize,
+                static_cast<int32_t>(setLimitByUser_.load(std::memory_order_relaxed)));
             outOfLimit_ = true;
         }
     }
@@ -5495,6 +5504,9 @@ Status MPEG4DemuxerPlugin::UpdateWebVttCachedSampleDuration(const WebVttReadCont
     WebVttTailDurationContext tailContext {
         mediaInfo_, context.track, context.trackId, nextSampleIndex, movieTimeScale_
     };
+    // The probe reads through the shared DemuxerDataReader, which is not thread safe: keep it
+    // exclusive with the sample reads of the other tracks.
+    std::lock_guard<std::mutex> sLock(syncMutex_);
     (void)UpdateWebVttTailDurationFromStream(tailContext, cacheSample->sample);
     return Status::OK;
 }
@@ -5518,6 +5530,7 @@ Status MPEG4DemuxerPlugin::ReadAndCacheWebVttSample(const WebVttReadContext& con
         WebVttTailDurationContext tailContext {
             mediaInfo_, context.track, context.trackId, context.track->currentSampleIndex + 1, movieTimeScale_
         };
+        std::lock_guard<std::mutex> sLock(syncMutex_);
         (void)UpdateWebVttTailDurationFromStream(tailContext, tempSample->sample);
     } else {
         ret = UpdateWebVttCachedSampleDuration(context, tempSample, context.track->currentSampleIndex + 1);
@@ -5840,7 +5853,10 @@ Status MPEG4DemuxerPlugin::WriteConvertedSampleToBuffer(uint32_t trackIndex, con
         FALSE_RETURN_V_MSG_E(mpeg4Sample->offset <= INT32_MAX - copySize, Status::ERROR_INVALID_DATA,
             "Invalid offset [" PUBLIC_LOG_D32 "] copySize [" PUBLIC_LOG_D32 "]", mpeg4Sample->offset, copySize);
         mpeg4Sample->offset += copySize;
-        cacheSamples_[trackIndex] = mpeg4Sample;
+        {
+            std::lock_guard<std::mutex> cacheLock(cacheSamplesMutex_);
+            cacheSamples_[trackIndex] = mpeg4Sample;
+        }
         MEDIA_LOG_D("Buffer is not enough, next buffer to copy remain data");
         return Status::ERROR_NOT_ENOUGH_DATA;
     }
@@ -5962,7 +5978,10 @@ Status MPEG4DemuxerPlugin::FinalizeReadSample(const ReadSampleFinalizeContext& c
     if (seekable_ == Seekable::UNSEEKABLE || context.useCache) {
         PopTrackCache(context.trackId);
     } else {
-        cacheSamples_.erase(context.trackId);
+        {
+            std::lock_guard<std::mutex> cacheLock(cacheSamplesMutex_);
+            cacheSamples_.erase(context.trackId);
+        }
         ++context.track->currentSampleIndex;
     }
     if (!context.useCache && seekable_ == Seekable::SEEKABLE) {
@@ -6029,8 +6048,8 @@ Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSi
 
 void MPEG4DemuxerPlugin::SetCacheLimit(uint32_t limitSize)
 {
-    setLimitByUser_ = true;
-    cachelimitSize_ = limitSize;
+    setLimitByUser_.store(true, std::memory_order_relaxed);
+    cachelimitSize_.store(limitSize, std::memory_order_relaxed);
 }
 
 Status MPEG4DemuxerPlugin::GetCurrentCacheSize(uint32_t trackId, uint32_t& size)

@@ -41,6 +41,20 @@ void ResetMpegAudioParserTrack(MPEG4DemuxerPlugin& plugin, uint32_t trackId);
 Status ProcessMpegAudioSampleToCache(MPEG4DemuxerPlugin& plugin, const std::shared_ptr<MPEG4Sample>& sample);
 Status FlushMpegAudioSampleToCache(MPEG4DemuxerPlugin& plugin, uint32_t trackId);
 
+namespace detail {
+int64_t SteadyClockMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+ReadTimeoutClock& ReadTimeoutClockHook()
+{
+    static ReadTimeoutClock clock = &SteadyClockMs;
+    return clock;
+}
+} // namespace detail
+
 namespace {
 constexpr uint8_t READ_RETRY_TIMES = 10;
 constexpr uint32_t READ_RETRY_SLEEP_TIME_US = 5000;
@@ -330,8 +344,8 @@ Status MPEG4DemuxerPlugin::UpdateReadSampleDataTimeout(Status ret, std::shared_p
     if (ret != Status::ERROR_AGAIN || timeoutMs <= 0) {
         return Status::OK;
     }
-    int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+    // Same monotonic domain as the start time: a wall-clock rollback must not postpone the timeout.
+    int64_t nowMs = ReadTimeoutClockHook()();
     int64_t startMs = readStartTimeMs_.load(std::memory_order_acquire);
     if (startMs <= 0) {
         readStartTimeMs_.store(nowMs, std::memory_order_release);
@@ -563,8 +577,7 @@ Status MPEG4DemuxerPlugin::SetTrackCacheLimit(uint32_t trackId, uint32_t limitBy
 
 int64_t MPEG4DemuxerPlugin::NowMs() const
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return detail::SteadyClockMs();
 }
 
 void MPEG4DemuxerPlugin::MaybeNotifyCachePressure(uint32_t trackId, uint32_t cacheBytes)

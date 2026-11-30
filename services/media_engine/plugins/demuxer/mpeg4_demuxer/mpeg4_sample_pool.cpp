@@ -15,6 +15,7 @@
 
 #include "mpeg4_sample_pool.h"
 #include <algorithm>
+#include <new>
 
 namespace OHOS {
 namespace Media {
@@ -44,8 +45,14 @@ uint8_t* Mpeg4SampleBufferPool::Acquire(size_t size, size_t& capacity)
         capacity = e.capacity;
         return e.ptr;
     }
+    // nothrow: a failed allocation returns nullptr to the caller's ERROR_NO_MEMORY path instead of
+    // aborting the process, because the plugin is built with -fno-exceptions.
+    uint8_t* ptr = new (std::nothrow) uint8_t[size];
+    if (ptr == nullptr) {
+        return nullptr;
+    }
     capacity = size;
-    return new uint8_t[size];
+    return ptr;
 }
 
 void Mpeg4SampleBufferPool::Recycle(uint8_t* ptr, size_t capacity) noexcept

@@ -11151,7 +11151,8 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_PtsIndexConversionConcur
     ASSERT_NE(plugin, nullptr);
     plugin->firstTrack_ = BuildWideCttsOffsetTrack();
     ASSERT_NE(plugin->firstTrack_, nullptr);
-    const uint32_t sampleCount = plugin->GetSampleCount(0);
+    uint32_t sampleCount = 0;
+    ASSERT_EQ(plugin->GetSampleCount(0, sampleCount), Status::OK);
     ASSERT_GT(sampleCount, 0U);
 
     constexpr int32_t threadCount = 3;
@@ -11178,9 +11179,11 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CttsOffsetNormalization_
     ASSERT_NE(plugin, nullptr);
     plugin->firstTrack_ = BuildWideCttsOffsetTrack();
     ASSERT_NE(plugin->firstTrack_, nullptr);
+    uint32_t sampleCount = 0;
+    ASSERT_EQ(plugin->GetSampleCount(0, sampleCount), Status::OK);
 
     EXPECT_EQ(plugin->GetPresentationTimeUsByMpeg4BoxParser(
-        MPEG4DemuxerPlugin::GET_FIRST_SAMPLE_PTS, 0, 0, 0), Status::OK);
+        MPEG4DemuxerPlugin::GET_FIRST_SAMPLE_PTS, 0, 0, 0, sampleCount), Status::OK);
     // Before the widening fix, INT32_MAX - (-1) wrapped to INT32_MIN and the minimum PTS became negative.
     EXPECT_EQ(plugin->absolutePTSOfIndexZero_, WIDE_CTTS_EXPECTED_MIN_PTS_US);
 }
@@ -15379,4 +15382,1070 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_LoadAndReb
     EXPECT_EQ(RebootWithResniff(manager, streamDemuxer), FFMPEG_MP4_PLUGIN_NAME);
 }
 
+namespace {
+// Scripted replacement for the read-timeout clock: call N returns baseMs + offsetsMs[N - 1]; once the
+// script is exhausted every further call advances by 1 s so a stalled loop always terminates.
+struct FakeReadTimeoutClockScript {
+    std::vector<int64_t> offsetsMs;
+    int64_t baseMs = 1000000;
+    std::atomic<int32_t> callCount {0};
+    // A value that no real clock produces, so a start time taken elsewhere can never match it.
+    std::atomic<int64_t> startSeenBySecondCall {INT64_MIN};
+    const std::atomic<int64_t>* readStartTimeMs = nullptr;
+};
+
+FakeReadTimeoutClockScript g_readTimeoutClockScript;
+
+int64_t FakeReadTimeoutClock()
+{
+    const int32_t call = g_readTimeoutClockScript.callCount.fetch_add(1) + 1;
+    if (call == 2 && g_readTimeoutClockScript.readStartTimeMs != nullptr) {
+        g_readTimeoutClockScript.startSeenBySecondCall.store(
+            g_readTimeoutClockScript.readStartTimeMs->load(std::memory_order_acquire));
+    }
+    const auto& offsets = g_readTimeoutClockScript.offsetsMs;
+    const int64_t last = offsets.back();
+    const int64_t offset = call <= static_cast<int32_t>(offsets.size())
+        ? offsets[static_cast<size_t>(call - 1)]
+        : last + static_cast<int64_t>(call - static_cast<int32_t>(offsets.size())) * 1000;
+    return g_readTimeoutClockScript.baseMs + offset;
+}
+
+class ScopedReadTimeoutClock {
+public:
+    explicit ScopedReadTimeoutClock(std::vector<int64_t> offsetsMs)
+        : saved_(Plugins::MPEG4::detail::ReadTimeoutClockHook())
+    {
+        g_readTimeoutClockScript.offsetsMs = std::move(offsetsMs);
+        g_readTimeoutClockScript.callCount.store(0);
+        g_readTimeoutClockScript.startSeenBySecondCall.store(INT64_MIN);
+        Plugins::MPEG4::detail::ReadTimeoutClockHook() = &FakeReadTimeoutClock;
+    }
+
+    ~ScopedReadTimeoutClock()
+    {
+        Plugins::MPEG4::detail::ReadTimeoutClockHook() = saved_;
+    }
+
+    ScopedReadTimeoutClock(const ScopedReadTimeoutClock&) = delete;
+    ScopedReadTimeoutClock& operator=(const ScopedReadTimeoutClock&) = delete;
+
+private:
+    Plugins::MPEG4::detail::ReadTimeoutClock saved_;
+};
+
+// Builds the MPEG4 plugin from this tree (not through PluginManagerV2) on a stream demuxer whose
+// reads can be switched to fail after initialization.
+void InitDeferredFailMpeg4Plugin(const std::string& filePath, int& fd, MediaInfo& mediaInfo,
+    std::shared_ptr<MPEG4DemuxerPlugin>& plugin, std::shared_ptr<Mpeg4StreamDemuxerPullDataFailMock>& streamDemuxer)
+{
+    struct stat fileStatus {};
+    fd = open(filePath.c_str(), O_RDONLY);
+    if (fd < 0 || stat(filePath.c_str(), &fileStatus) != 0) {
+        ADD_FAILURE() << "Failed to open file: " << filePath;
+        return;
+    }
+    auto uri = "fd://" + std::to_string(fd) + "?offset=0&size=" + std::to_string(fileStatus.st_size);
+    auto demuxerPluginManager = std::make_shared<DemuxerPluginManager>();
+    auto source = std::make_shared<Source>();
+    source->SetCallback(std::make_shared<Mpeg4SourceCallback>(demuxerPluginManager));
+    streamDemuxer = std::make_shared<Mpeg4StreamDemuxerPullDataFailMock>(0, 0);
+    plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    if (source->SetSource(std::make_shared<MediaSource>(uri)) != Status::OK) {
+        ADD_FAILURE() << "Set source failed";
+        return;
+    }
+    std::vector<StreamInfo> streams;
+    source->GetStreamInfo(streams);
+    demuxerPluginManager->InitDefaultPlay(streams);
+    streamDemuxer->SetInterruptState(false);
+    streamDemuxer->SetSource(source);
+    if (streamDemuxer->Init("") != Status::OK) {
+        ADD_FAILURE() << "Init stream demuxer failed";
+        return;
+    }
+    streamDemuxer->SetDemuxerState(0, DemuxerState::DEMUXER_STATE_PARSE_FRAME);
+    auto dataSource = std::make_shared<DataSourceImpl>(streamDemuxer, 0);
+    if (plugin->SetDataSource(dataSource) != Status::OK || plugin->GetMediaInfo(mediaInfo) != Status::OK) {
+        ADD_FAILURE() << "Init MPEG4 plugin failed";
+    }
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4SampleBufferPool_Acquire_NoMemoryReturnsNull_001
+ * @tc.desc: Verify Acquire returns nullptr and leaves capacity untouched when the allocation fails, and the pool
+ *           keeps working afterwards and still recycles buffers
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4SampleBufferPool_Acquire_NoMemoryReturnsNull_001, TestSize.Level1)
+{
+    auto& pool = Plugins::MPEG4::Mpeg4SampleBufferPool::Instance();
+    pool.Clear();
+    size_t capacity = 0;
+    uint8_t* buffer = pool.Acquire(4096, capacity);
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_EQ(capacity, 4096U);
+    // Beyond the process address space, so the allocation fails regardless of the overcommit policy.
+    const size_t impossibleSize = sizeof(size_t) == 4 ? static_cast<size_t>(0xFFFF0000U)
+                                                      : static_cast<size_t>(1ULL << 62);
+    size_t failedCapacity = 123;
+    EXPECT_EQ(pool.Acquire(impossibleSize, failedCapacity), nullptr);
+    EXPECT_EQ(failedCapacity, 123U);
+    size_t secondCapacity = 0;
+    uint8_t* second = pool.Acquire(2048, secondCapacity);
+    ASSERT_NE(second, nullptr);
+    pool.Recycle(buffer, capacity);
+    size_t reusedCapacity = 0;
+    uint8_t* reused = pool.Acquire(1024, reusedCapacity);
+    ASSERT_NE(reused, nullptr);
+    EXPECT_EQ(reused, buffer);
+    EXPECT_EQ(reusedCapacity, 4096U);
+    pool.Recycle(second, secondCapacity);
+    pool.Recycle(reused, reusedCapacity);
+    pool.Clear();
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ReadSampleDataTimeout_MonotonicClock_001
+ * @tc.desc: Verify the read-data timeout takes both its start time and its elapsed time from the monotonic clock
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReadSampleDataTimeout_MonotonicClock_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    plugin.readTimeoutMs_.store(100, std::memory_order_release);
+    plugin.readStartTimeMs_.store(0, std::memory_order_release);
+    auto sample = std::make_shared<Plugins::MPEG4::Sample>();
+    sample->data = std::make_unique<uint8_t[]>(16);
+    {
+        ScopedReadTimeoutClock clock({0, 100, 101});
+        g_readTimeoutClockScript.readStartTimeMs = &plugin.readStartTimeMs_;
+        EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::OK);
+        EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), g_readTimeoutClockScript.baseMs);
+        // Exactly at the limit is not a timeout; one millisecond past it is.
+        EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::OK);
+        EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::ERROR_UNKNOWN);
+        EXPECT_EQ(sample->data, nullptr);
+        EXPECT_EQ(g_readTimeoutClockScript.callCount.load(), 3);
+    }
+    EXPECT_EQ(g_readTimeoutClockScript.startSeenBySecondCall.load(), g_readTimeoutClockScript.baseMs);
+    plugin.readStartTimeMs_.store(0, std::memory_order_release);
+    // Results other than ERROR_AGAIN and a disabled timeout never consult the clock.
+    EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_INVALID_DATA, sample), Status::OK);
+    plugin.readTimeoutMs_.store(0, std::memory_order_release);
+    EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::OK);
+    EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekToFrameByDts_ReadTimeoutMonotonicClock_001
+ * @tc.desc: Verify a seek prefetch on a stalled source leaves through the read timeout driven by the monotonic clock
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToFrameByDts_ReadTimeoutMonotonicClock_001, TestSize.Level1)
+{
+    std::shared_ptr<MPEG4DemuxerPlugin> plugin;
+    std::shared_ptr<Mpeg4StreamDemuxerPullDataFailMock> streamDemuxer;
+    int fd = -1;
+    MediaInfo mediaInfo;
+    InitDeferredFailMpeg4Plugin(TEST_MP4_PATH_H264_B, fd, mediaInfo, plugin, streamDemuxer);
+    ASSERT_NE(plugin, nullptr);
+    ASSERT_NE(streamDemuxer, nullptr);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    ASSERT_FALSE(selectedTrackIds.empty());
+    ASSERT_EQ(plugin->EnsureSelectedTracksDense(), Status::OK);
+    ASSERT_EQ(plugin->SetReadTimeoutForInitSeek(200), Status::OK);
+    // Every read from now on stalls, so the prefetch can only leave through the read timeout.
+    streamDemuxer->ResetFailState();
+    streamDemuxer->SetFailParams(0, std::numeric_limits<size_t>::max());
+    int64_t realSeekTime = 0;
+    {
+        ScopedReadTimeoutClock clock({0, 50, 190, 1190});
+        g_readTimeoutClockScript.readStartTimeMs = &plugin->readStartTimeMs_;
+        EXPECT_NE(plugin->SeekToFrameByDts(static_cast<int32_t>(selectedTrackIds.front()), 0,
+            SeekMode::SEEK_CLOSEST, realSeekTime, 200), Status::OK);
+        // The start is recorded on the first stall and evaluated on one of the next scripted steps.
+        EXPECT_GE(g_readTimeoutClockScript.callCount.load(), 2);
+        EXPECT_LE(g_readTimeoutClockScript.callCount.load(), 4);
+        EXPECT_EQ(g_readTimeoutClockScript.startSeenBySecondCall.load(), g_readTimeoutClockScript.baseMs);
+    }
+    plugin->Reset();
+    close(fd);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetCacheLimit_TakesEffectAfterInit_001
+ * @tc.desc: Verify a cache limit set after initialization replaces the default for the cache limit check
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetCacheLimit_TakesEffectAfterInit_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    int fd = -1;
+    MediaInfo mediaInfo;
+    InitPlugin(TEST_MP4_PATH_H264_B, plugin, fd, mediaInfo);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    ASSERT_FALSE(selectedTrackIds.empty());
+    const uint32_t trackId = selectedTrackIds.front();
+    EXPECT_GT(plugin->cachelimitSize_.load(std::memory_order_relaxed), 0U);
+    EXPECT_FALSE(plugin->setLimitByUser_.load(std::memory_order_relaxed));
+
+    ASSERT_EQ(plugin->AddSampleToCacheQueue(CreateMpeg4Sample(4096, false), trackId, 0), Status::OK);
+    EXPECT_FALSE(plugin->outOfLimit_);
+    plugin->SetCacheLimit(1024);
+    EXPECT_TRUE(plugin->setLimitByUser_.load(std::memory_order_relaxed));
+    EXPECT_EQ(plugin->cachelimitSize_.load(std::memory_order_relaxed), 1024U);
+    EXPECT_EQ(plugin->CheckCacheDataLimit(trackId), Status::OK);
+    EXPECT_TRUE(plugin->outOfLimit_);
+    plugin->Reset();
+    close(fd);
+}
+
+
+namespace {
+constexpr int32_t GATE_WAIT_SECONDS = 5;
+constexpr int32_t STATUS_NOT_RETURNED = -1;
+constexpr size_t SPLIT_HEAD_BYTES = 16;
+
+// Counts how many ReadAt calls are in flight at once across the data sources that share it.
+struct ReadAtFlightCounter {
+    std::atomic<int32_t> inFlight {0};
+    std::atomic<int32_t> maxInFlight {0};
+};
+
+void RecordInFlight(ReadAtFlightCounter& flights, int32_t flying)
+{
+    int32_t observed = flights.maxInFlight.load();
+    while (flying > observed) {
+        int32_t expected = observed;
+        if (flights.maxInFlight.compare_exchange_weak(expected, flying)) {
+            break;
+        }
+        observed = expected;
+    }
+}
+
+// In-memory seekable DataSource for two-thread tests: every ReadAt is counted by the shared flight
+// counter, and a one-shot gate parks one ReadAt so another thread can be lined up against it.
+class GatedReadAtDataSource final : public DataSource {
+public:
+    GatedReadAtDataSource(std::vector<uint8_t> data, std::shared_ptr<ReadAtFlightCounter> flights)
+        : data_(std::move(data)), flights_(std::move(flights))
+    {
+    }
+
+    Status ReadAt(int64_t offset, std::shared_ptr<Buffer>& buffer, size_t expectedLen) override
+    {
+        RecordInFlight(*flights_, flights_->inFlight.fetch_add(1) + 1);
+        MaybeHold();
+        Status ret = Status::END_OF_STREAM;
+        if (offset >= 0 && buffer != nullptr && buffer->GetMemory() != nullptr &&
+            static_cast<uint64_t>(offset) < data_.size()) {
+            size_t copySize = std::min(expectedLen, data_.size() - static_cast<size_t>(offset));
+            ret = buffer->GetMemory()->Write(data_.data() + offset, copySize, 0) > 0 ? Status::OK
+                                                                                      : Status::ERROR_UNKNOWN;
+        }
+        flights_->inFlight.fetch_sub(1);
+        return ret;
+    }
+
+    Status GetSize(uint64_t& size) override
+    {
+        size = data_.size();
+        return Status::OK;
+    }
+
+    Seekable GetSeekable() override
+    {
+        return Seekable::SEEKABLE;
+    }
+
+    int32_t GetStreamID() override
+    {
+        return 0;
+    }
+
+    bool IsDash() override
+    {
+        return false;
+    }
+
+    void Arm()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        held_ = false;
+        released_ = false;
+        armed_ = true;
+    }
+
+    bool WaitHeld()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return condition_.wait_for(lock, std::chrono::seconds(GATE_WAIT_SECONDS), [this] { return held_; });
+    }
+
+    void Release()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+        }
+        condition_.notify_all();
+    }
+
+private:
+    void MaybeHold()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (armed_ && !held_) {
+            held_ = true;
+            armed_ = false;
+            condition_.notify_all();
+            // Bounded so a test that never releases still terminates instead of hanging the runner.
+            condition_.wait_for(lock, std::chrono::seconds(GATE_WAIT_SECONDS * 12), [this] { return released_; });
+        }
+    }
+
+    std::vector<uint8_t> data_;
+    std::shared_ptr<ReadAtFlightCounter> flights_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool armed_ = false;
+    bool held_ = false;
+    bool released_ = false;
+};
+
+std::vector<uint8_t> BufferBytes(const std::shared_ptr<MediaAVBuffer>& buffer)
+{
+    const int32_t size = buffer->memory_->GetSize();
+    const uint8_t* addr = buffer->memory_->GetAddr();
+    return size > 0 && addr != nullptr ? std::vector<uint8_t>(addr, addr + size) : std::vector<uint8_t>();
+}
+
+// Progress of a sequential read: whether the stream ended and the timing of the last sample.
+struct TrackReadState {
+    bool eos = false;
+    int64_t lastPts = INT64_MIN;
+    int64_t lastDuration = 0;
+};
+
+// Reads up to 'maxSamples' samples into 'buffer' and appends the payloads to 'samples'.
+// Returns -1 on an error, otherwise the number of samples read.
+int64_t ReadTrackPayloads(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, uint32_t trackId,
+    const std::shared_ptr<MediaAVBuffer>& buffer, size_t maxSamples, std::vector<std::vector<uint8_t>>& samples,
+    TrackReadState& state)
+{
+    for (size_t index = 0; index < maxSamples; ++index) {
+        if (plugin->ReadSample(trackId, buffer) != Status::OK) {
+            return -1;
+        }
+        if ((buffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)) != 0) {
+            state.eos = true;
+            break;
+        }
+        samples.push_back(BufferBytes(buffer));
+        state.lastPts = buffer->pts_;
+        state.lastDuration = buffer->duration_;
+    }
+    return static_cast<int64_t>(samples.size());
+}
+
+uint32_t FirstAudioTrack(const MediaInfo& mediaInfo, const std::vector<uint32_t>& selectedTrackIds)
+{
+    for (auto trackId : selectedTrackIds) {
+        std::string mime;
+        if (trackId < mediaInfo.tracks.size() &&
+            mediaInfo.tracks[trackId].GetData(Tag::MIME_TYPE, mime) && mime.rfind("audio/", 0) == 0) {
+            return trackId;
+        }
+    }
+    return INVALID_TRACK_ID;
+}
+
+struct CacheSamplesReference {
+    std::vector<std::vector<uint8_t>> video;
+    std::vector<std::vector<uint8_t>> audio;
+};
+
+// Opens the WebVTT test file and initializes a plugin built from this tree, selecting its video and
+// audio tracks. Returns nullptr when the file or the initialization fails.
+std::shared_ptr<MPEG4DemuxerPlugin> InitCacheSamplesPlugin(int& fd, MediaInfo& mediaInfo,
+    std::vector<uint32_t>& selectedTrackIds)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    auto dataSource = CreateFileDataSource(TEST_MP4_PATH_WEBVTT, fd);
+    if (dataSource == nullptr || plugin->SetDataSource(dataSource) != Status::OK ||
+        plugin->GetMediaInfo(mediaInfo) != Status::OK) {
+        return nullptr;
+    }
+    for (uint32_t trackId = 0; trackId < mediaInfo.tracks.size(); ++trackId) {
+        std::string mime;
+        const bool hasMime = mediaInfo.tracks[trackId].GetData(Tag::MIME_TYPE, mime);
+        if (hasMime && (mime.rfind("video/", 0) == 0 || mime.rfind("audio/", 0) == 0) &&
+            plugin->SelectTrack(trackId) == Status::OK) {
+            selectedTrackIds.push_back(trackId);
+        }
+    }
+    return plugin;
+}
+
+// Sequential baseline for the cacheSamples_ tests: the first 'videoSampleCount' video samples and
+// the whole audio track, read one after the other on a fresh plugin.
+void PrepareCacheSamplesBaseline(size_t videoSampleCount, CacheSamplesReference& reference)
+{
+    int fd = -1;
+    MediaInfo mediaInfo;
+    std::vector<uint32_t> selectedTrackIds;
+    auto plugin = InitCacheSamplesPlugin(fd, mediaInfo, selectedTrackIds);
+    if (plugin == nullptr) {
+        ADD_FAILURE() << "Init baseline plugin failed";
+        return;
+    }
+    AVBufferWrapper buffer(0);
+    TrackReadState state;
+    (void)ReadTrackPayloads(plugin, FindFirstVideoTrack(mediaInfo, selectedTrackIds), buffer.mediaAVBuffer,
+        videoSampleCount, reference.video, state);
+    (void)ReadTrackPayloads(plugin, FirstAudioTrack(mediaInfo, selectedTrackIds), buffer.mediaAVBuffer,
+        MAX_WEBVTT_SAMPLE_READ_COUNT, reference.audio, state);
+    plugin->Reset();
+    close(fd);
+}
+
+size_t ParkedCacheSampleCount(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin)
+{
+    std::lock_guard<std::mutex> cacheLock(plugin->cacheSamplesMutex_);
+    return plugin->cacheSamples_.size();
+}
+
+struct SplitVideoResult {
+    size_t splitCount = 0;
+    std::vector<std::vector<uint8_t>> samples;
+};
+
+// Reads video samples through a 16-byte buffer followed by a full-size one, so every sample goes
+// through the split path of cacheSamples_.
+void ReadSplitVideoSamples(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, uint32_t trackId, size_t count,
+    SplitVideoResult& result)
+{
+    AVBufferWrapper head(SPLIT_HEAD_BYTES);
+    AVBufferWrapper tail(0);
+    for (size_t index = 0; index < count; ++index) {
+        if (plugin->ReadSample(trackId, head.mediaAVBuffer) != Status::OK ||
+            plugin->ReadSample(trackId, tail.mediaAVBuffer) != Status::OK) {
+            return;
+        }
+        std::vector<uint8_t> payload = BufferBytes(head.mediaAVBuffer);
+        ++result.splitCount;
+        const std::vector<uint8_t> tailBytes = BufferBytes(tail.mediaAVBuffer);
+        payload.insert(payload.end(), tailBytes.begin(), tailBytes.end());
+        result.samples.push_back(std::move(payload));
+    }
+}
+
+void ReadSampleOnThread(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, uint32_t trackId,
+    const std::shared_ptr<MediaAVBuffer>& buffer, std::atomic<int32_t>& status)
+{
+    status.store(static_cast<int32_t>(plugin->ReadSample(trackId, buffer)));
+}
+
+void ResetOnThread(const std::shared_ptr<MPEG4DemuxerPlugin>& plugin, std::atomic<int32_t>& status)
+{
+    status.store(static_cast<int32_t>(plugin->Reset()));
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CacheSamples_SplitSampleContinueRead_001
+ * @tc.desc: Verify a sample split by a short output buffer stays cached across reads of another track and
+ *           the next read of the same track delivers exactly the remaining bytes
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CacheSamples_SplitSampleContinueRead_001, TestSize.Level1)
+{
+    CacheSamplesReference reference;
+    PrepareCacheSamplesBaseline(1, reference);
+    ASSERT_EQ(reference.video.size(), 1U);
+    ASSERT_GT(reference.video.front().size(), SPLIT_HEAD_BYTES);
+    ASSERT_FALSE(reference.audio.empty());
+
+    int fd = -1;
+    MediaInfo mediaInfo;
+    std::vector<uint32_t> selectedTrackIds;
+    auto plugin = InitCacheSamplesPlugin(fd, mediaInfo, selectedTrackIds);
+    ASSERT_NE(plugin, nullptr);
+    const uint32_t videoTrackId = FindFirstVideoTrack(mediaInfo, selectedTrackIds);
+    const uint32_t audioTrackId = FirstAudioTrack(mediaInfo, selectedTrackIds);
+    ASSERT_NE(videoTrackId, INVALID_TRACK_ID);
+    ASSERT_NE(audioTrackId, INVALID_TRACK_ID);
+    AVBufferWrapper head(SPLIT_HEAD_BYTES);
+    ASSERT_EQ(plugin->ReadSample(videoTrackId, head.mediaAVBuffer), Status::OK);
+    const std::vector<uint8_t> headBytes = BufferBytes(head.mediaAVBuffer);
+    EXPECT_EQ(headBytes.size(), SPLIT_HEAD_BYTES);
+    EXPECT_NE(head.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::PARTIAL_FRAME), 0U);
+    // The split sample is parked under the leaf mutex until the rest of it is consumed.
+    EXPECT_EQ(ParkedCacheSampleCount(plugin), 1U);
+    // Reading another track to EOS in between must not disturb the parked sample.
+    std::vector<std::vector<uint8_t>> audio;
+    AVBufferWrapper audioBuffer(0);
+    TrackReadState state;
+    ASSERT_EQ(ReadTrackPayloads(plugin, audioTrackId, audioBuffer.mediaAVBuffer, MAX_WEBVTT_SAMPLE_READ_COUNT,
+        audio, state), static_cast<int64_t>(reference.audio.size()));
+    EXPECT_TRUE(state.eos);
+    EXPECT_EQ(ParkedCacheSampleCount(plugin), 1U);
+    AVBufferWrapper tail(0);
+    ASSERT_EQ(plugin->ReadSample(videoTrackId, tail.mediaAVBuffer), Status::OK);
+    const std::vector<uint8_t> tailBytes = BufferBytes(tail.mediaAVBuffer);
+    EXPECT_EQ(tail.mediaAVBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::PARTIAL_FRAME), 0U);
+    EXPECT_TRUE(std::equal(headBytes.begin(), headBytes.end(), reference.video.front().begin()));
+    EXPECT_TRUE(std::equal(tailBytes.begin(), tailBytes.end(), reference.video.front().begin() + headBytes.size()));
+    EXPECT_EQ(headBytes.size() + tailBytes.size(), reference.video.front().size());
+    EXPECT_EQ(ParkedCacheSampleCount(plugin), 0U);
+    // The track then continues with its second sample.
+    std::vector<std::vector<uint8_t>> next;
+    ASSERT_EQ(ReadTrackPayloads(plugin, videoTrackId, tail.mediaAVBuffer, 1, next, state), 1);
+    plugin->Reset();
+    close(fd);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_CacheSamples_ConcurrentSplitRead_001
+ * @tc.desc: Verify one track reading split samples while another track reads its own samples yields the
+ *           same payloads as sequential reads
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_CacheSamples_ConcurrentSplitRead_001, TestSize.Level1)
+{
+    constexpr size_t videoSampleCount = 120;
+    CacheSamplesReference reference;
+    PrepareCacheSamplesBaseline(videoSampleCount, reference);
+    ASSERT_EQ(reference.video.size(), videoSampleCount);
+    ASSERT_FALSE(reference.audio.empty());
+
+    auto flights = std::make_shared<ReadAtFlightCounter>();
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    MediaInfo mediaInfo;
+    auto source = std::make_shared<GatedReadAtDataSource>(ReadFileBytes(TEST_MP4_PATH_WEBVTT), flights);
+    ASSERT_EQ(plugin->SetDataSource(source), Status::OK);
+    ASSERT_EQ(plugin->GetMediaInfo(mediaInfo), Status::OK);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    const uint32_t videoTrackId = FindFirstVideoTrack(mediaInfo, selectedTrackIds);
+    const uint32_t audioTrackId = FirstAudioTrack(mediaInfo, selectedTrackIds);
+    ASSERT_NE(videoTrackId, INVALID_TRACK_ID);
+    ASSERT_NE(audioTrackId, INVALID_TRACK_ID);
+    // Only EXPECT after the thread is started: it must always be joined.
+    SplitVideoResult video;
+    std::thread videoThread(ReadSplitVideoSamples, plugin, videoTrackId, videoSampleCount, std::ref(video));
+    std::vector<std::vector<uint8_t>> audio;
+    AVBufferWrapper audioBuffer(0);
+    TrackReadState state;
+    const int64_t audioCount = ReadTrackPayloads(plugin, audioTrackId, audioBuffer.mediaAVBuffer,
+        MAX_WEBVTT_SAMPLE_READ_COUNT, audio, state);
+    videoThread.join();
+    EXPECT_EQ(video.splitCount, videoSampleCount);
+    EXPECT_EQ(video.samples, reference.video);
+    EXPECT_EQ(audioCount, static_cast<int64_t>(reference.audio.size()));
+    EXPECT_EQ(audio, reference.audio);
+    plugin->Reset();
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_WebVttTailProbe_SerializedWithSampleRead_001
+ * @tc.desc: Verify a WebVTT tail probe parked inside its read excludes the sample read of another track,
+ *           and Reset waits for the probe instead of running against it
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_WebVttTailProbe_SerializedWithSampleRead_001, TestSize.Level1)
+{
+    auto data = ReadFileBytes(TEST_MP4_PATH_WEBVTT);
+    ASSERT_FALSE(data.empty());
+    auto flights = std::make_shared<ReadAtFlightCounter>();
+    auto sampleSource = std::make_shared<GatedReadAtDataSource>(data, flights);
+    auto probeSource = std::make_shared<GatedReadAtDataSource>(data, flights);
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    MediaInfo mediaInfo;
+    ASSERT_EQ(plugin->SetDataSource(sampleSource), Status::OK);
+    ASSERT_EQ(plugin->GetMediaInfo(mediaInfo), Status::OK);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    const uint32_t textTrackId = FindTrackByMime(mediaInfo, WEBVTT_MIME);
+    const uint32_t videoTrackId = FindFirstVideoTrack(mediaInfo, selectedTrackIds);
+    ASSERT_NE(textTrackId, INVALID_TRACK_ID);
+    ASSERT_NE(videoTrackId, INVALID_TRACK_ID);
+    auto textTrack = plugin->FindTrackById(static_cast<int32_t>(textTrackId));
+    ASSERT_NE(textTrack, nullptr);
+    ASSERT_NE(textTrack->sampleHelper->dataReader_, nullptr);
+    // Only the shared reader (tail probe and codec heuristics) goes through the second source.
+    textTrack->sampleHelper->dataReader_->dataSource_ = probeSource;
+    AVBufferWrapper textBuffer(0);
+    AVBufferWrapper videoBuffer(0);
+    std::atomic<int32_t> textStatus {STATUS_NOT_RETURNED};
+    std::atomic<int32_t> videoStatus {STATUS_NOT_RETURNED};
+    std::atomic<int32_t> resetStatus {STATUS_NOT_RETURNED};
+    probeSource->Arm();
+    std::thread textThread(ReadSampleOnThread, plugin, textTrackId, textBuffer.mediaAVBuffer, std::ref(textStatus));
+    // Only EXPECT from here on: every thread must be started, released and joined.
+    const bool held = probeSource->WaitHeld();
+    std::thread videoThread(ReadSampleOnThread, plugin, videoTrackId, videoBuffer.mediaAVBuffer,
+        std::ref(videoStatus));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // While the probe read is parked nothing else may reach the data source: the video read waits.
+    EXPECT_TRUE(held);
+    EXPECT_EQ(flights->maxInFlight.load(), 1);
+    EXPECT_EQ(videoStatus.load(), STATUS_NOT_RETURNED);
+    std::thread resetThread(ResetOnThread, plugin, std::ref(resetStatus));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(resetStatus.load(), STATUS_NOT_RETURNED);
+    probeSource->Release();
+    textThread.join();
+    videoThread.join();
+    resetThread.join();
+    EXPECT_EQ(textStatus.load(), static_cast<int32_t>(Status::OK));
+    EXPECT_EQ(videoStatus.load(), static_cast<int32_t>(Status::OK));
+    EXPECT_EQ(resetStatus.load(), static_cast<int32_t>(Status::OK));
+    EXPECT_LE(flights->maxInFlight.load(), 1);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_WebVttTailProbe_TailCueDuration_001
+ * @tc.desc: Verify the last WebVTT cue of the stream still gets its duration from the tail probe
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_WebVttTailProbe_TailCueDuration_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    int fd = -1;
+    MediaInfo mediaInfo;
+    InitPlugin(TEST_MP4_PATH_WEBVTT, plugin, fd, mediaInfo);
+    const uint32_t textTrackId = FindTrackByMime(mediaInfo, WEBVTT_MIME);
+    ASSERT_NE(textTrackId, INVALID_TRACK_ID);
+    ASSERT_EQ(plugin->SelectTrack(textTrackId), Status::OK);
+    int64_t mediaDurationUs = 0;
+    ASSERT_TRUE(mediaInfo.general.Get<Tag::MEDIA_DURATION>(mediaDurationUs));
+    std::vector<std::vector<uint8_t>> samples;
+    AVBufferWrapper buffer(0);
+    TrackReadState state;
+    ASSERT_NE(ReadTrackPayloads(plugin, textTrackId, buffer.mediaAVBuffer, MAX_WEBVTT_SAMPLE_READ_COUNT, samples,
+        state), -1);
+    EXPECT_TRUE(state.eos);
+    EXPECT_FALSE(samples.empty());
+    // The last cue ends with the media (track header duration, rounded) instead of keeping its
+    // nominal short duration.
+    EXPECT_GE(state.lastPts + state.lastDuration, mediaDurationUs);
+    EXPECT_LE(state.lastPts + state.lastDuration, mediaDurationUs + 1000);
+    plugin->Reset();
+    close(fd);
+}
+
+// The test body below lives in OHOS::Media, so these reopen that namespace and its children.
+namespace Media {
+namespace Plugins {
+namespace MPEG4 {
+// Free function with external linkage defined in mpeg4_sample_helper.cpp (previous = 0, next = 1).
+int64_t GetClosestSync(int64_t prevTime, int64_t nextTime, int64_t reqTime);
+} // namespace MPEG4
+} // namespace Plugins
+} // namespace Media
+
+namespace {
+constexpr int64_t CLOSEST_SYNC_PREVIOUS = 0;
+constexpr int64_t CLOSEST_SYNC_NEXT = 1;
+
+// Sample track used by the file-level stts cases: one 1024-byte sample in one chunk.
+constexpr uint32_t SAMPLE_TRACK_TIME_SCALE = 12800;
+constexpr uint32_t SAMPLE_TRACK_WIDTH = 640;
+constexpr uint32_t SAMPLE_TRACK_HEIGHT = 360;
+constexpr uint32_t SAMPLE_TRACK_SAMPLE_BYTES = 1024;
+
+// moov{mvhd, trak{mdia{mdhd, hdlr(vide), minf{stbl{stsd(avc1), stts, stsc, stsz, stco}}}}[, mvex]}
+std::vector<uint8_t> BuildMp4WithSampleTrack(const std::vector<std::pair<uint32_t, uint32_t>>& sttsEntries,
+    bool withMvex)
+{
+    auto wrap = [](uint32_t type, std::vector<uint8_t> payload) {
+        std::vector<uint8_t> atom = BuildAtomHeader(payload.size(), type, false);
+        atom.insert(atom.end(), payload.begin(), payload.end());
+        return atom;
+    };
+    auto append = [](std::vector<uint8_t>& target, const std::vector<uint8_t>& atom) {
+        target.insert(target.end(), atom.begin(), atom.end());
+    };
+    auto fourcc = [](const auto& type) { return static_cast<uint32_t>(Plugins::MPEG4::FourccType(type)); };
+    std::vector<uint8_t> stblPayload = BuildStsdWithAvc1(SAMPLE_TRACK_WIDTH, SAMPLE_TRACK_HEIGHT);
+    append(stblPayload, wrap(fourcc("stts"), BuildSttsData(sttsEntries)));
+    append(stblPayload, wrap(fourcc("stsc"), BuildStscData({{1U, 1U, 1U}})));
+    append(stblPayload, wrap(fourcc("stsz"), BuildStszData(0, 1, {SAMPLE_TRACK_SAMPLE_BYTES})));
+    std::vector<uint8_t> stcoPayload;
+    AppendU32(stcoPayload, 0); // version/flags
+    AppendU32(stcoPayload, 1); // entry count
+    AppendU32(stcoPayload, 0); // chunk offset
+    append(stblPayload, wrap(fourcc("stco"), stcoPayload));
+    std::vector<uint8_t> mdiaPayload = BuildMinimalMdhdAtom(SAMPLE_TRACK_TIME_SCALE);
+    append(mdiaPayload, BuildMinimalHdlrAtom(fourcc("vide")));
+    append(mdiaPayload, wrap(fourcc("minf"), stblPayload));
+    std::vector<uint8_t> moovPayload = BuildMinimalMvhdAtom();
+    append(moovPayload, wrap(fourcc("trak"), wrap(fourcc("mdia"), mdiaPayload)));
+    if (withMvex) {
+        append(moovPayload, wrap(fourcc("mvex"), {0, 0, 0, 0}));
+    }
+    std::vector<uint8_t> file = BuildFtypAtom();
+    append(file, wrap(fourcc("moov"), moovPayload));
+    return file;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4SampleHelper> BuildDenseIndexTestHelper(bool withChunkOffsets,
+    bool withStsc, bool fragmented)
+{
+    auto helper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    helper->trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper->sttsEntry_ = {{4, 1024}};
+    helper->sampleSizes_ = {100, 100, 100, 100};
+    helper->sampleSizeCount_ = 4;
+    helper->stscEntry_ = withStsc ? std::vector<Plugins::MPEG4::MPEG4SampleHelper::StscEntry> {{0, 4, 1}}
+                                  : std::vector<Plugins::MPEG4::MPEG4SampleHelper::StscEntry> {};
+    helper->chunkOffsets_ = withChunkOffsets ? std::vector<int64_t> {4096} : std::vector<int64_t> {};
+    helper->SetFragmented(fragmented);
+    return helper;
+}
+
+// tfdt payload: version/flags then the baseMediaDecodeTime (8 bytes for v1, 4 bytes for v0).
+std::vector<uint8_t> BuildTfdtPayload(uint8_t version, const std::vector<uint8_t>& timeBytes)
+{
+    std::vector<uint8_t> payload = {version, 0, 0, 0};
+    payload.insert(payload.end(), timeBytes.begin(), timeBytes.end());
+    return payload;
+}
+
+// Calls SetTrackFragmentDecodeTimeParams over the given bytes; returns its status and the member value.
+Status ReadTfdt(const std::vector<uint8_t>& bytes, int64_t dataSize, Plugins::MPEG4::MPEG4SampleHelper& helper,
+    int64_t& decodeTime)
+{
+    helper.dataReader_ = CreateReaderForBytes(bytes);
+    Status ret = helper.SetTrackFragmentDecodeTimeParams(0, dataSize);
+    decodeTime = helper.tfdtDts_;
+    return ret;
+}
+
+std::shared_ptr<Plugins::MPEG4::MPEG4AtomParser::Track> BuildConversionTestTrack(bool withCtts)
+{
+    auto track = std::make_shared<Plugins::MPEG4::MPEG4AtomParser::Track>();
+    track->trackIndex = 0;
+    track->timeScale = 1000;
+    track->sampleHelper = std::make_shared<Plugins::MPEG4::MPEG4SampleHelper>();
+    // A single stts entry whose count overflows the sample total (the folded result used to be 0).
+    track->sampleHelper->sttsEntry_ = {{0xFFFFFFFFU, 0}};
+    track->sampleHelper->cttsEntry_ = withCtts ? std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> {{1, 0}}
+                                               : std::vector<Plugins::MPEG4::MPEG4SampleHelper::CttsEntry> {};
+    return track;
+}
+
+// Runs ReadSaioOffsetEntries over 'payload' (entry count followed by the offsets); 'declaredSize' is
+// the atom.dataSize the box claims, which may exceed what the source really holds.
+Status ReadSaioEntries(const std::vector<uint8_t>& payload, uint64_t declaredSize, uint8_t version, size_t& count)
+{
+    Plugins::MPEG4::MPEG4AtomParser parser;
+    Status ret = parser.InitCurrentTrackForTrak();
+    if (ret != Status::OK) {
+        return ret;
+    }
+    parser.dataReader_ = CreateReaderForBytes(payload);
+    // ParseMoof binds the fragment track this way before it reaches the saio reader.
+    parser.currentTrack_ = parser.lastTrack_;
+    Plugins::MPEG4::MPEG4AtomParser::MPEG4Atom atom;
+    atom.type = Plugins::MPEG4::FourccType("saio");
+    atom.dataOffset = 0;
+    atom.dataSize = declaredSize;
+    atom.size = declaredSize + 8;
+    ret = parser.ReadSaioOffsetEntries(0, version, atom);
+    count = parser.lastTrack_->drmInfo.auxiliaryOffsets.size();
+    return ret;
+}
+
+std::vector<uint8_t> SaioPayload(uint32_t entryCount, uint8_t version, size_t entryBytes)
+{
+    std::vector<uint8_t> payload = {static_cast<uint8_t>(entryCount >> 24), static_cast<uint8_t>(entryCount >> 16),
+        static_cast<uint8_t>(entryCount >> 8), static_cast<uint8_t>(entryCount)};
+    payload.resize(4 + entryBytes, 0x11);
+    return payload;
+}
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_TfdtDecodeTime_ReadFailureKeepsValue_001
+ * @tc.desc: Verify a tfdt whose payload cannot be read reports the failure and leaves tfdtDts_ untouched
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_TfdtDecodeTime_ReadFailureKeepsValue_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    int64_t decodeTime = 123;
+    // v1: the payload is cut after four of its eight bytes, so the read fails with a partial prefix.
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(1, {0, 0, 0, 0}), 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, -1);
+    // v0: nothing behind the header.
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(0, {}), 8, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, -1);
+    // The header itself is missing.
+    EXPECT_NE(ReadTfdt({}, 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, -1);
+
+    // A good v1 tfdt is published, a later failed one keeps it, and the next good one replaces it.
+    EXPECT_EQ(ReadTfdt(BuildTfdtPayload(1, {0, 0, 0, 0, 0, 0, 0x10, 0}), 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x1000);
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(1, {0, 0, 0, 0}), 12, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x1000);
+    // A failed v0 read keeps the published value as well, then a good v0 tfdt replaces it.
+    EXPECT_NE(ReadTfdt(BuildTfdtPayload(0, {}), 8, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x1000);
+    EXPECT_EQ(ReadTfdt(BuildTfdtPayload(0, {0, 1, 0, 0}), 8, helper, decodeTime), Status::OK);
+    EXPECT_EQ(decodeTime, 0x10000);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_GetClosestSync_ExtremeDts_001
+ * @tc.desc: Verify the closest-sync choice stays exact when the previous sync sample carries an extreme dts
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_GetClosestSync_ExtremeDts_001, TestSize.Level1)
+{
+    struct ClosestSyncCase {
+        int64_t prevTime;
+        int64_t nextTime;
+        int64_t reqTime;
+        int64_t expected;
+    };
+    // Both callers pass prev <= req <= next, so the distances are the unsigned differences.
+    const std::vector<ClosestSyncCase> cases = {
+        {INT64_MIN, 100, 0, CLOSEST_SYNC_NEXT},
+        {INT64_MIN + 1000, 50000, 1000, CLOSEST_SYNC_NEXT},
+        {INT64_MIN, INT64_MAX, 0, CLOSEST_SYNC_NEXT},
+        {INT64_MIN, INT64_MIN + 1, INT64_MIN, CLOSEST_SYNC_PREVIOUS},
+        {INT64_MAX - 5, INT64_MAX, INT64_MAX - 2, CLOSEST_SYNC_NEXT},
+        {INT64_MAX - 2, INT64_MAX, INT64_MAX - 1, CLOSEST_SYNC_PREVIOUS},
+        {-1, 1, 0, CLOSEST_SYNC_PREVIOUS},
+        {5, 10, 7, CLOSEST_SYNC_PREVIOUS},
+        {5, 10, 8, CLOSEST_SYNC_NEXT},
+    };
+    for (const auto& item : cases) {
+        EXPECT_EQ(Plugins::MPEG4::GetClosestSync(item.prevTime, item.nextTime, item.reqTime), item.expected)
+            << "prev=" << item.prevTime << " next=" << item.nextTime << " req=" << item.reqTime;
+    }
+    // Through the public seek entry: the extreme sample is a sync candidate but not the closest one.
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    helper.trackType_ = Plugins::MPEG4::VIDEO_TYPE;
+    helper.allSamplesSync_ = true;
+    auto entry = [](int64_t dts) {
+        Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry sample {};
+        sample.dts = dts;
+        return sample;
+    };
+    helper.sampleIndexEntry_ = {entry(INT64_MIN), entry(INT64_MIN + 1024), entry(50000)};
+    uint32_t sampleIndex = 0;
+    ASSERT_EQ(helper.FindSyncSampleByPts(1000, true, SeekMode::SEEK_CLOSEST_SYNC, sampleIndex), Status::OK);
+    EXPECT_EQ(sampleIndex, 2U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_InsertSampleEntry_DtsGapOverflow_001
+ * @tc.desc: Verify inserting a sample whose dts gap to its predecessor does not fit in int64 keeps the
+ *           predecessor's stored duration instead of comparing a wrapped value
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_InsertSampleEntry_DtsGapOverflow_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4SampleHelper helper;
+    auto entry = [](int64_t pos, int64_t dts) {
+        Plugins::MPEG4::MPEG4SampleHelper::SampleIndexEntry sample {};
+        sample.pos = pos;
+        sample.dts = dts;
+        sample.SetSize(1);
+        return sample;
+    };
+    constexpr int64_t baseDts = static_cast<int64_t>(1) << 62;
+    helper.sampleIndexEntry_ = {entry(100, baseDts), entry(300, baseDts + 100)};
+    auto inserted = entry(200, -baseDts - 1);
+    // -2^62 - 1 minus 2^62 is below INT64_MIN: the derived gap overflows and must not be compared.
+    ASSERT_TRUE(helper.InsertSampleEntry(std::move(inserted), 50, true));
+    ASSERT_EQ(helper.sampleIndexEntry_.size(), 3U);
+    int64_t duration = 0;
+    EXPECT_EQ(helper.GetSampleDurationTicks(0, duration), Status::OK);
+    EXPECT_EQ(duration, 100);
+    EXPECT_EQ(helper.GetSampleDurationTicks(1, duration), Status::OK);
+    EXPECT_EQ(duration, 50);
+    // Control: a gap that fits is compared as before; equal to the derived duration, nothing is stored for it.
+    Plugins::MPEG4::MPEG4SampleHelper control;
+    control.sampleIndexEntry_ = {entry(100, 0), entry(300, 100)};
+    ASSERT_TRUE(control.InsertSampleEntry(entry(200, 100), 50, true));
+    ASSERT_EQ(control.durationOverrides_.size(), 1U);
+    EXPECT_EQ(control.durationOverrides_[0].sampleIndex, 1U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_DenseIndex_FragmentedSttsWithoutStco_001
+ * @tc.desc: Verify a fragmented track whose stts lists samples but has no chunk offsets is rejected by the
+ *           dense index build instead of indexing into an empty table
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DenseIndex_FragmentedSttsWithoutStco_001, TestSize.Level1)
+{
+    auto helper = BuildDenseIndexTestHelper(false, true, true);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+    // Same tables without the stsc table.
+    helper = BuildDenseIndexTestHelper(true, false, true);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+    // Same tables without the sample sizes.
+    helper = BuildDenseIndexTestHelper(true, true, true);
+    ASSERT_NE(helper, nullptr);
+    helper->sampleSizes_.clear();
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_DenseIndex_FragmentedTablesGuard_001
+ * @tc.desc: Verify the dense index guard keeps a fragmented track with empty tables and one with complete
+ *           tables working, and the non-fragmented rejection unchanged
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DenseIndex_FragmentedTablesGuard_001, TestSize.Level1)
+{
+    // Empty tables: a regular fragmented moov, nothing to build.
+    auto helper = BuildDenseIndexTestHelper(false, false, true);
+    ASSERT_NE(helper, nullptr);
+    helper->sttsEntry_.clear();
+    helper->sampleSizes_.clear();
+    helper->sampleSizeCount_ = 0;
+    EXPECT_EQ(helper->FinalizeSampleTables(), Status::OK);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::OK);
+    EXPECT_EQ(helper->GetSampleCount(), 0U);
+    // Complete tables: the index is built from them.
+    helper = BuildDenseIndexTestHelper(true, true, true);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->FinalizeSampleTables(), Status::OK);
+    EXPECT_EQ(helper->EnsureDenseIndex(), Status::OK);
+    EXPECT_EQ(helper->GetSampleCount(), 4U);
+    Plugins::MPEG4::MPEG4SampleHelper::SampleIndexView view;
+    ASSERT_EQ(helper->GetSampleIndexView(0, view), Status::OK);
+    EXPECT_EQ(view.pos, 4096);
+    // Non-fragmented: the existing parse-time rejection is unchanged.
+    helper = BuildDenseIndexTestHelper(false, true, false);
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->FinalizeSampleTables(), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SaioOffsetEntriesEntryBudget_001
+ * @tc.desc: Verify saio offsets are bounded by a local entry budget and the payload boundary still holds
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SaioOffsetEntriesEntryBudget_001, TestSize.Level1)
+{
+    size_t count = 99;
+    // A moof is not checked against the data source size, so a declared payload of 4 GiB proves nothing:
+    // the payload check passes and only the entry budget refuses these counts.
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(0x3FFFFFFFU, 0, 0), 0x100000000ULL, 0, count), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(count, 0U);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(0x20000001U, 1, 0), 0x100000008ULL, 1, count),
+        Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(count, 0U);
+    // Counts that do not fit the declared payload are refused before the budget is consulted.
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(0xFFFFFFFFU, 0, 0), 24, 0, count), Status::ERROR_INVALID_DATA);
+    // Exactly payload / offsetSize entries are accepted, one more is rejected by the payload check.
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(2, 0, 8), 12, 0, count), Status::OK);
+    EXPECT_EQ(count, 2U);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(3, 0, 8), 12, 0, count), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(1, 1, 8), 12, 1, count), Status::OK);
+    EXPECT_EQ(count, 1U);
+    EXPECT_EQ(ReadSaioEntries(SaioPayload(2, 1, 8), 12, 1, count), Status::ERROR_INVALID_DATA);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetDataSource_SttsCountOverflowRejected_001
+ * @tc.desc: Verify a regular track whose stts count overflows the sample total is refused while the header
+ *           is parsed, and the same track with an honest count is accepted
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetDataSource_SttsCountOverflowRejected_001, TestSize.Level1)
+{
+    AtomParserTestContext overflow(BuildMp4WithSampleTrack({{0xFFFFFFFFU, 1024U}}, false));
+    EXPECT_NE(overflow.parser.MPEG4ParseHeader(overflow.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+    AtomParserTestContext honest(BuildMp4WithSampleTrack({{1U, 1024U}}, false));
+    EXPECT_EQ(honest.parser.MPEG4ParseHeader(honest.dataSource, Seekable::SEEKABLE, -1,
+        Plugins::DemuxerMode::FULL_PARSE), Status::OK);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SetDataSource_FragmentedMoovRejected_001
+ * @tc.desc: Verify a moov carrying mvex is still refused as a fragmented container, which keeps the fragment
+ *           only sample paths out of reach for file input
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SetDataSource_FragmentedMoovRejected_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    auto dataSource = CreateDataSourceForBytes(BuildMp4WithSampleTrack({{1U, 1024U}}, true));
+    EXPECT_EQ(plugin->SetDataSource(dataSource), Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_RelativePts_SttsCountOverflowRejected_001
+ * @tc.desc: Verify the PTS/index conversions refuse an stts table whose sample count overflows and one
+ *           with no samples, instead of treating either as a valid count
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_RelativePts_SttsCountOverflowRejected_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    // With a ctts table the conversion stops after one sample, so the call returns quickly either way.
+    plugin->firstTrack_ = BuildConversionTestTrack(true);
+    ASSERT_NE(plugin->firstTrack_, nullptr);
+    uint32_t index = UINT32_MAX;
+    EXPECT_EQ(plugin->GetIndexByRelativePresentationTimeUs(0, 0, index), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(index, UINT32_MAX);
+    EXPECT_EQ(plugin->absolutePTSOfIndexZero_, INT64_MAX);
+    uint64_t relativePts = 42;
+    EXPECT_EQ(plugin->GetRelativePresentationTimeUsByIndex(0, 0, relativePts), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(relativePts, 42U);
+    // An empty table is refused as well: there is nothing to convert.
+    plugin->firstTrack_ = BuildConversionTestTrack(true);
+    plugin->firstTrack_->sampleHelper->sttsEntry_.clear();
+    EXPECT_EQ(plugin->GetIndexByRelativePresentationTimeUs(0, 0, index), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(plugin->GetRelativePresentationTimeUsByIndex(0, 0, relativePts), Status::ERROR_INVALID_DATA);
+    EXPECT_EQ(relativePts, 42U);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SttsConversion_IterationBudget_001
+ * @tc.desc: Verify both stts conversion loops are bounded by the validated sample count passed to them
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SttsConversion_IterationBudget_001, TestSize.Level1)
+{
+    auto plugin = std::make_shared<MPEG4DemuxerPlugin>(MPEG4_PLUGIN_NAME);
+    ASSERT_NE(plugin, nullptr);
+    plugin->firstTrack_ = BuildConversionTestTrack(false);
+    ASSERT_NE(plugin->firstTrack_, nullptr);
+    plugin->firstTrack_->sampleHelper->sttsEntry_ = {{4, 0}};
+    // Four samples are four visits: the count itself is accepted, one less stops the last sample.
+    EXPECT_EQ(plugin->ConvertPTSAndIndexOnlyByStts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 4), Status::OK);
+    plugin->ResetParametersOfPTSAndIndexConversion();
+    EXPECT_EQ(plugin->ConvertPTSAndIndexOnlyByStts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 3),
+        Status::ERROR_INVALID_DATA);
+    // Same table with a ctts entry covering the samples: the combined loop takes the same budget.
+    plugin->firstTrack_->sampleHelper->cttsEntry_ = {{4, 0}};
+    plugin->ResetParametersOfPTSAndIndexConversion();
+    EXPECT_EQ(plugin->ConvertPTSAndIndexBySttsAndCtts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 4), Status::OK);
+    plugin->ResetParametersOfPTSAndIndexConversion();
+    EXPECT_EQ(plugin->ConvertPTSAndIndexBySttsAndCtts(plugin->firstTrack_,
+        Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 3),
+        Status::ERROR_INVALID_DATA);
+}
 } // namespace OHOS

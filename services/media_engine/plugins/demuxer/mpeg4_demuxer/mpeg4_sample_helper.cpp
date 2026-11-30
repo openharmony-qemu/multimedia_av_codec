@@ -208,8 +208,10 @@ Status ConvertTimeScaleRoundNearest(int64_t multiplicand, int64_t multiplier, in
     
 int64_t GetClosestSync(int64_t prevTime, int64_t nextTime, int64_t reqTime)
 {
-    int64_t prevDiff = std::abs(reqTime - prevTime);
-    int64_t nextDiff = std::abs(nextTime - reqTime);
+    // Both callers pass prev <= req <= next, so the unsigned differences are the exact distances; the
+    // signed difference overflows as soon as the previous sync sample carries an extreme (fragment) dts.
+    uint64_t prevDiff = static_cast<uint64_t>(reqTime) - static_cast<uint64_t>(prevTime);
+    uint64_t nextDiff = static_cast<uint64_t>(nextTime) - static_cast<uint64_t>(reqTime);
     
     return (prevDiff <= nextDiff) ? PREVIOUS_FRAME : NEXT_FRAME;
 }
@@ -1234,16 +1236,14 @@ Status MPEG4SampleHelper::SetTrackFragmentDecodeTimeParams(int64_t dataOffset, i
     FALSE_RETURN_V_NOLOG((!version || dataSize - sizeof(header) >= sizeof(uint64_t)) &&
         (version || dataSize - sizeof(header) >= sizeof(uint32_t)), Status::ERROR_INVALID_DATA);
 
-    if (version) {
-        uint8_t data[8];
-        ret = dataReader_->ReadUintData(currentOffset, data, sizeof(data));
-        tfdtDts_ = static_cast<int64_t>(GetU64Value(data, sizeof(data)));
-    } else {
-        uint8_t data[4];
-        ret = dataReader_->ReadUintData(currentOffset, data, sizeof(data));
-        tfdtDts_ = GetU32Value(data, sizeof(data));
-    }
-    return ret;
+    // Publish the decode time only after the payload was really read: a failed read leaves part of
+    // the buffer unwritten, and the value outlives this call.
+    const size_t payloadSize = version ? sizeof(uint64_t) : sizeof(uint32_t);
+    uint8_t data[sizeof(uint64_t)] = {0};
+    ret = dataReader_->ReadUintData(currentOffset, data, payloadSize);
+    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read tfdt failed");
+    tfdtDts_ = version ? static_cast<int64_t>(GetU64Value(data, sizeof(data))) : GetU32Value(data, sizeof(data));
+    return Status::OK;
 }
 // LCOV_EXCL_STOP
 
@@ -1500,8 +1500,10 @@ bool MPEG4SampleHelper::InsertSampleEntry(SampleIndexEntry&& sample, uint32_t du
         if (durationIt != durationOverrides_.end() && durationIt->sampleIndex == sampleIndex - 1) {
             durationOverrides_.erase(durationIt);
         }
-        int64_t derived = sampleIndexEntry_[sampleIndex].dts - sampleIndexEntry_[sampleIndex - 1].dts;
-        if (derived != previousDuration) {
+        int64_t derived = 0;
+        const bool derivedOverflow = __builtin_sub_overflow(sampleIndexEntry_[sampleIndex].dts,
+            sampleIndexEntry_[sampleIndex - 1].dts, &derived);
+        if (derivedOverflow || derived != previousDuration) {
             FALSE_RETURN_V_NOLOG(AddDurationOverride(sampleIndex - 1, previousDuration) == Status::OK, false);
         }
     }
@@ -2217,20 +2219,21 @@ Status MPEG4SampleHelper::ApplyEditList()
     return Status::OK;
 }
 
-uint32_t MPEG4SampleHelper::CalculateSampleCount()
+Status MPEG4SampleHelper::CalculateSampleCount(uint32_t& sampleCount)
 {
     constexpr uint32_t maxTotalSampleCount =
         std::numeric_limits<uint32_t>::max() / sizeof(SampleIndexEntry);
-    uint32_t sampleCount = 0;
+    sampleCount = 0;
     for (const auto& entry : sttsEntry_) {
         uint32_t temp = 0;
+        // Report the overflow: a folded 0 would pass every "count <= limit" check of the callers.
         FALSE_RETURN_V_MSG_E(entry.count > 0 && entry.count <= maxTotalSampleCount &&
             !__builtin_add_overflow(sampleCount, entry.count, &temp) && temp <= maxTotalSampleCount,
-            0, "sampleCount overflow");
+            Status::ERROR_INVALID_DATA, "sampleCount overflow");
         sampleCount = temp;
     }
     MEDIA_LOG_I("sampleCount is " PUBLIC_LOG_U32, sampleCount);
-    return sampleCount;
+    return Status::OK;
 }
 
 bool MPEG4SampleHelper::IsBrokenSampleTable() const
