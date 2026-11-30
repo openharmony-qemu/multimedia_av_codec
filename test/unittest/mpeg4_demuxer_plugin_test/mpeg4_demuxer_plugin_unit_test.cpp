@@ -15379,6 +15379,96 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SourceRouting_LoadAndReb
     EXPECT_EQ(RebootWithResniff(manager, streamDemuxer), FFMPEG_MP4_PLUGIN_NAME);
 }
 
+namespace {
+// Scripted replacement for the read-timeout clock: call N returns baseMs + offsetsMs[N - 1]; once the
+// script is exhausted every further call advances by 1 s so a stalled loop always terminates.
+struct FakeReadTimeoutClockScript {
+    std::vector<int64_t> offsetsMs;
+    int64_t baseMs = 1000000;
+    std::atomic<int32_t> callCount {0};
+    // A value that no real clock produces, so a start time taken elsewhere can never match it.
+    std::atomic<int64_t> startSeenBySecondCall {INT64_MIN};
+    const std::atomic<int64_t>* readStartTimeMs = nullptr;
+};
+
+FakeReadTimeoutClockScript g_readTimeoutClockScript;
+
+int64_t FakeReadTimeoutClock()
+{
+    const int32_t call = g_readTimeoutClockScript.callCount.fetch_add(1) + 1;
+    if (call == 2 && g_readTimeoutClockScript.readStartTimeMs != nullptr) {
+        g_readTimeoutClockScript.startSeenBySecondCall.store(
+            g_readTimeoutClockScript.readStartTimeMs->load(std::memory_order_acquire));
+    }
+    const auto& offsets = g_readTimeoutClockScript.offsetsMs;
+    const int64_t last = offsets.back();
+    const int64_t offset = call <= static_cast<int32_t>(offsets.size())
+        ? offsets[static_cast<size_t>(call - 1)]
+        : last + static_cast<int64_t>(call - static_cast<int32_t>(offsets.size())) * 1000;
+    return g_readTimeoutClockScript.baseMs + offset;
+}
+
+class ScopedReadTimeoutClock {
+public:
+    explicit ScopedReadTimeoutClock(std::vector<int64_t> offsetsMs)
+        : saved_(Plugins::MPEG4::detail::ReadTimeoutClockHook())
+    {
+        g_readTimeoutClockScript.offsetsMs = std::move(offsetsMs);
+        g_readTimeoutClockScript.callCount.store(0);
+        g_readTimeoutClockScript.startSeenBySecondCall.store(INT64_MIN);
+        Plugins::MPEG4::detail::ReadTimeoutClockHook() = &FakeReadTimeoutClock;
+    }
+
+    ~ScopedReadTimeoutClock()
+    {
+        Plugins::MPEG4::detail::ReadTimeoutClockHook() = saved_;
+    }
+
+    ScopedReadTimeoutClock(const ScopedReadTimeoutClock&) = delete;
+    ScopedReadTimeoutClock& operator=(const ScopedReadTimeoutClock&) = delete;
+
+private:
+    Plugins::MPEG4::detail::ReadTimeoutClock saved_;
+};
+
+// Builds the MPEG4 plugin from this tree (not through PluginManagerV2) on a stream demuxer whose
+// reads can be switched to fail after initialization.
+void InitDeferredFailMpeg4Plugin(const std::string& filePath, int& fd, MediaInfo& mediaInfo,
+    std::shared_ptr<MPEG4DemuxerPlugin>& plugin, std::shared_ptr<Mpeg4StreamDemuxerPullDataFailMock>& streamDemuxer)
+{
+    struct stat fileStatus {};
+    fd = open(filePath.c_str(), O_RDONLY);
+    if (fd < 0 || stat(filePath.c_str(), &fileStatus) != 0) {
+        ADD_FAILURE() << "Failed to open file: " << filePath;
+        return;
+    }
+    auto uri = "fd://" + std::to_string(fd) + "?offset=0&size=" + std::to_string(fileStatus.st_size);
+    auto demuxerPluginManager = std::make_shared<DemuxerPluginManager>();
+    auto source = std::make_shared<Source>();
+    source->SetCallback(std::make_shared<Mpeg4SourceCallback>(demuxerPluginManager));
+    streamDemuxer = std::make_shared<Mpeg4StreamDemuxerPullDataFailMock>(0, 0);
+    plugin = std::make_shared<MPEG4DemuxerPlugin>("avdemux_mpeg4");
+    if (source->SetSource(std::make_shared<MediaSource>(uri)) != Status::OK) {
+        ADD_FAILURE() << "Set source failed";
+        return;
+    }
+    std::vector<StreamInfo> streams;
+    source->GetStreamInfo(streams);
+    demuxerPluginManager->InitDefaultPlay(streams);
+    streamDemuxer->SetInterruptState(false);
+    streamDemuxer->SetSource(source);
+    if (streamDemuxer->Init("") != Status::OK) {
+        ADD_FAILURE() << "Init stream demuxer failed";
+        return;
+    }
+    streamDemuxer->SetDemuxerState(0, DemuxerState::DEMUXER_STATE_PARSE_FRAME);
+    auto dataSource = std::make_shared<DataSourceImpl>(streamDemuxer, 0);
+    if (plugin->SetDataSource(dataSource) != Status::OK || plugin->GetMediaInfo(mediaInfo) != Status::OK) {
+        ADD_FAILURE() << "Init MPEG4 plugin failed";
+    }
+}
+} // namespace
+
 /**
  * @tc.name: Mpeg4SampleBufferPool_Acquire_NoMemoryReturnsNull_001
  * @tc.desc: Verify Acquire returns nullptr and leaves capacity untouched when the allocation fails, and the pool
@@ -15411,5 +15501,73 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4SampleBufferPool_Acquire_NoMemoryRetur
     pool.Recycle(second, secondCapacity);
     pool.Recycle(reused, reusedCapacity);
     pool.Clear();
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_ReadSampleDataTimeout_MonotonicClock_001
+ * @tc.desc: Verify the read-data timeout takes both its start time and its elapsed time from the monotonic clock
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_ReadSampleDataTimeout_MonotonicClock_001, TestSize.Level1)
+{
+    Plugins::MPEG4::MPEG4DemuxerPlugin plugin("avdemux_mpeg4");
+    plugin.readTimeoutMs_.store(100, std::memory_order_release);
+    plugin.readStartTimeMs_.store(0, std::memory_order_release);
+    auto sample = std::make_shared<Plugins::MPEG4::Sample>();
+    sample->data = std::make_unique<uint8_t[]>(16);
+    {
+        ScopedReadTimeoutClock clock({0, 100, 101});
+        g_readTimeoutClockScript.readStartTimeMs = &plugin.readStartTimeMs_;
+        EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::OK);
+        EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), g_readTimeoutClockScript.baseMs);
+        // Exactly at the limit is not a timeout; one millisecond past it is.
+        EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::OK);
+        EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::ERROR_UNKNOWN);
+        EXPECT_EQ(sample->data, nullptr);
+        EXPECT_EQ(g_readTimeoutClockScript.callCount.load(), 3);
+    }
+    EXPECT_EQ(g_readTimeoutClockScript.startSeenBySecondCall.load(), g_readTimeoutClockScript.baseMs);
+    plugin.readStartTimeMs_.store(0, std::memory_order_release);
+    // Results other than ERROR_AGAIN and a disabled timeout never consult the clock.
+    EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_INVALID_DATA, sample), Status::OK);
+    plugin.readTimeoutMs_.store(0, std::memory_order_release);
+    EXPECT_EQ(plugin.UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample), Status::OK);
+    EXPECT_EQ(plugin.readStartTimeMs_.load(std::memory_order_acquire), 0);
+}
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_SeekToFrameByDts_ReadTimeoutMonotonicClock_001
+ * @tc.desc: Verify a seek prefetch on a stalled source leaves through the read timeout driven by the monotonic clock
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SeekToFrameByDts_ReadTimeoutMonotonicClock_001, TestSize.Level1)
+{
+    std::shared_ptr<MPEG4DemuxerPlugin> plugin;
+    std::shared_ptr<Mpeg4StreamDemuxerPullDataFailMock> streamDemuxer;
+    int fd = -1;
+    MediaInfo mediaInfo;
+    InitDeferredFailMpeg4Plugin(TEST_MP4_PATH_H264_B, fd, mediaInfo, plugin, streamDemuxer);
+    ASSERT_NE(plugin, nullptr);
+    ASSERT_NE(streamDemuxer, nullptr);
+    auto selectedTrackIds = SelectSupportedTracks(plugin, mediaInfo);
+    ASSERT_FALSE(selectedTrackIds.empty());
+    ASSERT_EQ(plugin->EnsureSelectedTracksDense(), Status::OK);
+    ASSERT_EQ(plugin->SetReadTimeoutForInitSeek(200), Status::OK);
+    // Every read from now on stalls, so the prefetch can only leave through the read timeout.
+    streamDemuxer->ResetFailState();
+    streamDemuxer->SetFailParams(0, std::numeric_limits<size_t>::max());
+    int64_t realSeekTime = 0;
+    {
+        ScopedReadTimeoutClock clock({0, 50, 190, 1190});
+        g_readTimeoutClockScript.readStartTimeMs = &plugin->readStartTimeMs_;
+        EXPECT_NE(plugin->SeekToFrameByDts(static_cast<int32_t>(selectedTrackIds.front()), 0,
+            SeekMode::SEEK_CLOSEST, realSeekTime, 200), Status::OK);
+        // The start is recorded on the first stall and evaluated on one of the next scripted steps.
+        EXPECT_GE(g_readTimeoutClockScript.callCount.load(), 2);
+        EXPECT_LE(g_readTimeoutClockScript.callCount.load(), 4);
+        EXPECT_EQ(g_readTimeoutClockScript.startSeenBySecondCall.load(), g_readTimeoutClockScript.baseMs);
+    }
+    plugin->Reset();
+    close(fd);
 }
 } // namespace OHOS

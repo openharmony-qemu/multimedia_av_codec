@@ -147,6 +147,11 @@ enum class AVReadPacketStopState : uint32_t {
     FALSE,
 };
 
+// Clock consulted by the read-data retry loops when they decide whether a stalled read timed out.
+// It must stay monotonic: a wall clock can jump backwards and postpone the timeout indefinitely.
+using ReadTimeoutClock = int64_t (*)();
+ReadTimeoutClock& ReadTimeoutClockHook();
+
 } // namespace detail
 
 bool ShouldClearAudioDiscardForSkipPacket(
