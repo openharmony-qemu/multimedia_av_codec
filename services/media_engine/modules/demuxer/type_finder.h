@@ -34,6 +34,8 @@ public:
     struct StreamContext {
         int32_t streamId = -1;
         Plugins::Seekable seekable = Plugins::Seekable::INVALID;
+        // Rewrites a sniffed native MP4 hit to the FFmpeg mov family, see RouteMpeg4PluginName.
+        bool preferFfmpegMpeg4 = false;
     };
 
     TypeFinder();
@@ -45,6 +47,10 @@ public:
         StreamContext streamContext);
 
     std::string FindMediaType();
+
+    // A sniffed native MP4 hit is served by the FFmpeg mov family when preferFfmpegMpeg4 is set; any other
+    // plugin name is returned unchanged.
+    static std::string RouteMpeg4PluginName(const std::string& pluginName, bool preferFfmpegMpeg4);
 
     uint64_t GetSniffSize() override;
 
@@ -85,6 +91,7 @@ private:
     std::function<void(std::string)> typeFound_;
     int32_t streamID_ = -1;
     Plugins::Seekable seekable_ {Plugins::Seekable::INVALID};
+    bool preferFfmpegMpeg4_ = false;
     std::atomic<uint64_t> sniffSize_ {0};
     std::mutex mutex_;
     std::condition_variable readCond_;

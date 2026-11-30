@@ -110,6 +110,7 @@ public:
 
     bool IsSeekToTimeSupported();
     bool IsLocalFd();
+    std::string GetProtocol();
     int64_t GetDuration();
     std::pair<int64_t, bool> GetStartInfo();
     Status SeekToTime(int64_t seekTime, SeekMode mode);
