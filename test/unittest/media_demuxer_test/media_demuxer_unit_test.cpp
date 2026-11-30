@@ -2847,4 +2847,4 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SeekWindowFastConsumeChain_0200, Tes
     EXPECT_FALSE(controller->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
     task->Stop();
 }
-}
+}
