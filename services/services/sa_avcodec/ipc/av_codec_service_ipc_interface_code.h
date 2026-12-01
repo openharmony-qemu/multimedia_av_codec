@@ -27,7 +27,8 @@ enum class CodecListenerInterfaceCode {
     ON_OUTPUT_BUFFER_BINDED,
     ON_OUTPUT_BUFFER_UN_BINDED,
     ON_OUTPUT_STRATEGY_INFO,
-    ON_RECLAIM
+    ON_RECLAIM,
+    ON_FRAME_DROPPED
 };
 
 enum class CodecServiceInterfaceCode {

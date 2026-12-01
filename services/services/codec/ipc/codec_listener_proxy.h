@@ -37,6 +37,7 @@ public:
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;
     void OnOutputBufferUnbinded() override;
+    void OnFrameDropped(int64_t pts) override;
 
 private:
     sptr<IStandardCodecListener> listener_ = nullptr;
@@ -56,6 +57,7 @@ public:
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;
     void OnOutputBufferUnbinded() override;
+    void OnFrameDropped(int64_t pts) override;
     void OnReclaim() override;
 
     bool InputBufferInfoFromParcel(uint32_t index, AVCodecBufferInfo &info, AVCodecBufferFlag &flag,

@@ -1780,6 +1780,13 @@ void CodecServer::OnMemoryChanged(uint32_t dmaSize)
     AVCodecServerManager::GetInstance().UpdateInstanceDmaUsage(instanceId_, dmaSize);
 }
 
+void CodecServer::OnFrameDropped(int64_t pts)
+{
+    std::shared_lock<std::shared_mutex> lock(cbMutex_);
+    CHECK_AND_RETURN_LOG_WITH_TAG(videoCb_ != nullptr, "videoCb_ is nullptr!");
+    videoCb_->OnFrameDropped(pts);
+}
+
 void CodecServer::HandleOutputBufferAvailability(uint32_t index, std::shared_ptr<AVBuffer> buffer)
 {
     CHECK_AND_RETURN_LOG(buffer != nullptr, "HandleOutputBufferAvailability AVBuffer is null");

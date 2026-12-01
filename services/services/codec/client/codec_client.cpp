@@ -730,6 +730,12 @@ void CodecClient::OnOutputBufferUnbinded()
     circular_.OnOutputBufferUnbinded();
 }
 
+void CodecClient::OnFrameDropped(int64_t pts)
+{
+    AVCODEC_FUNC_TRACE_WITH_TAG_CLIENT;
+    circular_.OnFrameDropped(pts);
+}
+
 void CodecClient::OnReclaim()
 {
     std::shared_ptr<std::function<void()>> listener = std::atomic_load(&reclaimListener_);

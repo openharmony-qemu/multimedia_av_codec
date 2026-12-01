@@ -285,6 +285,23 @@ void CodecListenerProxy::OnReclaim()
     CHECK_AND_RETURN_LOG(error == AVCS_ERR_OK, "OnReclaim send request failed, error: %{public}d", error);
 }
 
+void CodecListenerProxy::OnFrameDropped(int64_t pts)
+{
+    if (!needNotify_.load()) {
+        return;
+    }
+    MessageParcel data;
+    MessageParcel reply;
+    MessageOption option(MessageOption::TF_ASYNC);
+    bool token = data.WriteInterfaceToken(CodecListenerProxy::GetDescriptor());
+    CHECK_AND_RETURN_LOG(token, "OnFrameDropped write descriptor failed!");
+    data.WriteUint64(GetGeneration());
+    data.WriteInt64(pts);
+    int error =
+        Remote()->SendRequest(static_cast<uint32_t>(CodecListenerInterfaceCode::ON_FRAME_DROPPED), data, reply, option);
+    CHECK_AND_RETURN_LOG(error == AVCS_ERR_OK, "OnFrameDropped send request failed, error: %{public}d", error);
+}
+
 bool CodecListenerProxy::InputBufferInfoFromParcel(uint32_t index, AVCodecBufferInfo &info, AVCodecBufferFlag &flag,
                                                    MessageParcel &data)
 {
@@ -376,6 +393,13 @@ void CodecListenerCallback::OnOutputBufferUnbinded()
 {
     if (listener_ != nullptr) {
         listener_->OnOutputBufferUnbinded();
+    }
+}
+
+void CodecListenerCallback::OnFrameDropped(int64_t pts)
+{
+    if (listener_ != nullptr) {
+        listener_->OnFrameDropped(pts);
     }
 }
 } // namespace MediaAVCodec
