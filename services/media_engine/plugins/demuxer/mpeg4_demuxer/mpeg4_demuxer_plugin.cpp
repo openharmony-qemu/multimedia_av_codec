@@ -5289,14 +5289,14 @@ Status MPEG4DemuxerPlugin::CheckCacheDataLimit(uint32_t trackId)
     if (cachelimitSize_ <= 0) {
         return Status::OK;
     }
-    if (!outOfLimit_) {
+    if (!outOfLimit_.load(std::memory_order_relaxed)) {
         uint32_t limitSize = cachelimitSize_.load(std::memory_order_relaxed);
         auto cacheDataSize = GetTrackCacheDataSize(trackId);
         if (cacheDataSize > limitSize) {
             MEDIA_LOG_W("Cache out of limit: trackId=" PUBLIC_LOG_U32 ", cacheBytes=" PUBLIC_LOG_U32
                 ", limitBytes=" PUBLIC_LOG_U32 ", byUser=" PUBLIC_LOG_D32, trackId, cacheDataSize,
                 limitSize, static_cast<int32_t>(setLimitByUser_.load(std::memory_order_relaxed)));
-            outOfLimit_ = true;
+            outOfLimit_.store(true, std::memory_order_relaxed);
         }
     }
     return Status::OK;
