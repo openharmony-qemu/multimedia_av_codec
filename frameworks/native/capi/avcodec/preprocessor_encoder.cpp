@@ -242,6 +242,11 @@ bool PreprocessorEncoder::IsValidPreprocEncoderMime(const char *mime)
     AVCodecListImpl codecList;
     CHECK_AND_RETURN_RET_LOG(codecList.Init() == AVCS_ERR_OK, false, "Init AVCodecList failed!");
     CapabilityData *cap = codecList.GetCapability(mimeStr, true, AVCodecCategory::AVCODEC_NONE);
+#ifdef EMULATOR_ENABLED
+    if (!HasCodecCapabilityOnEmulator(mime, OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
     CHECK_AND_RETURN_RET_LOG(cap != nullptr, false, "Video encoder capability is not found: %{public}s", mime);
     return cap->codecType == static_cast<int32_t>(AVCodecType::AVCODEC_TYPE_VIDEO_ENCODER) && cap->mimeType == mimeStr;
 }
@@ -304,6 +309,11 @@ OH_AVErrCode PreprocessorEncoder::CreateSecondary(OH_AVCodec *primary, OH_AVCode
 
     CHECK_AND_RETURN_RET_LOG(IsPrimaryEncoderMagic(primary->magic_), AV_ERR_INVALID_VAL, "Primary magic error!");
     auto *primaryEnc = reinterpret_cast<PreprocessorEncoder *>(primary);
+#ifdef EMULATOR_ENABLED
+    if (!HasCodecCapabilityOnEmulator(primaryEnc->mime_.c_str(), OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
+        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
+    }
+#endif
 
     std::scoped_lock primaryLock(primaryEnc->instanceMutex_);
     CHECK_AND_RETURN_RET_LOG(primaryEnc->secondary_ == nullptr, AV_ERR_OPERATE_NOT_PERMIT,
@@ -388,11 +398,6 @@ OH_AVErrCode PreprocessorEncoder::InitAsPrimary(const char *mime)
         "CallbackDispatcher create failed!");
 
     auto videoEncoder = VideoEncoderFactory::CreateByMime(mime_);
-#ifdef EMULATOR_ENABLED
-    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(mime_.c_str(), OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
-        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
-    }
-#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, AV_ERR_NO_MEMORY, "VideoEncoder create failed!");
 
     videoEncoderObject_ = std::make_shared<VideoEncoderObject>(videoEncoder);
@@ -421,11 +426,6 @@ OH_AVErrCode PreprocessorEncoder::InitAsSecondary(PreprocessorEncoder *primary)
         "CallbackDispatcher create failed!");
 
     auto videoEncoder = VideoEncoderFactory::CreateByMime(mime_);
-#ifdef EMULATOR_ENABLED
-    if (videoEncoder == nullptr && !HasCodecCapabilityOnEmulator(mime_.c_str(), OH_AVCODEC_TYPE_VIDEO_ENCODER, false)) {
-        AVCODEC_LOGE("The capability is not supported on the emulator at this time.");
-    }
-#endif
     CHECK_AND_RETURN_RET_LOG(videoEncoder != nullptr, AV_ERR_NO_MEMORY, "VideoEncoder create failed!");
 
     videoEncoderObject_ = std::make_shared<VideoEncoderObject>(videoEncoder);
