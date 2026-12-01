@@ -409,7 +409,6 @@ constexpr uint64_t AV3A_DCA3_BOX_MIN_SIZE = 5;
 constexpr uint64_t AV3A_DCA3_BOX_MAX_SIZE = 7;
 // btrt box payload layout: bufferSizeDB(4), maxBitrate(4), avgBitrate(4).
 constexpr uint32_t AV3A_BTRT_FIELD_SIZE = 4;
-constexpr uint32_t AV3A_BTRT_MAX_AND_AVG_BITRATE_SIZE = 8;
 constexpr uint32_t AV3A_BTRT_MIN_DATA_SIZE = 12;
 constexpr int32_t AV3A_AUDIO_FRAME_SIZE = 1024;
 constexpr uint8_t AV3A_LOSSY_CODEC_ID = 2;
@@ -436,12 +435,6 @@ struct Av3aChannelConfig {
     uint8_t index;
     AudioChannelLayout layout;
     int32_t channels;
-};
-
-struct MultiplyDisplayMatrixDataLen {
-    size_t lenA = 0;
-    size_t lenB = 0;
-    size_t lenC = 0;
 };
 
 constexpr std::array<Av3aResolutionInfo, 4> AV3A_RESOLUTION_TABLE = {{
@@ -1150,32 +1143,41 @@ bool IsDisplayMatrixIdentity(const int32_t matrix[3][3], const size_t len)
     return IsIdentityMatrix(reinterpret_cast<const int32_t*>(matrix));
 }
 
-void MultiplyDisplayMatrix(const int32_t a[3][3], const int32_t b[3][3], int32_t result[3][3],
-                           MultiplyDisplayMatrixDataLen len)
+// Fixed-point dot product of row i of a and column j of b; every term is shifted back by its own scale.
+int64_t MultiplyMatrixElement(const int32_t (&a)[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS],
+                              const int32_t (&b)[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS], uint16_t i,
+                              uint16_t j)
 {
-    FALSE_RETURN_MSG_D(a != nullptr && b != nullptr && result != nullptr, "Invalid params");
-    FALSE_RETURN_MSG_D(len.lenA == 36UL && len.lenB == 36UL && len.lenC == 36UL, "Invalid params len");
     // MPEG4 display matrix的位移量，用于定点数运算
     // [0][0], [1][1] 元素使用16位小数
     // [2][2] 元素使用30位小数
     const uint32_t shift[3] = { 16, 16, 30 };
+    int64_t acc = 0;
+    for (uint16_t k = 0; k < DISPLAY_MATRIX_COLS; ++k) {
+        // 64-bit arithmetic keeps the intermediate products from overflowing. Division truncates towards zero,
+        // so a negative product with a remainder is decremented to keep the floor semantics of the old shift.
+        const int64_t product = static_cast<int64_t>(a[i][k]) * b[k][j];
+        const int64_t scale = static_cast<int64_t>(uint64_t{1} << shift[k]);
+        const int64_t quotient = product / scale;
+        const int64_t remainder = product % scale;
+        acc += quotient - (product < 0 && remainder != 0);
+    }
+    return acc;
+}
+
+// All three operands are fixed 3x3 matrices; the reference parameters let the compiler enforce that.
+void MultiplyDisplayMatrix(const int32_t (&a)[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS],
+                           const int32_t (&b)[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS],
+                           int32_t (&result)[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS])
+{
     const int32_t elementCount = 9; // 3x3矩阵有9个元素
     // 初始化结果矩阵
     std::fill(&result[0][0], &result[0][0] + elementCount, 0);
     // 执行矩阵乘法：result = a * b
     for (uint16_t i = 0; i < DISPLAY_MATRIX_ROWS; ++i) {
         for (uint16_t j = 0; j < DISPLAY_MATRIX_COLS; ++j) {
-            int64_t acc = 0;
-            for (uint16_t k = 0; k < DISPLAY_MATRIX_COLS; ++k) {
-                // 使用64位避免中间计算溢出。除法向零取整，因此负数有余数时需要减一，
-                // 以保持原算术右移的向下取整语义。位移操作只作用于无符号整数。
-                const int64_t product = static_cast<int64_t>(a[i][k]) * b[k][j];
-                const int64_t scale = static_cast<int64_t>(uint64_t{1} << shift[k]);
-                const int64_t quotient = product / scale;
-                const int64_t remainder = product % scale;
-                acc += quotient - (product < 0 && remainder != 0);
-            }
-            result[i][j] = static_cast<int32_t>(std::clamp<int64_t>(acc, INT32_MIN, INT32_MAX));
+            result[i][j] = static_cast<int32_t>(
+                std::clamp<int64_t>(MultiplyMatrixElement(a, b, i, j), INT32_MIN, INT32_MAX));
         }
     }
 }
@@ -2473,9 +2475,7 @@ Status MPEG4AtomParser::ApplyTkhdDisplayMatrix(const MPEG4Atom& currentAtom, con
     // 计算最终的display matrix (track * movie)
     int32_t resultMatrix[DISPLAY_MATRIX_ROWS][DISPLAY_MATRIX_COLS];
     if (ctx->hasMovieDisplayMatrix) {
-        MultiplyDisplayMatrixDataLen len{sizeof(trackDisplayMatrix),
-                                         sizeof(ctx->movieDisplayMatrix), sizeof(resultMatrix)};
-        MultiplyDisplayMatrix(trackDisplayMatrix, ctx->movieDisplayMatrix, resultMatrix, len);
+        MultiplyDisplayMatrix(trackDisplayMatrix, ctx->movieDisplayMatrix, resultMatrix);
     } else {
         FALSE_RETURN_V_MSG_D(
             memcpy_s(&resultMatrix[0][0], sizeof(int32_t) * DISPLAY_MATRIX_ROWS * DISPLAY_MATRIX_COLS,
@@ -3776,7 +3776,7 @@ Status MPEG4AtomParser::ParseBtrt(MPEG4Atom currentAtom, int32_t depth, ParseCon
     ctx->offset += static_cast<int64_t>(currentAtom.size);
 
     uint8_t btrtInfo[btrtReadSize];
-    // Skip version and flags (4 bytes)
+    // Skip bufferSizeDB (4 bytes)
     Status ret = dataReader_->ReadUintData(ctx->dataOffset + btrtReadOffset, btrtInfo, sizeof(btrtInfo));
     FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Read btrt info failed");
     uint32_t avgBitrate = GetU32Value(&btrtInfo[4]);
@@ -3901,7 +3901,7 @@ Status MPEG4AtomParser::ScanAv3aChildAtoms(int64_t childOffset, int64_t dataEndO
     return Status::OK;
 }
 
-void MPEG4AtomParser::ApplyAv3aBtrtBitrate(const uint8_t* btrtInfo)
+void MPEG4AtomParser::ApplyAv3aBtrtBitrate(const uint8_t (&btrtInfo)[AV3A_BTRT_MAX_AND_AVG_BITRATE_SIZE])
 {
     // FFmpeg's upstream mov_read_btrt writes maxBitrate to codecpar->bit_rate, but the
     // FFmpeg used here has no btrt reader and derives bit_rate from the sample data (an
