@@ -6128,7 +6128,7 @@ Status MPEG4DemuxerPlugin::GetCurrentCacheFrameCount(uint32_t trackId, uint32_t&
     }
 
     uint32_t cachedFrames = GetTrackCacheFrameCount(trackId); // 返回对应缓存的samplePacket个数
-    FALSE_RETURN_V_MSG_D(cachedFrames <= UINT32_MAX, Status::ERROR_WRONG_STATE, "FrameCount is invalid");
+    FALSE_RETURN_V_MSG_D(cachedFrames < UINT32_MAX, Status::ERROR_WRONG_STATE, "FrameCount is invalid");
     frameCount = cachedFrames;
     return Status::OK;
 }
