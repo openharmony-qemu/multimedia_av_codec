@@ -158,6 +158,13 @@ void FullBox::SetVersion(uint8_t version)
     version_ = version;
 }
 
+void FullBox::SetFlags(uint32_t flags)
+{
+    flags_[0] = static_cast<uint8_t>((flags >> 16) & 0xFF);  // 23-16 bits
+    flags_[1] = static_cast<uint8_t>((flags >> 8) & 0xFF);   // 15-8 bits
+    flags_[2] = static_cast<uint8_t>(flags & 0xFF);          // 7-0 bits
+}
+
 uint32_t AnyBox::GetSize()
 {
     // size_ 不包含box 长度和type的字节数
@@ -376,6 +383,39 @@ int64_t HdlrBox::Write(std::shared_ptr<AVIOStream> io)
     io->Write(reserved_[1]);
     io->Write(reserved_[2]);  // 2
     io->Write(name_); // 要写字符串的结束符\x00
+    WriteChild(io);
+    return io->GetPos();
+}
+
+MovHdlrBox::MovHdlrBox(uint32_t size, std::string type, uint8_t version, uint32_t flags)
+    : HdlrBox(size, std::move(type), version, flags)
+{
+}
+
+uint32_t MovHdlrBox::GetSize()
+{
+    // size(4) + type(4) + version_flags(4) = BOX_BASE_LEN
+    // predefined(4) + handler_type(4) + manufacturer(4) + reserved(12) +  name_size(1) = 25
+    size_ = BOX_BASE_LEN + 25;
+    size_ += name_.length();
+    AppendChildSize();
+    return size_;
+}
+
+int64_t MovHdlrBox::Write(std::shared_ptr<AVIOStream> io)
+{
+    io->Write(size_);
+    io->Write(type_.data(), BOX_TYPE_LEN);
+    io->Write(version_);
+    io->Write(flags_, BOX_FLAGS_LEN);
+    io->Write(predefined_);
+    io->Write(handlerType_);
+    io->Write(manufacturer_);
+    io->Write(reserved_[0]);
+    io->Write(reserved_[1]);
+    io->Write(reserved_[2]);
+    io->Write(static_cast<uint8_t>(nameSize_));
+    io->Write(name_.c_str(), name_.size());  // 不写字符串的结束符\x00
     WriteChild(io);
     return io->GetPos();
 }
@@ -1247,6 +1287,32 @@ int64_t TrefBox::Write(std::shared_ptr<AVIOStream> io)
     io->Write(trefTag_);
     for (auto id : srcTrackIds_) {
         io->Write(id);
+    }
+    WriteChild(io);
+    return io->GetPos();
+}
+
+GminBox::GminBox(uint32_t size, std::string type, uint8_t version, uint32_t flags)
+    : FullBox(size, std::move(type), version, flags)
+{
+}
+
+uint32_t GminBox::GetSize()
+{
+    size_ = BOX_BASE_LEN + 8;
+    AppendChildSize();
+    return size_;
+}
+
+int64_t GminBox::Write(std::shared_ptr<AVIOStream> io)
+{
+    io->Write(size_);
+    io->Write(type_.data(), BOX_TYPE_LEN);
+    io->Write(version_);
+    io->Write(flags_, BOX_FLAGS_LEN);
+    io->Write(graphicsMode_);
+    for (auto &color : opColor_) {
+        io->Write(color);
     }
     WriteChild(io);
     return io->GetPos();

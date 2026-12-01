@@ -30,6 +30,23 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace Mpeg4 {
+constexpr int32_t BOX_TYPE_LEN = 4;
+constexpr int32_t INDEX_ZERO = 0;
+constexpr int32_t INDEX_ONE = 1;
+constexpr int32_t INDEX_TWO = 2;
+
+std::shared_ptr<TimedMetaTrack> TimedMetaTrackFactory::CreateTimedMetaTrack(std::string mimeType,
+    std::shared_ptr<BasicBox> moov, std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta,
+    bool isSitTrack)
+{
+    if (isSitTrack) {
+        MEDIA_LOG_I("sit track");
+        return std::make_shared<MovSitTrack>(std::move(mimeType), moov, tracks, useTimedMeta);
+    }
+    MEDIA_LOG_I("standard timed meta track");
+    return std::make_shared<TimedMetaTrack>(std::move(mimeType), moov, tracks, useTimedMeta);
+}
+
 TimedMetaTrack::TimedMetaTrack(std::string mimeType, std::shared_ptr<BasicBox> moov,
     std::vector<std::shared_ptr<BasicTrack>> &tracks, bool &useTimedMeta)
     : BasicTrack(std::move(mimeType), moov), tracks_(tracks), useTimedMeta_(useTimedMeta)
@@ -199,6 +216,152 @@ void TimedMetaTrack::DisposeDuration()
         data.mediaTime_ = -std::min(static_cast<int64_t>(0), mediaTime);
     }
     elstBox->data_.emplace_back(data);
+}
+
+std::shared_ptr<HdlrBox> TimedMetaTrack::CreateHdlrBox()
+{
+    std::shared_ptr<HdlrBox> hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(hdlrBox != nullptr, nullptr, "hdlrBox is nullptr!");
+    hdlrBox->predefined_ = 0;
+    hdlrBox->handlerType_ = hdlrType_;
+    hdlrBox->name_ = hdlrName_;
+    return hdlrBox;
+}
+
+std::shared_ptr<AnyBox> TimedMetaTrack::CreateTimedMetaTrackKeysBox(const std::shared_ptr<Meta>& trackDesc)
+{
+    std::string value = "";
+    if (trackDesc->GetData(Tag::TIMED_METADATA_KEY, value) &&
+        value.compare(0, 30, timedMetaTrackMebxMetaKeyName_) == 0) {  // string length 30
+        // There can be at most one member in the keybox
+        uint32_t keyBoxSize = static_cast<uint32_t>(value.length() + 12);
+        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, BoxParser::Uint32ToString(1));
+        timedMetaKeyBox->SetFunc([value, keyBoxSize] (std::shared_ptr<AVIOStream> io) {
+                io->Write(keyBoxSize);  /* size */
+                io->Write("keyd", BOX_TYPE_LEN);
+                io->Write("mdta", BOX_TYPE_LEN);
+                io->Write(value.c_str(), static_cast<uint32_t>(value.length()));
+            }, [keyBoxSize] () {
+                return keyBoxSize;
+            });
+        MEDIA_LOG_I("timed_metadata value:[%{public}s]", value.c_str());
+        return timedMetaKeyBox;
+    }
+    return nullptr;
+}
+
+Status MovSitTrack::Init(const std::shared_ptr<Meta> &trackDesc)
+{
+    Status ret = TimedMetaTrack::Init(trackDesc);
+    FALSE_RETURN_V_MSG_E(ret == Status::NO_ERROR, ret, "timed meta base track init failed");
+
+    predefined_ = FourCC2U32("mhlr");
+    manufacturer_ = FourCC2U32("appl");
+    hdlrName_ = "Core Media Metadata";
+    trackDesc->Get<Tag::MEDIA_SIT_TRACK_COVER_TIME>(movSitTrackCoverTime_);
+    MEDIA_LOG_I("movSitTrackCoverTime_ is %{public}d", movSitTrackCoverTime_);
+    return Status::NO_ERROR;
+}
+
+void MovSitTrack::DisposeDuration()
+{
+    auto mdhdBox = BasicBox::GetBoxPtr<MdhdBox>(moov_, trackPath_ + ".mdia.mdhd");
+    FALSE_RETURN_MSG(mdhdBox != nullptr, "mdhd box is empty");
+    mdhdBox->duration_ = 1;
+
+    auto tkhdBox = BasicBox::GetBoxPtr<TkhdBox>(moov_, trackPath_ + ".tkhd");
+    FALSE_RETURN_MSG(tkhdBox != nullptr, "tkhd box is empty");
+    tkhdBox->SetVersion(0);
+    tkhdBox->SetFlags(0x0000000F);
+    tkhdBox->duration_ = ConvertTimeToMpeg4(movSitTrackCoverTime_, timeScale_, RoundingType::DOWN) + 1;
+
+    // set elst box
+    auto elstBox = BasicBox::GetBoxPtr<ElstBox>(moov_, trackPath_ + ".edts.elst");
+    FALSE_RETURN_MSG(elstBox != nullptr, "elst box is empty");
+    elstBox->SetVersion(0);
+    elstBox->SetFlags(0);
+    elstBox->entryCount_ = 2;
+    ElstBox::Data data;
+    data.segmentDuration_ = ConvertTimeToMpeg4(movSitTrackCoverTime_, timeScale_, RoundingType::DOWN);
+    data.mediaTime_ = -1;
+    elstBox->data_.emplace_back(data);
+
+    data.segmentDuration_ = 1;
+    data.mediaTime_ = 0;
+    elstBox->data_.emplace_back(data);
+}
+
+/**
+ * hdlr in moov-sit_track-mdia--hdlr, after moov-sit_track-mdia-mdhd
+ */
+std::shared_ptr<HdlrBox> MovSitTrack::CreateHdlrBox()
+{
+    std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
+    movHdlrBox->SetVersion(0);
+    movHdlrBox->SetFlags(0);
+    movHdlrBox->predefined_ = predefined_;
+    movHdlrBox->handlerType_ = hdlrType_;
+    movHdlrBox->manufacturer_ = manufacturer_;
+    movHdlrBox->reserved_[INDEX_ZERO] = 1;
+    movHdlrBox->reserved_[INDEX_ONE] = 0;
+    movHdlrBox->reserved_[INDEX_TWO] = 0;
+    movHdlrBox->nameSize_ = hdlrName_.size();
+    movHdlrBox->name_ = hdlrName_;
+    return movHdlrBox;
+}
+
+/**
+ * hdlr in moov-sit_track-mdia-minf-hdlr, after moov-sit_track-mdia-minf-gmhd
+ */
+std::shared_ptr<HdlrBox> MovSitTrack::CreateMdiaMinfHdlrBox()
+{
+    std::shared_ptr<MovHdlrBox> movHdlrBox = std::make_shared<MovHdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(movHdlrBox != nullptr, nullptr, "movHdlrBox is nullptr!");
+    movHdlrBox->SetVersion(0);
+    movHdlrBox->SetFlags(0);
+    movHdlrBox->predefined_ = FourCC2U32("dhlr");
+    movHdlrBox->handlerType_ = FourCC2U32("alis");
+    movHdlrBox->manufacturer_ = FourCC2U32("appl");
+    movHdlrBox->reserved_[INDEX_ZERO] = 0;
+    movHdlrBox->reserved_[INDEX_ONE] = 0;
+    movHdlrBox->reserved_[INDEX_TWO] = 0;
+    movHdlrBox->nameSize_ = 20;
+    movHdlrBox->name_ = "Core Media Data Handler";
+    return movHdlrBox;
+}
+
+std::shared_ptr<AnyBox> MovSitTrack::CreateTimedMetaTrackKeysBox(const std::shared_ptr<Meta>& trackDesc)
+{
+    std::string value = "";
+    if (trackDesc->GetData(Tag::TIMED_METADATA_KEY, value) && value == timedMetaTrackMebxMetaKeyName_) {
+        // There can be at most one member in the keybox
+        uint32_t keyBoxSize = static_cast<uint32_t>(value.length() + 12);
+        uint32_t padding = 0x00000010;
+        uint32_t zeros = 0x00000000;
+        uint32_t dtypValue = 0x00000041;
+        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, BoxParser::Uint32ToString(1));
+        timedMetaKeyBox->SetFunc([value, keyBoxSize, padding, zeros, dtypValue] (std::shared_ptr<AVIOStream> io) {
+                io->Write(keyBoxSize);  // key_size
+                io->Write("keyd", BOX_TYPE_LEN);
+                io->Write("mdta", BOX_TYPE_LEN);
+                io->Write(value.c_str(), static_cast<uint32_t>(value.length()));
+                io->Write(padding);
+                io->Write("dtyp", BOX_TYPE_LEN);
+                io->Write(zeros);
+                io->Write(dtypValue);
+            }, [keyBoxSize] () {
+                return keyBoxSize + 16;
+            });
+        MEDIA_LOG_I("timed_metadata value:[%{public}s]", value.c_str());
+        return timedMetaKeyBox;
+    }
+    return nullptr;
+}
+
+void MovSitTrack::SetTimedMetaTrackMebxMetaKeyName(const std::string& timedMetakeyName)
+{
+    timedMetaTrackMebxMetaKeyName_ = timedMetakeyName;
 }
 } // Mpeg4
 } // Plugins

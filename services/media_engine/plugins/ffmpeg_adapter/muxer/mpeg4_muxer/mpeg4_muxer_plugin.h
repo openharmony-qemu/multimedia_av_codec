@@ -39,10 +39,9 @@ public:
 
     Status SetParameter(const std::shared_ptr<Meta> &param) override;
     Status SetUserMeta(const std::shared_ptr<Meta> &userMeta) override;
-    Status Reset() override
-    {
-        return Status::NO_ERROR;
-    }
+    Status Reset() override { return Status::NO_ERROR; }
+    void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys) override;
+    void SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName) override;
 
 private:
     Status WriteHeader();
@@ -54,6 +53,7 @@ private:
     bool CheckGltfParam(std::shared_ptr<Meta> &param);
     void WriteMdatSize();
     void WriteFileLevelMetafBox();
+    bool IsMetaKeyAllowed(const std::string& key);
 
 private:
     uint64_t avcodecUniqueId_ = MediaAVCodec::AllocateUniqueId();
@@ -76,6 +76,9 @@ private:
     bool useTimedMeta_ = false;
     bool needFree_ = false;
     bool hasAigc_ = false;
+    bool isSitTrack_ = false;
+    std::string sitTrackMebxMetaKeyName_ = "";
+    std::vector<std::string> extraAllowedUserMetaKeys_;
 };
 } // Mpeg4
 } // Plugins

@@ -68,6 +68,10 @@ public:
     void SetCallingInfo(int32_t appUid, int32_t appPid, const std::string &bundleName, uint64_t instanceId);
     void SetMaxDuration(int32_t maxDuration);
     void EventCompleteStopAsync();
+    void SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys);
+    void SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName);
+    Status AddTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<Meta>& trackDesc);
+    Status WriteFixedDataToTimedMetaTrack(int32_t timedMetaTrackIndex, const std::shared_ptr<AVBuffer>& buffer);
 
 private:
     void HandleTransCoderComplete();

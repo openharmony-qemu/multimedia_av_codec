@@ -38,6 +38,7 @@ public:
     void AddMoovUdtaMetaBox();
     void SetEdtsBoxFlag(bool flag) {enableEdtsBox_ = flag;}
     std::shared_ptr<BasicBox> FileLevelMetaBoxGenerate(const std::shared_ptr<Meta> &param);
+    void SetMvhdTimeScale(uint32_t mvhdTimeScale);
 
 public:
     static std::string Uint32ToString(uint32_t num);

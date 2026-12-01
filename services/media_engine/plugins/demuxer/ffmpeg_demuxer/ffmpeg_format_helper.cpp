@@ -625,6 +625,8 @@ void FFmpegFormatHelper::ParseTrackInfo(const AVStream& avStream, Meta& format, 
         } else {
             MEDIA_LOG_D("Parse track title failed");
         }
+    } else if (avStream.codecpar->codec_type == AVMEDIA_TYPE_DATA) {
+        ParseSitTrackInfo(avStream, format);
     }
     FileType fileType = GetFileTypeByName(avFormatContext);
     if (std::count(g_typeForTrackLevelBaseInfo.begin(), g_typeForTrackLevelBaseInfo.end(), fileType) > 0) {
@@ -1374,6 +1376,20 @@ void FFmpegFormatHelper::ParseRawvideoInfo(const AVStream& avStream, Meta &forma
     } else {
         format.Set<Tag::VIDEO_RAWVIDEO_INPUT_PIXEL_FORMAT>(static_cast<int32_t>(RawVideoPixelFormat::UNKNOWN));
         MEDIA_LOG_W("rawvideo pix_fmt unsupported.");
+    }
+}
+
+void FFmpegFormatHelper::ParseSitTrackInfo(const AVStream& avStream, Meta& format)
+{
+    MEDIA_LOG_I("Parse sit track Info, stream index is " PUBLIC_LOG_D32, avStream.index);
+    const AVDictionaryEntry* isSitTrack = av_dict_get(avStream.metadata, "is_sit_track", NULL, 0);
+    FALSE_RETURN_MSG(isSitTrack != nullptr, "is_sit_track does not exist");
+    if (!strcmp(isSitTrack->value, "1")) {
+        AVDictionaryEntry* sitCoverTime = av_dict_get(avStream.metadata, "sit_cover_time", NULL, 0);
+        FALSE_RETURN_MSG(sitCoverTime != nullptr, "sitCoverTime does not exist");
+        std::string sitCoverTimeStr = sitCoverTime->value;
+        MEDIA_LOG_I("sitCoverTIme is " PUBLIC_LOG_S, sitCoverTimeStr.c_str());
+        format.Set<Tag::MEDIA_SIT_TRACK_COVER_TIME>(stoi(sitCoverTimeStr));
     }
 }
 } // namespace Ffmpeg

@@ -95,6 +95,7 @@ std::shared_ptr<BasicBox> BoxParser::MvhdBoxGenerate()
     std::shared_ptr<MvhdBox> mvhdBox = std::make_shared<MvhdBox>(108, "mvhd");  // boxSize: 108
     mvhdBox->creationTime_ = 0;
     mvhdBox->modificationTime_ = 0;
+    mvhdBox->timeScale_ = 1000;
     mvhdBox->duration_ = 0;
     mvhdBox->nextTrackId_ = 1;
     return mvhdBox;
@@ -293,11 +294,6 @@ static void SetKeysIlstBox(std::shared_ptr<Meta> userMeta,
     FALSE_RETURN_MSG(keys.size() > 0, "user meta is empty!");
     uint32_t i = 1;
     for (auto& k: keys) {
-        if (k.compare(0, 16, "com.openharmony.") != 0) { // 16 "com.openharmony." length
-            MEDIA_LOG_W("the meta key %{public}s must com.openharmony.xxx!", k.c_str());
-            continue;
-        }
-
         std::string value = "";
         int32_t dataInt = 0;
         float dataFloat = 0.0f;
@@ -423,7 +419,15 @@ std::shared_ptr<BasicBox> BoxParser::TrakBoxGenerate(std::shared_ptr<BasicTrack>
         trakBox->AddChild(EdtsBoxGenerate());
     }
     if (track->IsAuxiliary()) {
-        trakBox->AddChild(TrefBoxGenerate(track));
+        bool skipTref = false;
+        if (track->GetMediaType() == MediaType::TIMEDMETA) {
+            auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
+            skipTref = (timedMetaTrack != nullptr &&
+                        timedMetaTrack->GetTimedMetaTrackType() == TimedMetaTrack::TimedMetaTrackType::SIT_TRACK);
+        }
+        if (!skipTref) {
+            trakBox->AddChild(TrefBoxGenerate(track));
+        }
     }
     trakBox->AddChild(MdiaBoxGenerate(track));
     track->SetTrackPath(type);
@@ -499,7 +503,15 @@ std::shared_ptr<BasicBox> BoxParser::MdhdBoxGenerate(std::shared_ptr<BasicTrack>
 
 std::shared_ptr<BasicBox> BoxParser::HdlrBoxGenerate(std::shared_ptr<BasicTrack> track)
 {
+    FALSE_RETURN_V_MSG_E(track != nullptr, nullptr, "track is nullptr!");
+    if (track->GetMediaType() == MediaType::TIMEDMETA) {
+        auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
+        FALSE_RETURN_V_MSG_E(timedMetaTrack != nullptr, nullptr, "timedMetaTrack is nullptr!");
+        return timedMetaTrack->CreateHdlrBox();
+    }
+
     std::shared_ptr<HdlrBox> hdlrBox = std::make_shared<HdlrBox>(0, "hdlr");
+    FALSE_RETURN_V_MSG_E(hdlrBox != nullptr, nullptr, "hdlrBox is nullptr!");
     hdlrBox->predefined_ = 0;
     hdlrBox->handlerType_ = track->GetHdlrType();
     hdlrBox->name_ = track->GetHdlrName();
@@ -514,6 +526,25 @@ std::shared_ptr<BasicBox> BoxParser::MinfBoxGenerate(std::shared_ptr<BasicTrack>
         minfBox->AddChild(std::make_shared<SmhdBox>(0, "smhd"));
     } else if (mediaType == MediaType::VIDEO && !track->IsAuxiliary()) {
         minfBox->AddChild(std::make_shared<VmhdBox>(0, "vmhd"));
+    } else if (mediaType == MediaType::TIMEDMETA) {
+        auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
+        FALSE_RETURN_V_MSG_E(timedMetaTrack != nullptr, nullptr, "timedMetaTrack is nullptr!");
+        if (timedMetaTrack->GetTimedMetaTrackType() == TimedMetaTrack::TimedMetaTrackType::SIT_TRACK) {
+            auto gmhdBox = std::make_shared<BasicBox>(0, "gmhd");
+            gmhdBox->AddChild(std::make_shared<GminBox>(0, "gmin", 0, 0));
+            minfBox->AddChild(gmhdBox);
+            std::shared_ptr<HdlrBox> minfHdlrBox = timedMetaTrack->CreateMdiaMinfHdlrBox();
+            FALSE_RETURN_V_MSG_E(minfHdlrBox != nullptr, nullptr, "minfHdlrBox is nullptr!");
+            minfBox->AddChild(minfHdlrBox);
+            std::shared_ptr<BasicBox> dinfBox = std::make_shared<BasicBox>(0, "dinf");
+            std::shared_ptr<DrefBox> drefBox = std::make_shared<DrefBox>(0, "dref");
+            std::shared_ptr<FullBox> alisBox = std::make_shared<FullBox>(0, "alis", 0, 1);
+            drefBox->AddChild(alisBox);
+            dinfBox->AddChild(drefBox);
+            minfBox->AddChild(dinfBox);
+            minfBox->AddChild(StblBoxGenerate(track));
+            return minfBox;
+        }
     } else {
         minfBox->AddChild(std::make_shared<FullBox>(0, "nmhd"));
     }
@@ -646,23 +677,10 @@ std::shared_ptr<BasicBox> BoxParser::TimedMetaMebxBoxGenerate(std::shared_ptr<Ba
     
     std::shared_ptr<BasicBox> keysBox = std::make_shared<BasicBox>(0, "keys");
     auto &trackDesc = timedMetaTrack->GetTrackDesc();
-    std::string value;
-    if (trackDesc->GetData(Tag::TIMED_METADATA_KEY, value) &&
-        value.compare(0, 30, "com.openharmony.timed_metadata") == 0) {  // string length 30
-        // keysbox里最多只有1个元素
-        uint32_t keyBoxSize = static_cast<uint32_t>(value.length() + 12);  // 12
-        std::shared_ptr<AnyBox> timedMetaKeyBox = std::make_shared<AnyBox>(0, Uint32ToString(1));
-        timedMetaKeyBox->SetFunc([value, keyBoxSize] (std::shared_ptr<AVIOStream> io) {
-                io->Write(keyBoxSize);  /* size */
-                io->Write("keyd", BOX_TYPE_LEN);
-                io->Write("mdta", BOX_TYPE_LEN);
-                io->Write(value.c_str(), static_cast<uint32_t>(value.length()));
-            }, [keyBoxSize] () {
-                return keyBoxSize;
-            });
-        keysBox->AddChild(timedMetaKeyBox);
+    std::shared_ptr<AnyBox> timedMetaKeyBox = timedMetaTrack->CreateTimedMetaTrackKeysBox(trackDesc);
+    if (timedMetaKeyBox != nullptr) {  // cannot return nullptr directly
+        keysBox->AddChild(timedMetaKeyBox);  // add childbox only when timedMetaKeyBox is not nullptr
     }
-    MEDIA_LOG_I("timed_metadata value:[%{public}s]", value.c_str());
     mebxBox->AddChild(keysBox);
     return mebxBox;
 }
@@ -865,6 +883,13 @@ std::shared_ptr<BasicBox> BoxParser::FileLevelMetaBoxGenerate(const std::shared_
     metaBox->AddChild(idatBox);
     MEDIA_LOG_I("infe box, binary data size:%{public}zu", dataBinary.size());
     return metaBox;
+}
+
+void BoxParser::SetMvhdTimeScale(uint32_t mvhdTimeScale)
+{
+    auto mvhdBox = BasicBox::GetBoxPtr<MvhdBox>(moov_, "mvhd");
+    FALSE_RETURN_MSG(mvhdBox != nullptr, "mvhdBox is nullptr");
+    mvhdBox->timeScale_ = mvhdTimeScale;
 }
 
 std::shared_ptr<BasicBox> BoxParser::GltfIlocBoxGenerate(uint32_t binaryDataLen)

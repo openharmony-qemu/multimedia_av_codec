@@ -245,6 +245,8 @@ Mpeg4MuxerPlugin::~Mpeg4MuxerPlugin()
     moov_ = nullptr;
     boxParser_ = nullptr;
     tracks_.clear();
+    extraAllowedUserMetaKeys_.clear();
+    isSitTrack_ = false;
     MEDIA_LOG_D("%{public}" PRIu64 " Instances destroy", avcodecUniqueId_);
 }
 
@@ -260,6 +262,7 @@ Status Mpeg4MuxerPlugin::SetParameter(const std::shared_ptr<Meta> &param)
     FALSE_RETURN_V_MSG_E(param != nullptr, Status::ERROR_INVALID_PARAMETER, "param is null");
     int32_t dataInt = 0;
     std::string dataStr;
+    uint32_t dataUint = 0;
     if (param->GetData(Tag::MEDIA_EDITLIST, dataInt) && dataInt == 0) {
         boxParser_->SetEdtsBoxFlag(false);
         MEDIA_LOG_I("close edit list (delete edts box)");
@@ -272,6 +275,9 @@ Status Mpeg4MuxerPlugin::SetParameter(const std::shared_ptr<Meta> &param)
     if (param->GetData("use_timed_meta_track", dataInt) && dataInt == 1) {
         useTimedMeta_ = true;
         MEDIA_LOG_I("use timed metadata track");
+    }
+    if (param->GetData(Tag::MEDIA_MVHD_TIMESCALE, dataUint) && dataUint > 0) {
+        boxParser_->SetMvhdTimeScale(dataUint);
     }
     Status ret = Status::NO_ERROR;
     ret = SetRotation(param);
@@ -354,8 +360,8 @@ Status Mpeg4MuxerPlugin::SetUserMeta(const std::shared_ptr<Meta> &userMeta)
     userMeta->GetKeys(keys);
     FALSE_RETURN_V_MSG_E(keys.size() > 0, Status::ERROR_INVALID_DATA, "user meta is empty!");
     for (auto& k: keys) {
-        if (k.compare(0, 16, "com.openharmony.") != 0) { // 16 "com.openharmony." length
-            MEDIA_LOG_W("the meta key %{public}s must com.openharmony.xxx!", k.c_str());
+        if (!IsMetaKeyAllowed(k)) {
+            MEDIA_LOG_W("The meta key(%{public}s) is invalid!", k.c_str());
             continue;
         }
         std::string value = "";
@@ -412,16 +418,21 @@ Status Mpeg4MuxerPlugin::AddTrack(int32_t &trackIndex, const std::shared_ptr<Met
     } else if (!mimeType.compare(0, mimeTypeLen, "image")) {
         track = std::make_shared<CoverTrack>(mimeType, moov_, hasAigc_);
     } else if (!mimeType.compare(0, mimeTypeLen - 1, "meta")) {
-        track = std::make_shared<TimedMetaTrack>(mimeType, moov_, tracks_, useTimedMeta_);
+        track = TimedMetaTrackFactory::CreateTimedMetaTrack(mimeType, moov_, tracks_, useTimedMeta_, isSitTrack_);
     } else {
         MEDIA_LOG_W("mimeType %{public}s is unsupported", mimeType.c_str());
         return Status::ERROR_UNSUPPORTED_FORMAT;
     }
     ret = track->Init(trackDesc);
     FALSE_RETURN_V_MSG_E(ret == Status::NO_ERROR, ret, "add track failed!");
-    if (track->GetMediaType() == MediaType::AUDIO ||
-        track->GetMediaType() == MediaType::VIDEO ||
-        track->GetMediaType() == MediaType::TIMEDMETA) {
+    if (track->GetMediaType() == MediaType::AUDIO || track->GetMediaType() == MediaType::VIDEO) {
+        boxParser_->AddTrakBox(track);
+        FALSE_RETURN_V_MSG_E(track->GetTrackId() > 0, Status::ERROR_INVALID_DATA, "track id must be > 0");
+    }
+    if (track->GetMediaType() == MediaType::TIMEDMETA) {
+        auto timedMetaTrack = BasicTrack::GetTrackPtr<TimedMetaTrack>(track);
+        FALSE_RETURN_V_MSG_E(timedMetaTrack != nullptr, Status::ERROR_UNKNOWN, "timedMetaTrack is nullptr!");
+        timedMetaTrack->SetTimedMetaTrackMebxMetaKeyName(sitTrackMebxMetaKeyName_);
         boxParser_->AddTrakBox(track);
         FALSE_RETURN_V_MSG_E(track->GetTrackId() > 0, Status::ERROR_INVALID_DATA, "track id must be > 0");
     }
@@ -461,12 +472,16 @@ Status Mpeg4MuxerPlugin::Stop()
     }
     WriteMdatSize();
     SetCreationTime(param_);
-    boxParser_->AddMoovUdtaBox();
     if (hasAigc_) {
+        boxParser_->AddMoovUdtaBox();
         boxParser_->AddGnreBox(param_, !userMeta_->Empty(), "udta");  // gnre box
         boxParser_->AddMoovUdtaGeoTag(latitude_, longitude_, !userMeta_->Empty(), altitude_, hasAltitude_);
         boxParser_->AddUserMetaBox(userMeta_, "udta");  // user meta box, moov.udta.meta
+    } else if (isSitTrack_) {
+        boxParser_->AddMoovUdtaGeoTag(latitude_, longitude_, !userMeta_->Empty(), altitude_, hasAltitude_);
+        boxParser_->AddUserMetaBox(userMeta_);  // user meta box, moov.meta
     } else {
+        boxParser_->AddMoovUdtaBox();
         boxParser_->AddMoovUdtaGeoTag(latitude_, longitude_, !userMeta_->Empty(), altitude_, hasAltitude_);
         boxParser_->AddMoovUdtaMetaBox();  // moov.udta.meta
         boxParser_->AddIlstMetaData(param_);  // moov.udta.meta.ilst
@@ -614,6 +629,52 @@ void Mpeg4MuxerPlugin::WriteFileLevelMetafBox()
     auto metaBox = boxParser_->FileLevelMetaBoxGenerate(param_);
     metaBox->GetSize();
     metaBox->Write(io_);
+}
+
+bool Mpeg4MuxerPlugin::IsMetaKeyAllowed(const std::string& key)
+{
+    if (key.compare(0, 16, "com.openharmony.") == 0) {  // 16 "com.openharmony." length
+        MEDIA_LOG_D("The HM meta key is %{public}s", key.c_str());
+        return true;
+    }
+
+    auto it = std::find(extraAllowedUserMetaKeys_.begin(), extraAllowedUserMetaKeys_.end(), key);
+    if (it != extraAllowedUserMetaKeys_.end()) {
+        MEDIA_LOG_D("The other meta key is %{public}s", key.c_str());
+        return true;
+    }
+    return false;
+}
+
+void Mpeg4MuxerPlugin::SetExtraAllowedUserMetaKeys(const std::vector<std::string>& keys)
+{
+    static constexpr size_t MIN_KEY_LEN = 5;
+    static constexpr size_t MAX_KEY_LEN = 128;
+
+    for (const auto& key : keys) {
+        if (key.length() < MIN_KEY_LEN || key.length() > MAX_KEY_LEN) {
+            MEDIA_LOG_D("invalid key length, skip: %{public}s", key.c_str());
+            continue;
+        }
+        if (key.compare(0, 4, "com.") != 0) {
+            MEDIA_LOG_W("key must start with 'com.', skip: %{public}s", key.c_str());
+            continue;
+        }
+        if (key.compare(0, 16, "com.openharmony.") == 0) {
+            continue;
+        }
+        extraAllowedUserMetaKeys_.push_back(key);
+    }
+    MEDIA_LOG_I("extraAllowedUserMetaKeys_ size is %{public}zu", extraAllowedUserMetaKeys_.size());
+}
+
+void Mpeg4MuxerPlugin::SetSitTrackMebxMetaKeyName(const std::string& sitTrackMebxMetaKeyName)
+{
+    isSitTrack_ = true;
+    static uint8_t MAX_SIT_TRACK_MEBX_META_KEY_NAME_SIZE = 128;
+    FALSE_RETURN_MSG(sitTrackMebxMetaKeyName.size() <= MAX_SIT_TRACK_MEBX_META_KEY_NAME_SIZE,
+         "size of sitTrackMebxMetaKeyName is invalid");
+    sitTrackMebxMetaKeyName_ = sitTrackMebxMetaKeyName;
 }
 } // Mpeg4
 } // namespace Plugins
