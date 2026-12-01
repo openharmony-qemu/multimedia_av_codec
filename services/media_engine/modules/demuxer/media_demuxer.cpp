@@ -941,9 +941,15 @@ Status MediaDemuxer::AddDemuxerCopyTask(int32_t trackId, TaskType type)
 
 void MediaDemuxer::UpdateThreadPriority(int32_t trackId)
 {
-    taskMap_[trackId]->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
+    auto taskIt = taskMap_.find(trackId);
+    if (taskIt != taskMap_.end() && taskIt->second != nullptr) {
+        taskIt->second->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
+    }
     if (GetEnableSampleQueueFlag()) {
-        sampleConsumerTaskMap_[trackId]->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
+        auto consumerIt = sampleConsumerTaskMap_.find(trackId);
+        if (consumerIt != sampleConsumerTaskMap_.end() && consumerIt->second != nullptr) {
+            consumerIt->second->UpdateThreadPriority(OHOS::Media::Thread::THREAD_PRIORITY_41, "media_service");
+        }
     }
 }
 

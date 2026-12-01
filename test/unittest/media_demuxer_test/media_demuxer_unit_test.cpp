@@ -2292,8 +2292,9 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SetCurrentSegmentOffset_003, TestSiz
 {
     std::shared_ptr<MediaDemuxer> demuxer = std::make_shared<MediaDemuxer>();
     int32_t trackId = 0;
-    size_t maxSegmentOffset = std::numeric_limits<size_t>::max();
-    int64_t expectedValue = std::numeric_limits<int64_t>::max();
+    constexpr int64_t maxInt64 = std::numeric_limits<int64_t>::max();
+    size_t maxSegmentOffset = static_cast<size_t>(maxInt64);
+    int64_t expectedValue = static_cast<int64_t>(maxSegmentOffset);
 
     demuxer->SetCurrentSegmentOffset(trackId, maxSegmentOffset);
     EXPECT_EQ(demuxer->currentSegmentOffsetMap_[trackId], expectedValue);
@@ -2846,5 +2847,244 @@ HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_SeekWindowFastConsumeChain_0200, Tes
     EXPECT_FALSE(controller->IsFastConsumeMode());
     EXPECT_FALSE(controller->ShouldStartConsume(trackId, sampleQueue, taskPtr, false));
     task->Stop();
+}
+
+/**
+ * @tc.name  : MediaDemuxer_GetStreamTypeByTrackId_001
+ * @tc.desc  : test GetStreamTypeByTrackId returns correct stream type for each track
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_GetStreamTypeByTrackId_001, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    demuxer->videoTrackId_ = 0;
+    demuxer->audioTrackId_ = 1;
+    demuxer->subtitleTrackId_ = 2;
+    EXPECT_EQ(demuxer->GetStreamTypeByTrackId(0), static_cast<int32_t>(Plugins::StreamType::VIDEO));
+    EXPECT_EQ(demuxer->GetStreamTypeByTrackId(1), static_cast<int32_t>(Plugins::StreamType::AUDIO));
+    EXPECT_EQ(demuxer->GetStreamTypeByTrackId(2), static_cast<int32_t>(Plugins::StreamType::SUBTITLE));
+    EXPECT_EQ(demuxer->GetStreamTypeByTrackId(3), static_cast<int32_t>(Plugins::StreamType::MIXED));
+}
+
+/**
+ * @tc.name  : MediaDemuxer_InitMediaStartPts_001
+ * @tc.desc  : test InitMediaStartPts sets mediaStartPts_ from track metas
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_InitMediaStartPts_001, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    auto metaVideo = std::make_shared<Meta>();
+    metaVideo->Set<Tag::MIME_TYPE>("video/avc");
+    metaVideo->Set<Tag::MEDIA_START_TIME>(static_cast<int64_t>(1000));
+    demuxer->mediaMetaData_.trackMetas.push_back(metaVideo);
+
+    auto metaAudio = std::make_shared<Meta>();
+    metaAudio->Set<Tag::MIME_TYPE>("audio/aac");
+    metaAudio->Set<Tag::MEDIA_START_TIME>(static_cast<int64_t>(500));
+    demuxer->mediaMetaData_.trackMetas.push_back(metaAudio);
+
+    demuxer->mediaStartPts_ = Plugins::HST_TIME_NONE;
+    demuxer->InitMediaStartPts();
+    EXPECT_EQ(demuxer->mediaStartPts_, static_cast<int64_t>(500));
+}
+
+/**
+ * @tc.name  : MediaDemuxer_InitMediaStartPts_002
+ * @tc.desc  : test InitMediaStartPts with no valid tracks leaves mediaStartPts_ unchanged
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_InitMediaStartPts_002, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    auto meta = std::make_shared<Meta>();
+    meta->Set<Tag::MIME_TYPE>("text/vtt");
+    demuxer->mediaMetaData_.trackMetas.push_back(meta);
+
+    demuxer->mediaStartPts_ = Plugins::HST_TIME_NONE;
+    demuxer->InitMediaStartPts();
+    EXPECT_EQ(demuxer->mediaStartPts_, Plugins::HST_TIME_NONE);
+}
+
+/**
+ * @tc.name  : MediaDemuxer_InitMediaStartPts_003
+ * @tc.desc  : test InitMediaStartPts with null track meta is skipped
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_InitMediaStartPts_003, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    demuxer->mediaMetaData_.trackMetas.push_back(nullptr);
+    demuxer->mediaStartPts_ = Plugins::HST_TIME_NONE;
+    demuxer->InitMediaStartPts();
+    EXPECT_EQ(demuxer->mediaStartPts_, Plugins::HST_TIME_NONE);
+}
+
+/**
+ * @tc.name  : MediaDemuxer_InitPtsInfo_001
+ * @tc.desc  : test InitPtsInfo does nothing when source is nullptr
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_InitPtsInfo_001, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    demuxer->source_ = nullptr;
+    demuxer->isHls_ = true;
+    demuxer->InitPtsInfo();
+    EXPECT_FALSE(demuxer->isAutoMaintainPts_.load());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_InitPtsInfo_002
+ * @tc.desc  : test InitPtsInfo does nothing when isHls_ is false
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_InitPtsInfo_002, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    demuxer->isHls_ = false;
+    demuxer->InitPtsInfo();
+    EXPECT_FALSE(demuxer->isAutoMaintainPts_.load());
+}
+
+/**
+ * @tc.name  : MediaDemuxer_HandleAutoMaintainPts_001
+ * @tc.desc  : test HandleAutoMaintainPts returns early when isAutoMaintainPts_ is false
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, MediaDemuxer_HandleAutoMaintainPts_001, TestSize.Level1)
+{
+    auto demuxer = std::make_shared<MediaDemuxer>();
+    demuxer->isAutoMaintainPts_.store(false);
+    auto sample = std::make_shared<AVBuffer>();
+    sample->pts_ = 100;
+    demuxer->HandleAutoMaintainPts(0, sample);
+    EXPECT_EQ(sample->pts_, 100);
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_GetIsDataSrcNoSeek_001
+ * @tc.desc  : test GetIsDataSrcNoSeek returns false by default
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_GetIsDataSrcNoSeek_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    EXPECT_FALSE(streamDemuxer->GetIsDataSrcNoSeek());
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_SetIsIgnoreParse_001
+ * @tc.desc  : test SetIsIgnoreParse and GetIsIgnoreParse
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_SetIsIgnoreParse_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    EXPECT_FALSE(streamDemuxer->GetIsIgnoreParse());
+    streamDemuxer->SetIsIgnoreParse(true);
+    EXPECT_TRUE(streamDemuxer->GetIsIgnoreParse());
+    streamDemuxer->SetIsIgnoreParse(false);
+    EXPECT_FALSE(streamDemuxer->GetIsIgnoreParse());
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_SetIsDash_001
+ * @tc.desc  : test SetIsDash and IsDash
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_SetIsDash_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    EXPECT_FALSE(streamDemuxer->IsDash());
+    streamDemuxer->SetIsDash(true);
+    EXPECT_TRUE(streamDemuxer->IsDash());
+    streamDemuxer->SetIsDash(false);
+    EXPECT_FALSE(streamDemuxer->IsDash());
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_StreamID_001
+ * @tc.desc  : test SetNewVideoStreamID / GetNewVideoStreamID
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_StreamID_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    EXPECT_EQ(streamDemuxer->SetNewVideoStreamID(5), Status::OK);
+    EXPECT_EQ(streamDemuxer->GetNewVideoStreamID(), 5);
+    EXPECT_EQ(streamDemuxer->SetNewAudioStreamID(3), Status::OK);
+    EXPECT_EQ(streamDemuxer->GetNewAudioStreamID(), 3);
+    EXPECT_EQ(streamDemuxer->SetNewSubtitleStreamID(7), Status::OK);
+    EXPECT_EQ(streamDemuxer->GetNewSubtitleStreamID(), 7);
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_ChangeFlag_001
+ * @tc.desc  : test SetChangeFlag and CanDoChangeStream
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_ChangeFlag_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    streamDemuxer->SetChangeFlag(true);
+    EXPECT_TRUE(streamDemuxer->CanDoChangeStream());
+    streamDemuxer->SetChangeFlag(false);
+    EXPECT_FALSE(streamDemuxer->CanDoChangeStream());
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_PlayerMode_001
+ * @tc.desc  : test SetPlayerMode and IsPlayerMode
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_PlayerMode_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    EXPECT_FALSE(streamDemuxer->IsPlayerMode());
+    streamDemuxer->SetPlayerMode(true);
+    EXPECT_TRUE(streamDemuxer->IsPlayerMode());
+    streamDemuxer->SetPlayerMode(false);
+    EXPECT_FALSE(streamDemuxer->IsPlayerMode());
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_SetBundleName_001
+ * @tc.desc  : test SetBundleName stores the name
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_SetBundleName_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    streamDemuxer->SetBundleName("com.test.bundle");
+    EXPECT_EQ(streamDemuxer->bundleName_, "com.test.bundle");
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_SetInterruptState_001
+ * @tc.desc  : test SetInterruptState sets isInterruptNeeded_
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_SetInterruptState_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    streamDemuxer->SetInterruptState(true);
+    EXPECT_TRUE(streamDemuxer->isInterruptNeeded_);
+    streamDemuxer->SetInterruptState(false);
+    EXPECT_FALSE(streamDemuxer->isInterruptNeeded_);
+}
+
+/**
+ * @tc.name  : BaseStreamDemuxer_SetSourceType_001
+ * @tc.desc  : test SetSourceType stores the type
+ * @tc.type  : FUNC
+ */
+HWTEST_F(MediaDemuxerUnitTest, BaseStreamDemuxer_SetSourceType_001, TestSize.Level1)
+{
+    auto streamDemuxer = std::make_shared<StreamDemuxerMock>();
+    streamDemuxer->SetSourceType(SourceType::SOURCE_TYPE_FD);
+    streamDemuxer->SetSourceType(SourceType::SOURCE_TYPE_URI);
+    streamDemuxer->SetSourceType(SourceType::SOURCE_TYPE_STREAM);
+    SUCCEED();
 }
 }

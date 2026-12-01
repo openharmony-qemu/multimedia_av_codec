@@ -603,4 +603,119 @@ HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_UpdateBufferConfig_009, TestSize
     metaData->UpdateBufferConfig(avbuffer, 50);
     EXPECT_EQ(avbuffer->pts_, 0);
 }
+
+/**
+ * @tc.name: MetaDataFilter_AccumulatePausedTime_001
+ * @tc.desc: AccumulatePausedTime with TIME_NONE latestPausedTime_ does nothing
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_AccumulatePausedTime_001, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->latestPausedTime_ = TIME_NONE;
+    metaData->latestBufferTime_ = 100;
+    metaData->totalPausedTime_ = 0;
+    metaData->AccumulatePausedTime();
+    EXPECT_EQ(metaData->totalPausedTime_, 0);
+}
+
+/**
+ * @tc.name: MetaDataFilter_AccumulatePausedTime_002
+ * @tc.desc: AccumulatePausedTime with latestBufferTime_ <= latestPausedTime_ does nothing
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_AccumulatePausedTime_002, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->latestPausedTime_ = 100;
+    metaData->latestBufferTime_ = 100;
+    metaData->totalPausedTime_ = 0;
+    metaData->AccumulatePausedTime();
+    EXPECT_EQ(metaData->totalPausedTime_, 0);
+}
+
+/**
+ * @tc.name: MetaDataFilter_AccumulatePausedTime_003
+ * @tc.desc: AccumulatePausedTime accumulates diff when latestBufferTime_ > latestPausedTime_
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_AccumulatePausedTime_003, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->latestPausedTime_ = 50;
+    metaData->latestBufferTime_ = 100;
+    metaData->totalPausedTime_ = 0;
+    metaData->AccumulatePausedTime();
+    EXPECT_EQ(metaData->totalPausedTime_, 50);
+}
+
+/**
+ * @tc.name: MetaDataFilter_DoPrepare_001
+ * @tc.desc: DoPrepare with null filterCallback_ returns ERROR_NULL_POINTER
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_DoPrepare_001, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->filterCallback_ = nullptr;
+    EXPECT_EQ(metaData->DoPrepare(), Status::ERROR_NULL_POINTER);
+}
+
+/**
+ * @tc.name: MetaDataFilter_DoStop_001
+ * @tc.desc: DoStop resets all time fields to TIME_NONE and totalPausedTime_ to 0
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_DoStop_001, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->startBufferTime_ = 100;
+    metaData->latestBufferTime_ = 200;
+    metaData->latestPausedTime_ = 50;
+    metaData->totalPausedTime_ = 30;
+    metaData->refreshTotalPauseTime_ = true;
+    EXPECT_EQ(metaData->DoStop(), Status::OK);
+    EXPECT_EQ(metaData->startBufferTime_, TIME_NONE);
+    EXPECT_EQ(metaData->latestBufferTime_, TIME_NONE);
+    EXPECT_EQ(metaData->latestPausedTime_, TIME_NONE);
+    EXPECT_EQ(metaData->totalPausedTime_, 0);
+    EXPECT_FALSE(metaData->refreshTotalPauseTime_);
+}
+
+/**
+ * @tc.name: MetaDataFilter_DoPause_001
+ * @tc.desc: DoPause sets isStop_ and latestPausedTime_ to latestBufferTime_
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_DoPause_001, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->isStop_ = false;
+    metaData->latestBufferTime_ = 200;
+    EXPECT_EQ(metaData->DoPause(), Status::OK);
+    EXPECT_TRUE(metaData->isStop_);
+    EXPECT_EQ(metaData->latestPausedTime_, 200);
+}
+
+/**
+ * @tc.name: MetaDataFilter_DoResume_001
+ * @tc.desc: DoResume clears isStop_ and sets refreshTotalPauseTime_ flag
+ * @tc.type: FUNC
+ */
+HWTEST_F(MetaDataFilterUnitTest, MetaDataFilter_DoResume_001, TestSize.Level1)
+{
+    std::shared_ptr<Pipeline::MetaDataFilter> metaData =
+        std::make_shared<Pipeline::MetaDataFilter>("MetaDataFilter", Pipeline::FilterType::FILTERTYPE_AENC);
+    metaData->isStop_ = true;
+    metaData->refreshTotalPauseTime_ = false;
+    EXPECT_EQ(metaData->DoResume(), Status::OK);
+    EXPECT_FALSE(metaData->isStop_);
+    EXPECT_TRUE(metaData->refreshTotalPauseTime_);
+}
 }
