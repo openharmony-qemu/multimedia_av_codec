@@ -42,6 +42,7 @@ namespace Plugins {
 namespace MPEG4 {
 
 class MPEG4SampleHelper;
+struct MPEG4Sample;
 struct ReadSamplePacketAttr;
 struct MpegAudioParserStates;
 
@@ -106,23 +107,6 @@ public:
     Status SetCachePressureCallback(CachePressureCallback cb) override;
     Status SetTrackCacheLimit(uint32_t trackId, uint32_t limitBytes, uint32_t windowMs = 500) override;
 private:
-    using DumpMode = detail::DumpMode;
-
-    struct ReadSampleFinalizeContext {
-        uint32_t trackId;
-        std::shared_ptr<MPEG4AtomParser::Track> track;
-        std::shared_ptr<MPEG4Sample> sample;
-        bool useCache;
-        bool isEos;
-        Status status;
-    };
-
-    enum IndexAndPTSConversionMode : unsigned int {
-        GET_FIRST_SAMPLE_PTS,
-        INDEX_TO_RELATIVEPTS,
-        RELATIVEPTS_TO_INDEX,
-    };
-
     std::shared_ptr<MPEG4AtomParser::Track> firstTrack_ = nullptr;
     std::shared_ptr<MPEG4AtomParser::Track> lastTrack_ = nullptr;
     std::vector<MPEG4AtomParser::FragmentEntry> fragmentEntry_ = {};
@@ -137,10 +121,7 @@ private:
     std::unordered_map<uint32_t, std::shared_ptr<std::mutex>> trackMtx_ {};
     Plugins::DemuxerMode demuxerMode_ {Plugins::DemuxerMode::FULL_PARSE};
     std::atomic<bool> inited_ = false;
-    bool isIsom_ = false;
-    bool hasQtBrand_ = false;
-    bool hasSidxBox_ = false;
-    bool hasMoofBox_ = false;
+    detail::ContainerFormatState containerFormat_ {};
     int32_t movieTimeScale_ = 1;
     int64_t minElstInitEmptyEdit_ = INT64_MAX;
     uint64_t relativeEndPts_ = 0;
@@ -169,7 +150,6 @@ private:
     std::shared_ptr<DemuxerDataReader> dataReader_ {nullptr};
 
     std::shared_ptr<MultiStreamParserManager> streamParsers_ {nullptr};
-    bool streamParserInited_ {false};
     std::vector<uint32_t> avTrackIds_ {};
     std::map<int32_t, std::shared_ptr<Sample>> firstFrameMap_ {};
     // Samples split by a short output buffer. Leaf mutex: the concurrent sync ReadSample tree is the
@@ -182,10 +162,8 @@ private:
     std::unordered_map<uint32_t, std::vector<int64_t>> rawDtsPrefix_ {};
 
     std::unordered_map<uint32_t, detail::TrackDfxInfo> trackDfxInfoMap_ {};
-    DumpMode dumpMode_ {DumpMode::DUMP_NONE};
+    detail::DumpRuntimeState dumpState_ {};
     static std::atomic<int> readatIndex_;
-    int avpacketIndex_ {0};
-
     static void Dump(const detail::DumpParam &dumpParam);
 
     int64_t absolutePTSOfIndexZero_ = INT64_MAX;
@@ -224,6 +202,8 @@ private:
     bool isSdtpExist_ = false;
 
     int32_t CountTracks();
+    Status ParseOpenHeader(const std::shared_ptr<DataSource>& source,
+        const std::shared_ptr<MPEG4AtomParser>& atomParser);
     void GetAVTrackIds();
     Status ParseAVFirstFrames();
     Status ParseAVFirstFrameForTrack(uint32_t trackId);
@@ -239,6 +219,8 @@ private:
     bool ProcessVideoFirstFrame(const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t trackId,
         const std::shared_ptr<MPEG4Sample>& mpeg4Sample);
     bool UpdateCodecConfigForSample(const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t sampleIndex);
+    void LogInvalidCodecConfig(const std::shared_ptr<MPEG4AtomParser::Track>& track,
+        uint32_t descriptionIndex, uint32_t sampleIndex) const;
     bool FirstFrameValid(uint32_t trackIndex);
     bool IsValidBuffer(const std::shared_ptr<AVBuffer>& outBuffer, bool replaceMemory);
 
@@ -249,20 +231,17 @@ private:
         MetaDrmCencInfo& cencInfo, uint32_t localSampleIndex, int32_t sampleSize, int32_t oldSampleSize);
     Status FillDrmSubsamples(MetaDrmCencInfo& cencInfo,
         const MPEG4AtomParser::Mpeg4SampleEncryptionEntry& entry, int32_t sampleSize, int32_t oldSampleSize);
-    bool IsMultiVideoTracks() const;
-    bool IsSupportedCodec() const;
     bool GetReferenceParserCapability(int32_t& trackIndex, std::string& mimeType) const;
     Status EnsureReferenceParserPrepared();
     Status EnsureReferencePtsOrder();
-    Status GetReferenceSampleTime(uint32_t sampleIndex, int64_t& ptsUs, int64_t& dtsUs) const;
     // ...Locked variants require the caller to hold refStateMutex_ and must never call the public variants.
     Status GetReferenceSampleTimeLocked(uint32_t sampleIndex, int64_t& ptsUs, int64_t& dtsUs) const;
     Status Dts2FrameIdLocked(int64_t dts, uint32_t &frameId) const;
     Status UpdateParserGopIdLocked(int32_t syncSamplesPtsSize);
     Status GetGopIdFromSeekPos(int64_t seekMs, int32_t &gopId);
-    Status GetSampleIndexBySeekMs(int64_t seekMs, uint32_t &frameId);
     Status RefParserInit();
     Status EnsureParserRefInfoInitialized();
+    Status HandleParserRefError(Status status, const char* phase, uint32_t sampleIndex, bool hasSampleIndex);
     Status ParseRefInfoGopSamples(uint32_t sampleIndex, int64_t duration);
     Status ParseRefInfoGopSampleLoop(std::shared_ptr<Sample> sample, uint32_t sampleIndex, int64_t duration);
     Status ParserRefInfoLoop(std::shared_ptr<Sample> sample, uint32_t sampleIndex);
@@ -316,7 +295,11 @@ private:
     Status ReadAndCacheNextSample(uint32_t trackId, uint64_t expectedReadConfigEpoch);
     Status ReadAndCacheResolvedSample(const detail::SampleReadInfo& sampleInfo, uint32_t trackId,
         uint64_t expectedReadConfigEpoch);
-    Status FinalizeReadSample(const ReadSampleFinalizeContext& context);
+    Status FinalizeReadSample(const detail::ReadSampleFinalizeContext& context);
+    Status GetCachedNextSample(uint32_t trackId, std::shared_ptr<Sample>& sample);
+    Status GetDirectNextSample(uint32_t trackId, std::shared_ptr<Sample>& sample, uint32_t& sampleTrackId);
+    void ConsumeFrontCachedSample(uint32_t trackId);
+    Status HandleReadSampleEos(uint32_t trackId, const std::shared_ptr<AVBuffer>& outBuffer, bool replaceMemory);
     Status PrepareTrackForSelection(const std::shared_ptr<MPEG4AtomParser::Track>& track);
     Status CommitTrackSelection(uint32_t trackId, const std::shared_ptr<MPEG4AtomParser::Track>& track);
     void UpdateReadCursorLocked(const detail::SampleReadInfo& sampleInfo, int64_t dtsUs);
@@ -447,8 +430,8 @@ private:
         std::unique_ptr<uint8_t[]>& directData, detail::AnnexbBufferConvertContext& context);
     Status WriteSampleMemory(
         uint32_t trackIndex, std::shared_ptr<AVBuffer> outBuffer, std::shared_ptr<MPEG4Sample> mpeg4Sample);
-    Status SkipPacketAfterPacketConvertError(uint32_t trackId, const std::shared_ptr<MPEG4Sample>& mpeg4Sample,
-        bool popSample, bool restoreCacheInfo);
+    Status SkipPacketAfterPacketConvertError(const char* api, uint32_t trackId,
+        const std::shared_ptr<MPEG4Sample>& mpeg4Sample, bool popSample, bool restoreCacheInfo);
     void CheckResetXPSSendStatus(uint32_t trackIndex, std::shared_ptr<MPEG4Sample> mpeg4Sample);
 
     friend class MpegAudioPacketParser;
@@ -468,6 +451,7 @@ private:
     std::map<int32_t, std::vector<int32_t>> referenceIdsMap_ {};
     
     void ResetParametersOfPTSAndIndexConversion();
+    using IndexAndPTSConversionMode = detail::IndexAndPTSConversionMode;
     Status GetSampleCount(uint32_t trackIndex, uint32_t& sampleCount);
     Status GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode mode, uint32_t trackIndex,
         int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount);
@@ -483,6 +467,19 @@ private:
     void ProcessRelativePTS2Index(int64_t pts, int64_t absolutePTS);
 
     Status WaitForLoop(uint32_t trackId, uint32_t timeout);
+    detail::FailureLogState& GetReadFailureLogState(const char* api);
+    detail::FailureLogState& GetConvertFailureLogStateLocked(uint32_t trackId, bool async);
+    void ResetFailureLogState(detail::FailureLogState& state);
+    void TakeReadFailureSummaryLocked(detail::FailureLogState& state);
+    void TakeConvertFailureSummaryLocked(detail::FailureLogState& state);
+    void LogReadFailureSummary(detail::FailureLogState& state);
+    void LogConvertFailureSummary(uint32_t trackId, bool async, bool force);
+    void ResetConvertFailureLogStatesLocked();
+    Status LogReadBoundaryResult(const char* api, uint32_t trackId, int64_t timeoutMs, Status ret);
+    void RecordConvertFailure(const char* api, uint32_t trackId,
+        const std::shared_ptr<MPEG4Sample>& mpeg4Sample);
+    Status LogSeekBoundaryResult(int64_t seekTime, SeekMode mode, Status ret);
+    void ResetReadLogStates();
     // Caller must hold sharedMutex_ exclusively, like ReleaseReadLoop, so the reader pointer is not
     // replaced while another start or release is in flight.
     Status EnsureReadLoopStarted();
@@ -510,11 +507,6 @@ private:
     void ReleaseReadLoop();
     void UpdateAsyncReadThreadPriority();
 
-    static constexpr uint32_t ReadModeToFlags(detail::ReadMode mode)
-    {
-        return static_cast<uint32_t>(mode);
-    }
-
     std::unique_ptr<std::thread> readThread_ {nullptr};
     std::condition_variable readLoopCv_;
     std::condition_variable readCacheCv_;
@@ -531,9 +523,14 @@ private:
     std::atomic<bool> stopReadThread_ {false};
     std::atomic<uint32_t> readModeFlags_ {0};
     std::atomic<bool> isAsyncReadThreadPrioritySet_ {false};
+    std::atomic<bool> qosFailureLogged_ {false};
     std::atomic<detail::AVReadPacketStopState> avReadPacketStopState_ {detail::AVReadPacketStopState::UNSET};
     std::atomic<int64_t> readTimeoutMs_ {-1};
     std::atomic<int64_t> readStartTimeMs_ {0};
+    detail::ReadLogState readLogState_ {};
+    std::unordered_map<uint32_t, detail::FailureLogState>& syncConvertLogStates_ = readLogState_.syncConvert;
+    std::atomic<bool>& syncConvertFailurePending_ = readLogState_.syncConvertFailurePending;
+    detail::SeekLogState seekLog_ {};
     CachePressureCallback cachePressureCb_ {nullptr};
     std::unordered_map<uint32_t, uint32_t> trackCacheLimitMap_ {};
     std::unordered_map<uint32_t, uint32_t> trackThrottleWindowMs_ {};

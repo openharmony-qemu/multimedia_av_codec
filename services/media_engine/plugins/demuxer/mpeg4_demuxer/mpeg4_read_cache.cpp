@@ -65,8 +65,8 @@ Status Mpeg4ReadCache::FillBufferLocked(uint64_t pos, size_t& filled)
 {
     filled = 0;
     std::shared_ptr<DataSource> src = dataSource_ != nullptr ? dataSource_ : fallbackDataSource_;
-    FALSE_RETURN_V_MSG_E(src != nullptr, Status::ERROR_NULL_POINTER, "DataSource is nullptr");
-    FALSE_RETURN_V_MSG_E(pos <= static_cast<uint64_t>(INT64_MAX), Status::ERROR_INVALID_PARAMETER,
+    FALSE_RETURN_V_MSG_D(src != nullptr, Status::ERROR_NULL_POINTER, "DataSource is nullptr");
+    FALSE_RETURN_V_MSG_D(pos <= static_cast<uint64_t>(INT64_MAX), Status::ERROR_INVALID_PARAMETER,
         "Read position overflow");
 
     if (!sizeResolved_) {
@@ -88,23 +88,23 @@ Status Mpeg4ReadCache::FillBufferLocked(uint64_t pos, size_t& filled)
         }
         requestSize = static_cast<size_t>(std::min<uint64_t>(cacheSize, fileSize_ - pos));
     }
-    FALSE_RETURN_V_MSG_E(requestSize > 0, Status::ERROR_INVALID_PARAMETER, "Invalid request size");
+    FALSE_RETURN_V_MSG_D(requestSize > 0, Status::ERROR_INVALID_PARAMETER, "Invalid request size");
 
     if (buffer_ == nullptr) {
         buffer_ = std::make_unique<uint8_t[]>(cacheSize);
-        FALSE_RETURN_V_MSG_E(buffer_ != nullptr, Status::ERROR_NO_MEMORY, "Cache allocation failed");
+        FALSE_RETURN_V_MSG_D(buffer_ != nullptr, Status::ERROR_NO_MEMORY, "Cache allocation failed");
     }
     // A fresh Buffer per fill is required: WrapMemory() does not reset the previous
     // written size, so a reused Buffer would report stale data when ReadAt returns
     // nothing (0 bytes), turning END_OF_STREAM / ERROR_AGAIN into a false success.
     auto fillBuffer = std::make_shared<Buffer>();
-    FALSE_RETURN_V_MSG_E(fillBuffer != nullptr, Status::ERROR_NO_MEMORY, "Buffer allocation failed");
+    FALSE_RETURN_V_MSG_D(fillBuffer != nullptr, Status::ERROR_NO_MEMORY, "Buffer allocation failed");
     auto bufferMemory = fillBuffer->WrapMemory(buffer_.get(), requestSize, 0);
-    FALSE_RETURN_V_MSG_E(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "WrapMemory failed");
+    FALSE_RETURN_V_MSG_D(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "WrapMemory failed");
 
     Status ret = src->ReadAt(static_cast<int64_t>(pos), fillBuffer, requestSize);
     auto memory = fillBuffer->GetMemory();
-    FALSE_RETURN_V_MSG_E(memory != nullptr, Status::ERROR_UNKNOWN, "Memory is nullptr");
+    FALSE_RETURN_V_MSG_D(memory != nullptr, Status::ERROR_UNKNOWN, "Memory is nullptr");
 
     size_t readSize = std::min(memory->GetSize(), requestSize);
     MEDIA_LOG_D("FillBuffer pos:" PUBLIC_LOG_U64 " request:" PUBLIC_LOG_ZU " got:" PUBLIC_LOG_ZU,
@@ -128,16 +128,16 @@ Status Mpeg4ReadCache::ReadDirect(uint64_t pos, uint8_t* out, size_t size, size_
         std::lock_guard<std::mutex> lock(mtx_);
         src = dataSource_ != nullptr ? dataSource_ : fallbackDataSource_;
     }
-    FALSE_RETURN_V_MSG_E(src != nullptr, Status::ERROR_NULL_POINTER, "DataSource is nullptr");
-    FALSE_RETURN_V_MSG_E(pos <= static_cast<uint64_t>(INT64_MAX), Status::ERROR_INVALID_PARAMETER,
+    FALSE_RETURN_V_MSG_D(src != nullptr, Status::ERROR_NULL_POINTER, "DataSource is nullptr");
+    FALSE_RETURN_V_MSG_D(pos <= static_cast<uint64_t>(INT64_MAX), Status::ERROR_INVALID_PARAMETER,
         "Read position overflow");
     auto buffer = std::make_shared<Buffer>();
-    FALSE_RETURN_V_MSG_E(buffer != nullptr, Status::ERROR_NO_MEMORY, "Buffer allocation failed");
+    FALSE_RETURN_V_MSG_D(buffer != nullptr, Status::ERROR_NO_MEMORY, "Buffer allocation failed");
     auto bufferMemory = buffer->WrapMemory(out, size, 0);
-    FALSE_RETURN_V_MSG_E(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "WrapMemory failed");
+    FALSE_RETURN_V_MSG_D(bufferMemory != nullptr, Status::ERROR_NO_MEMORY, "WrapMemory failed");
     Status ret = src->ReadAt(static_cast<int64_t>(pos), buffer, size);
     auto memory = buffer->GetMemory();
-    FALSE_RETURN_V_MSG_E(memory != nullptr, Status::ERROR_UNKNOWN, "Memory is nullptr");
+    FALSE_RETURN_V_MSG_D(memory != nullptr, Status::ERROR_UNKNOWN, "Memory is nullptr");
     realRead = std::min(memory->GetSize(), size);
     return ret;
 }
@@ -157,7 +157,7 @@ Status Mpeg4ReadCache::CopyFromBufferLocked(uint64_t pos, uint8_t* out, size_t s
     size_t avail = bufValidSize_ - cacheOffset;
     size_t chunk = std::min(avail, size);
     FALSE_RETURN_V_NOLOG(chunk > 0, Status::OK);
-    FALSE_RETURN_V_MSG_E(memcpy_s(out, size, buffer_.get() + cacheOffset, chunk) == EOK,
+    FALSE_RETURN_V_MSG_D(memcpy_s(out, size, buffer_.get() + cacheOffset, chunk) == EOK,
         Status::ERROR_UNKNOWN, "Copy cached data failed");
     copied = chunk;
     return Status::OK;
@@ -168,7 +168,7 @@ Status Mpeg4ReadCache::ReadCachedLocked(uint64_t pos, uint8_t* out, size_t size,
     size_t totalRead = 0;
     Status lastRet = Status::OK;
     while (totalRead < size) {
-        FALSE_RETURN_V_MSG_E(totalRead <= UINT64_MAX - pos, Status::ERROR_INVALID_PARAMETER,
+        FALSE_RETURN_V_MSG_D(totalRead <= UINT64_MAX - pos, Status::ERROR_INVALID_PARAMETER,
             "Read offset overflow");
         uint64_t curPos = pos + totalRead;
         size_t chunk = 0;
@@ -195,8 +195,8 @@ Status Mpeg4ReadCache::ReadCachedLocked(uint64_t pos, uint8_t* out, size_t size,
 Status Mpeg4ReadCache::Read(uint64_t pos, uint8_t* out, size_t size, size_t& realRead)
 {
     realRead = 0;
-    FALSE_RETURN_V_MSG_E(out != nullptr, Status::ERROR_INVALID_PARAMETER, "Output is nullptr");
-    FALSE_RETURN_V_MSG_E(size > 0, Status::ERROR_INVALID_PARAMETER, "Invalid size");
+    FALSE_RETURN_V_MSG_D(out != nullptr, Status::ERROR_INVALID_PARAMETER, "Output is nullptr");
+    FALSE_RETURN_V_MSG_D(size > 0, Status::ERROR_INVALID_PARAMETER, "Invalid size");
     // Large frames bypass the cache (avio_read()'s "size > buffer_size" direct branch).
     if (size > cacheSize) {
         return ReadDirect(pos, out, size, realRead);

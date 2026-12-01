@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,20 +67,30 @@ bool HaveValidParserForThread(const std::string& mime)
 {
     return mime == "video/avc" || mime == "video/hevc" || mime == "video/vvc";
 }
+
+bool IsReadSampleApi(const char* api)
+{
+    return std::strcmp(api, "ReadSample") == 0 || std::strcmp(api, "ReadSampleZeroCopy") == 0;
+}
+
+bool IsAsyncReadApi(const char* api)
+{
+    return std::strcmp(api, "ReadSampleZeroCopy") == 0 || std::strstr(api, "_async") != nullptr;
+}
 } // namespace
 
 int32_t MPEG4DemuxerPlugin::GetSampleSizeWithCodecConfig(const std::shared_ptr<Sample>& sample, uint32_t trackId)
 {
-    FALSE_RETURN_V_MSG_E(sample != nullptr, 0, "Sample is nullptr");
+    FALSE_RETURN_V_MSG_D(sample != nullptr, 0, "Sample is nullptr");
     int32_t sampleSize = sample->size;
     auto track = FindTrackById(trackId);
-    FALSE_RETURN_V_MSG_E(track != nullptr && track->sampleHelper != nullptr, sampleSize, "Track is nullptr");
+    FALSE_RETURN_V_MSG_D(track != nullptr && track->sampleHelper != nullptr, sampleSize, "Track is nullptr");
     FALSE_RETURN_V_NOLOG(sample->flag & Sample::SampleFlag::SYNC_FRAME, sampleSize);
     if (HaveValidParserForThread(track->sampleHelper->mimeType_) && track->codecParms.hasValidExtradata) {
         int64_t extradataSize = track->codecParms.annexbExtradataSize;
-        FALSE_RETURN_V_MSG_E(extradataSize >= 0 && extradataSize < INT32_MAX, 0, "extradataSize overflow");
+        FALSE_RETURN_V_MSG_D(extradataSize >= 0 && extradataSize < INT32_MAX, 0, "extradataSize overflow");
         int32_t newSampleSize = 0;
-        FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(sampleSize, static_cast<int32_t>(extradataSize), &newSampleSize),
+        FALSE_RETURN_V_MSG_D(!__builtin_add_overflow(sampleSize, static_cast<int32_t>(extradataSize), &newSampleSize),
                              0, "SampleSize overflow");
         sampleSize = newSampleSize;
     }
@@ -117,21 +128,21 @@ Status MPEG4DemuxerPlugin::PrepareSeekToFrameByDts(int32_t trackId, int64_t seek
     SeekToFrameByDtsContext& context)
 {
     context.track = FindTrackById(trackId);
-    FALSE_RETURN_V_MSG_E(context.track != nullptr && context.track->sampleHelper != nullptr,
+    FALSE_RETURN_V_MSG_D(context.track != nullptr && context.track->sampleHelper != nullptr,
         Status::ERROR_NULL_POINTER, "Track or sampleHelper is nullptr");
     context.trackTimeScale = context.track->timeScale;
-    FALSE_RETURN_V_MSG_E(context.trackTimeScale > 0, Status::ERROR_INVALID_PARAMETER, "Get track time scale failed");
+    FALSE_RETURN_V_MSG_D(context.trackTimeScale > 0, Status::ERROR_INVALID_PARAMETER, "Get track time scale failed");
     int64_t targetDts = 0;
-    FALSE_RETURN_V_MSG_E(ConvertTimeScale(seekTime, static_cast<int64_t>(context.trackTimeScale), 1000LL,
+    FALSE_RETURN_V_MSG_D(ConvertTimeScale(seekTime, static_cast<int64_t>(context.trackTimeScale), 1000LL,
         &targetDts) == Status::OK, Status::ERROR_INVALID_PARAMETER, "Convert seek time failed");
-    MEDIA_LOG_I("trackId is " PUBLIC_LOG_D32 ", seekTime is " PUBLIC_LOG_D64 ", targetDts is " PUBLIC_LOG_D64,
+    MEDIA_LOG_D("trackId is " PUBLIC_LOG_D32 ", seekTime is " PUBLIC_LOG_D64 ", targetDts is " PUBLIC_LOG_D64,
         trackId, seekTime, targetDts);
     Status ret = FindFirstSampleIndexByDts(context.track, targetDts, context.sampleIndex);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Find sample by dts failed");
-    FALSE_RETURN_V_MSG_E(context.track->sampleHelper->GetSampleDts(context.sampleIndex, context.actualDts) ==
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Find sample by dts failed");
+    FALSE_RETURN_V_MSG_D(context.track->sampleHelper->GetSampleDts(context.sampleIndex, context.actualDts) ==
         Status::OK, Status::ERROR_INVALID_DATA, "Get sample dts failed");
     ret = SyncSelectedTracksByDts(trackId, context.actualDts);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Sync selected tracks failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Sync selected tracks failed");
     return Status::OK;
 }
 
@@ -147,30 +158,42 @@ Status MPEG4DemuxerPlugin::SeekToFrameByDts(int32_t trackId, int64_t seekTime,
     };
 
     Status ret = CheckSeekToFrameByDtsParam(trackId, seekTime, mode);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Check seek by dts parameter failed");
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
     ret = EnsureSelectedTracksDense();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Build dense sample index failed");
+    if (ret != Status::OK) {
+        return LogSeekBoundaryResult(seekTime, mode, ret);
+    }
     int64_t startMs = NowMs();
     ResetCacheForSeek();
     SeekToFrameByDtsContext context;
     ret = PrepareSeekToFrameByDts(trackId, seekTime, context);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Prepare seek by dts failed");
-    FALSE_RETURN_V_MSG_E(!isTimeout(), Status::ERROR_WAIT_TIMEOUT, "Seek by dts timeout");
+    if (ret != Status::OK) {
+        return LogSeekBoundaryResult(seekTime, mode, ret);
+    }
+    if (isTimeout()) {
+        return LogSeekBoundaryResult(seekTime, mode, Status::ERROR_WAIT_TIMEOUT);
+    }
     ret = PrefetchSeekSampleWithTimeout(context.track, context.sampleIndex, startMs, timeoutMs);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Prefetch seek sample failed");
-    FALSE_RETURN_V_MSG_E(ConvertTimeScale(context.actualDts, NS_PER_MS * 1000LL, context.trackTimeScale,
-        &realSeekTime) == Status::OK, Status::ERROR_INVALID_PARAMETER, "Convert real seek time failed");
+    if (ret != Status::OK) {
+        return LogSeekBoundaryResult(seekTime, mode, ret);
+    }
+    if (ConvertTimeScale(context.actualDts, NS_PER_MS * 1000LL, context.trackTimeScale,
+        &realSeekTime) != Status::OK) {
+        return LogSeekBoundaryResult(seekTime, mode, Status::ERROR_INVALID_PARAMETER);
+    }
     ret = SetReadCursorFromSeek(static_cast<uint32_t>(trackId), context.sampleIndex, mode, false);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Set read cursor after DTS seek failed");
-    return isTimeout() ? Status::ERROR_WAIT_TIMEOUT : Status::OK;
+    if (ret != Status::OK) {
+        return LogSeekBoundaryResult(seekTime, mode, ret);
+    }
+    return LogSeekBoundaryResult(seekTime, mode, isTimeout() ? Status::ERROR_WAIT_TIMEOUT : Status::OK);
 }
 
 Status MPEG4DemuxerPlugin::SeekToStartInternal()
 {
     // Caller must hold sharedMutex_ exclusively; SeekToStart does, so the reader stays joined for the
     // whole reset instead of racing the track state changes below.
-    FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
-    FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
+    FALSE_RETURN_V_MSG_D(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
+    FALSE_RETURN_V_MSG_D(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
 
     ReleaseReadLoop();
     {
@@ -178,7 +201,7 @@ Status MPEG4DemuxerPlugin::SeekToStartInternal()
         InvalidateTrackCachesLocked(false, false);
         for (const auto& selectedTrackId : selectedTrackIds_) {
             auto track = FindTrackById(static_cast<int32_t>(selectedTrackId));
-            FALSE_RETURN_V_MSG_E(track != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
+            FALSE_RETURN_V_MSG_D(track != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
             track->currentSampleIndex = 0;
             track->currentSamplePos = 0;
         }
@@ -195,22 +218,22 @@ Status MPEG4DemuxerPlugin::SeekToStartInternal()
 Status MPEG4DemuxerPlugin::FindFirstSampleIndexByDts(
     const std::shared_ptr<MPEG4AtomParser::Track>& track, int64_t targetDts, uint32_t& sampleIndex) const
 {
-    FALSE_RETURN_V_MSG_E(track != nullptr && track->sampleHelper != nullptr,
+    FALSE_RETURN_V_MSG_D(track != nullptr && track->sampleHelper != nullptr,
         Status::ERROR_NULL_POINTER, "Track or sampleHelper is nullptr");
-    FALSE_RETURN_V_MSG_E(!track->sampleHelper->IsSampleIndexEmpty(), Status::ERROR_INVALID_DATA,
+    FALSE_RETURN_V_MSG_D(!track->sampleHelper->IsSampleIndexEmpty(), Status::ERROR_INVALID_DATA,
         "Sample index entry is empty");
     Status ret = track->sampleHelper->FindFirstSampleByDts(targetDts, sampleIndex);
     FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
-    MEDIA_LOG_I("sampleIndex is " PUBLIC_LOG_U32, sampleIndex);
+    MEDIA_LOG_D("sampleIndex is " PUBLIC_LOG_U32, sampleIndex);
     return Status::OK;
 }
 
 Status MPEG4DemuxerPlugin::SyncSelectedTracksByDts(int32_t baseTrackId, int64_t baseDts)
 {
     auto baseTrack = FindTrackById(baseTrackId);
-    FALSE_RETURN_V_MSG_E(baseTrack != nullptr, Status::ERROR_NULL_POINTER, "Base track is nullptr");
+    FALSE_RETURN_V_MSG_D(baseTrack != nullptr, Status::ERROR_NULL_POINTER, "Base track is nullptr");
     int32_t baseTimeScale = baseTrack->timeScale;
-    FALSE_RETURN_V_MSG_E(baseTimeScale > 0, Status::ERROR_INVALID_PARAMETER, "Get base time scale failed");
+    FALSE_RETURN_V_MSG_D(baseTimeScale > 0, Status::ERROR_INVALID_PARAMETER, "Get base time scale failed");
 
     for (const auto& selectedTrackId : selectedTrackIds_) {
         int32_t currentTrackId = static_cast<int32_t>(selectedTrackId);
@@ -218,13 +241,13 @@ Status MPEG4DemuxerPlugin::SyncSelectedTracksByDts(int32_t baseTrackId, int64_t 
             continue;
         }
         auto track = FindTrackById(currentTrackId);
-        FALSE_RETURN_V_MSG_E(track != nullptr && track->sampleHelper != nullptr,
+        FALSE_RETURN_V_MSG_D(track != nullptr && track->sampleHelper != nullptr,
             Status::ERROR_NULL_POINTER, "Track or sampleHelper is nullptr");
         int32_t trackTimeScale = track->timeScale;
-        FALSE_RETURN_V_MSG_E(trackTimeScale > 0, Status::ERROR_INVALID_PARAMETER, "Get track time scale failed");
+        FALSE_RETURN_V_MSG_D(trackTimeScale > 0, Status::ERROR_INVALID_PARAMETER, "Get track time scale failed");
 
         int64_t targetDts = 0;
-        FALSE_RETURN_V_MSG_E(ConvertTimeScale(baseDts, static_cast<int64_t>(trackTimeScale),
+        FALSE_RETURN_V_MSG_D(ConvertTimeScale(baseDts, static_cast<int64_t>(trackTimeScale),
             static_cast<int64_t>(baseTimeScale), &targetDts) == Status::OK,
             Status::ERROR_INVALID_PARAMETER, "Convert dts failed");
         uint32_t sampleIndex = 0;
@@ -289,9 +312,9 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSampleWithTimeout(
 Status MPEG4DemuxerPlugin::PrefetchSeekSample(
     const std::shared_ptr<MPEG4AtomParser::Track>& track, uint32_t sampleIndex)
 {
-    FALSE_RETURN_V_MSG_E(track != nullptr && track->sampleHelper != nullptr,
+    FALSE_RETURN_V_MSG_D(track != nullptr && track->sampleHelper != nullptr,
         Status::ERROR_NULL_POINTER, "Track or sampleHelper is nullptr");
-    FALSE_RETURN_V_MSG_E(sampleIndex < track->sampleHelper->GetSampleCount(),
+    FALSE_RETURN_V_MSG_D(sampleIndex < track->sampleHelper->GetSampleCount(),
         Status::ERROR_INVALID_PARAMETER, "Invalid sample index");
 
     uint32_t oldIndex = track->currentSampleIndex;
@@ -299,7 +322,7 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSample(
     track->currentSampleIndex = sampleIndex;
     track->currentSamplePos = 0;
     auto sample = std::make_shared<Sample>();
-    FALSE_RETURN_V_MSG_E(sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate sample");
+    FALSE_RETURN_V_MSG_D(sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate sample");
     {
         std::unique_lock<std::mutex> sLock(syncMutex_);
         SampleReadInfo sampleInfo {track->trackIndex, sampleIndex, {}, false};
@@ -329,12 +352,12 @@ Status MPEG4DemuxerPlugin::PrefetchSeekSample(
 
 Status MPEG4DemuxerPlugin::CheckReadSampleDataState(int32_t size)
 {
-    FALSE_RETURN_V(!isInterruptNeeded_.load(), Status::ERROR_WRONG_STATE);
-    FALSE_RETURN_V_MSG_E(!stopReadThread_.load(std::memory_order_acquire),
+    FALSE_RETURN_V_NOLOG(!isInterruptNeeded_.load(), Status::ERROR_WRONG_STATE);
+    FALSE_RETURN_V_MSG_D(!stopReadThread_.load(std::memory_order_acquire),
         Status::ERROR_WRONG_STATE, "Read thread stopped");
-    FALSE_RETURN_V_MSG_E(avReadPacketStopState_.load(std::memory_order_acquire) != AVReadPacketStopState::TRUE,
+    FALSE_RETURN_V_MSG_D(avReadPacketStopState_.load(std::memory_order_acquire) != AVReadPacketStopState::TRUE,
         Status::ERROR_WRONG_STATE, "AVReadPacket stopped");
-    FALSE_RETURN_V_MSG_E(size >= 0, Status::ERROR_INVALID_PARAMETER, "Invalid size");
+    FALSE_RETURN_V_MSG_D(size >= 0, Status::ERROR_INVALID_PARAMETER, "Invalid size");
     return Status::OK;
 }
 
@@ -350,7 +373,7 @@ Status MPEG4DemuxerPlugin::UpdateReadSampleDataTimeout(Status ret, std::shared_p
     if (startMs <= 0) {
         readStartTimeMs_.store(nowMs, std::memory_order_release);
     } else if (nowMs - startMs > timeoutMs) {
-        MEDIA_LOG_E("ReadSampleData timeout, elapsed: " PUBLIC_LOG_D64 "ms, limit: " PUBLIC_LOG_D64 "ms",
+        MEDIA_LOG_D("ReadSampleData timeout: elapsedMs=" PUBLIC_LOG_D64 ", limitMs=" PUBLIC_LOG_D64,
             nowMs - startMs, timeoutMs);
         if (sample != nullptr) {
             if (sample->dataPooled && sample->data != nullptr) {
@@ -372,7 +395,7 @@ Status MPEG4DemuxerPlugin::CheckReadSampleDataStopState(const std::shared_ptr<Sa
         avReadPacketStopState_.load(std::memory_order_acquire) != AVReadPacketStopState::TRUE) {
         return Status::OK;
     }
-    MEDIA_LOG_I("ReadSampleData stopped");
+    MEDIA_LOG_D("ReadSampleData stopped");
     if (sample != nullptr) {
         if (sample->dataPooled && sample->data != nullptr) {
                 Mpeg4SampleBufferPool::Recycle(sample->data.release(), sample->dataCapacity);
@@ -389,7 +412,7 @@ void MPEG4DemuxerPlugin::DumpReadAtData(
     uint8_t* data [[maybe_unused]], uint64_t pos [[maybe_unused]], size_t size [[maybe_unused]])
 {
 #ifdef BUILD_ENG_VERSION
-    DumpParam dumpParam {DumpMode(DumpMode::DUMP_READAT_INPUT & dumpMode_), data, -1, static_cast<int64_t>(pos),
+    DumpParam dumpParam {DumpMode(DumpMode::DUMP_READAT_INPUT & dumpState_.mode), data, -1, static_cast<int64_t>(pos),
         static_cast<int>(size), readatIndex_++, -1, -1};
     Dump(dumpParam);
 #endif
@@ -400,20 +423,20 @@ void MPEG4DemuxerPlugin::DumpAVPacketData(
     uint32_t trackId [[maybe_unused]], uint64_t pos [[maybe_unused]])
 {
 #ifdef BUILD_ENG_VERSION
-    DumpParam dumpParam {DumpMode(DumpMode::DUMP_AVPACKET_OUTPUT & dumpMode_), sample->data.get(),
+    DumpParam dumpParam {DumpMode(DumpMode::DUMP_AVPACKET_OUTPUT & dumpState_.mode), sample->data.get(),
         static_cast<int>(trackId),
-        -1, sample->size, avpacketIndex_++, sample->pts, static_cast<int64_t>(pos)};
+        -1, sample->size, dumpState_.avpacketIndex++, sample->pts, static_cast<int64_t>(pos)};
     Dump(dumpParam);
 #endif
 }
 
 Status MPEG4DemuxerPlugin::FillBufferDirectly(std::shared_ptr<AVBuffer> sample, uint64_t pos, int32_t size)
 {
-    FALSE_RETURN_V_MSG_E(
+    FALSE_RETURN_V_MSG_D(
         size > 0 && size < READ_SIZE_LIMIT_DEFAULT, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid read size");
-    FALSE_RETURN_V_MSG_E(dataSource_ != nullptr, Status::ERROR_NULL_POINTER, "DataSource is nullptr");
+    FALSE_RETURN_V_MSG_D(dataSource_ != nullptr, Status::ERROR_NULL_POINTER, "DataSource is nullptr");
     int32_t capacity = sample->memory_->GetCapacity();
-    FALSE_RETURN_V_MSG_E(capacity >= size, Status::ERROR_INVALID_BUFFER_SIZE, "Buffer capacity is insufficient");
+    FALSE_RETURN_V_MSG_D(capacity >= size, Status::ERROR_INVALID_BUFFER_SIZE, "Buffer capacity is insufficient");
     size_t needSize = static_cast<size_t>(size);
     readCache_->SetFallbackDataSource(dataSource_);
     Status ret = Status::ERROR_AGAIN;
@@ -422,9 +445,9 @@ Status MPEG4DemuxerPlugin::FillBufferDirectly(std::shared_ptr<AVBuffer> sample, 
     MediaAVCodec::AVCodecTrace trace("AVReadPacket_ReadAtDirectly");
     while (totalRead < needSize && (readTimeoutMs_.load(std::memory_order_acquire) >= 0 || count < READ_RETRY_TIMES)) {
         ret = CheckReadSampleDataStopState(nullptr);
-        FALSE_RETURN_V(ret == Status::OK, ret);
+        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
         size_t remaining = needSize - totalRead;
-        FALSE_RETURN_V_MSG_E(totalRead <= UINT64_MAX - pos, Status::ERROR_INVALID_PARAMETER, "Read position overflow");
+        FALSE_RETURN_V_MSG_D(totalRead <= UINT64_MAX - pos, Status::ERROR_INVALID_PARAMETER, "Read position overflow");
         uint64_t currentPos = pos + static_cast<uint64_t>(totalRead);
         size_t readSize = 0;
         ret = readCache_->Read(currentPos, sample->memory_->GetAddr() + totalRead, remaining, readSize);
@@ -438,27 +461,27 @@ Status MPEG4DemuxerPlugin::FillBufferDirectly(std::shared_ptr<AVBuffer> sample, 
         }
         FALSE_BREAK_NOLOG(ret == Status::OK || ret == Status::ERROR_AGAIN);
         Status retryRet = UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, nullptr);
-        FALSE_RETURN_V(retryRet == Status::OK, retryRet);
+        FALSE_RETURN_V_NOLOG(retryRet == Status::OK, retryRet);
         ++count;
         usleep(READ_RETRY_SLEEP_TIME_US);
     }
-    FALSE_RETURN_V_MSG_E(totalRead <= INT32_MAX, Status::ERROR_UNKNOWN, "TotalRead size too large");
+    FALSE_RETURN_V_MSG_D(totalRead <= INT32_MAX, Status::ERROR_UNKNOWN, "TotalRead size too large");
     int32_t dataSize = static_cast<int32_t>(totalRead);
     MEDIA_LOG_D("Want:" PUBLIC_LOG_D32 ", Get:" PUBLIC_LOG_D32 ", offset:" PUBLIC_LOG_D64, size, dataSize, pos);
     FALSE_RETURN_V_NOLOG((totalRead == needSize || ret == Status::OK || ret == Status::ERROR_AGAIN), ret);
-    FALSE_RETURN_V_MSG_E(totalRead == needSize, Status::ERROR_AGAIN, "No enough data");
+    FALSE_RETURN_V_MSG_D(totalRead == needSize, Status::ERROR_AGAIN, "Insufficient data");
     return Status::OK;
 }
 
 
 Status MPEG4DemuxerPlugin::ReadSampleDataToBuffer(std::shared_ptr<Sample> sample, uint64_t pos, int32_t size)
 {
-    FALSE_RETURN_V_MSG_E(size > 0, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid buffer size");
-    FALSE_RETURN_V_MSG_E(size < READ_SIZE_LIMIT_DEFAULT, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid buffer size");
+    FALSE_RETURN_V_MSG_D(size > 0, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid buffer size");
+    FALSE_RETURN_V_MSG_D(size < READ_SIZE_LIMIT_DEFAULT, Status::ERROR_INVALID_BUFFER_SIZE, "Invalid buffer size");
     size_t bufferSize = static_cast<size_t>(size);
     size_t dataCapacity = 0;
     uint8_t* pooledData = Mpeg4SampleBufferPool::Instance().Acquire(static_cast<size_t>(size), dataCapacity);
-    FALSE_RETURN_V_MSG_E(pooledData != nullptr, Status::ERROR_NO_MEMORY, "Memory allocation failed");
+    FALSE_RETURN_V_MSG_D(pooledData != nullptr, Status::ERROR_NO_MEMORY, "Memory allocation failed");
     sample->data.reset(pooledData);
     sample->dataCapacity = dataCapacity;
     sample->dataPooled = true;
@@ -471,7 +494,7 @@ Status MPEG4DemuxerPlugin::ReadSampleDataToBuffer(std::shared_ptr<Sample> sample
     while (totalRead < bufferSize &&
         (readTimeoutMs_.load(std::memory_order_acquire) >= 0 || count < READ_RETRY_TIMES)) {
         ret = CheckReadSampleDataStopState(sample);
-        FALSE_RETURN_V(ret == Status::OK, ret);
+        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
         size_t remaining = bufferSize - totalRead;
         uint64_t currentPos = pos + static_cast<uint64_t>(totalRead);
         size_t readSize = 0;
@@ -489,18 +512,18 @@ Status MPEG4DemuxerPlugin::ReadSampleDataToBuffer(std::shared_ptr<Sample> sample
             break;
         }
         Status retryRet = UpdateReadSampleDataTimeout(Status::ERROR_AGAIN, sample);
-        FALSE_RETURN_V(retryRet == Status::OK, retryRet);
+        FALSE_RETURN_V_NOLOG(retryRet == Status::OK, retryRet);
         ++count;
         usleep(READ_RETRY_SLEEP_TIME_US);
     }
-    FALSE_RETURN_V_MSG_E(totalRead <= INT32_MAX, Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(totalRead <= INT32_MAX, Status::ERROR_UNKNOWN,
         "TotalRead size too large, may cause dataSize overflow");
     int32_t dataSize = static_cast<int32_t>(totalRead);
     MEDIA_LOG_D("Want:" PUBLIC_LOG_D32 ", Get:" PUBLIC_LOG_D32 ", offset:" PUBLIC_LOG_D64, size, dataSize, pos);
     if (totalRead != bufferSize && ret != Status::OK && ret != Status::ERROR_AGAIN) {
         return ret;
     }
-    FALSE_RETURN_V_MSG_E(totalRead == bufferSize, Status::ERROR_AGAIN, "No enough data");
+    FALSE_RETURN_V_MSG_D(totalRead == bufferSize, Status::ERROR_AGAIN, "Insufficient data");
     return Status::OK;
 }
 
@@ -508,7 +531,7 @@ Status MPEG4DemuxerPlugin::ReadSampleData(std::shared_ptr<Sample> sample, const 
 {
     MEDIA_LOG_D("In");
     Status ret = CheckReadSampleDataState(sampleInfo.view.size);
-    FALSE_RETURN_V(ret == Status::OK, ret);
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
     if (sampleInfo.view.size == 0) {
         return WriteSampleAttr(sampleInfo, sample);
     }
@@ -526,7 +549,7 @@ Status MPEG4DemuxerPlugin::ReadSampleData(std::shared_ptr<Sample> sample, const 
     ret = ReadSampleDataToBuffer(sample, sampleInfo.view.pos, readSize);
     if (ret == Status::OK) {
         ret = WriteSampleAttr(sampleInfo, sample);
-        FALSE_RETURN_V(ret == Status::OK, ret);
+        FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
         if (readSize != sampleInfo.view.size) {
             sample->size = readSize;
         }
@@ -545,9 +568,9 @@ Status MPEG4DemuxerPlugin::ReadSampleData(std::shared_ptr<Sample> sample, const 
 
 Status MPEG4DemuxerPlugin::SetReadTimeoutForInitSeek(int64_t timeoutMs)
 {
-    FALSE_RETURN_V_MSG_E(timeoutMs >= 0, Status::ERROR_INVALID_PARAMETER,
+    FALSE_RETURN_V_MSG_D(timeoutMs >= 0, Status::ERROR_INVALID_PARAMETER,
         "SetReadTimeoutForInitSeek timeoutMs must be non-negative");
-    MEDIA_LOG_I("Set read timeout for init/seek: " PUBLIC_LOG_D64 " ms", timeoutMs);
+    MEDIA_LOG_D("Set read timeout for init/seek: timeoutMs=" PUBLIC_LOG_D64, timeoutMs);
     readTimeoutMs_.store(timeoutMs, std::memory_order_release);
     readStartTimeMs_.store(0, std::memory_order_release);
     return Status::OK;
@@ -620,13 +643,13 @@ Status MPEG4DemuxerPlugin::SetEosSample(std::shared_ptr<AVBuffer> outBuffer, boo
     outBuffer->flag_ = static_cast<uint32_t>(AVBufferFlag::EOS);
     if (replaceMemory) {
         auto eosSample = std::make_shared<Sample>();
-        FALSE_RETURN_V_MSG_E(eosSample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate eos sample");
+        FALSE_RETURN_V_MSG_D(eosSample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate eos sample");
         eosSample->size = 1;
         eosSample->data = std::make_unique<uint8_t[]>(1);
-        FALSE_RETURN_V_MSG_E(eosSample->data != nullptr, Status::ERROR_NO_MEMORY,
+        FALSE_RETURN_V_MSG_D(eosSample->data != nullptr, Status::ERROR_NO_MEMORY,
             "Failed to allocate eos sample data");
         auto sampleMemory = std::make_shared<MPEG4SampleMemory>(eosSample);
-        FALSE_RETURN_V_MSG_E(sampleMemory != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate eos memory");
+        FALSE_RETURN_V_MSG_D(sampleMemory != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate eos memory");
         outBuffer->memory_ = std::static_pointer_cast<AVMemory>(sampleMemory);
     }
     MEDIA_LOG_D("Read to end");
@@ -636,8 +659,8 @@ Status MPEG4DemuxerPlugin::SetEosSample(std::shared_ptr<AVBuffer> outBuffer, boo
 Status MPEG4DemuxerPlugin::WriteSampleMemory(uint32_t trackIndex, std::shared_ptr<AVBuffer> outBuffer,
     std::shared_ptr<MPEG4Sample> mpeg4Sample)
 {
-    FALSE_RETURN_V_MSG_E(outBuffer != nullptr, Status::ERROR_NULL_POINTER, "Buffer is nullptr");
-    FALSE_RETURN_V_MSG_E(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr, Status::ERROR_NULL_POINTER,
+    FALSE_RETURN_V_MSG_D(outBuffer != nullptr, Status::ERROR_NULL_POINTER, "Buffer is nullptr");
+    FALSE_RETURN_V_MSG_D(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr, Status::ERROR_NULL_POINTER,
         "Sample is nullptr");
     outBuffer->pts_ = mpeg4Sample->sample->pts;
     outBuffer->dts_ = mpeg4Sample->sample->dts;
@@ -649,11 +672,11 @@ Status MPEG4DemuxerPlugin::WriteSampleMemory(uint32_t trackIndex, std::shared_pt
     std::unique_ptr<uint8_t[]> directData;
     AnnexbBufferConvertContext context;
     Status ret = ConvertSampleMemoryToAnnexb(trackIndex, mpeg4Sample, directData, context);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Convert annexb failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Convert annexb failed");
 
     outBuffer->flag_ = GetFlags(mpeg4Sample->sample->flag, false);
     auto sampleMemory = std::make_shared<MPEG4SampleMemory>(mpeg4Sample->sample, mpeg4Sample->offset);
-    FALSE_RETURN_V_MSG_E(sampleMemory != nullptr, Status::ERROR_NO_MEMORY, "Create sample memory failed");
+    FALSE_RETURN_V_MSG_D(sampleMemory != nullptr, Status::ERROR_NO_MEMORY, "Create sample memory failed");
     outBuffer->memory_ = std::static_pointer_cast<AVMemory>(sampleMemory);
     if (context.handled) {
         DumpAVBufferData(mpeg4Sample->sample->data.get(), trackIndex, context.outputDataSize, outBuffer->pts_);
@@ -668,10 +691,10 @@ Status MPEG4DemuxerPlugin::ConvertSampleMemoryToAnnexb(uint32_t trackIndex,
 {
     if (CanConvertSampleToAnnexbDirectly(mpeg4Sample, trackIndex, context.isAvc)) {
         int32_t directBufferSize = 0;
-        FALSE_RETURN_V_MSG_E(GetAnnexbOutputBufferSize(trackIndex, mpeg4Sample->sample, directBufferSize) &&
+        FALSE_RETURN_V_MSG_D(GetAnnexbOutputBufferSize(trackIndex, mpeg4Sample->sample, directBufferSize) &&
             directBufferSize > 0, Status::ERROR_INVALID_DATA, "Invalid annexb output buffer size");
         directData = std::make_unique<uint8_t[]>(static_cast<size_t>(directBufferSize));
-        FALSE_RETURN_V_MSG_E(directData != nullptr, Status::ERROR_NO_MEMORY, "Allocate annexb data failed");
+        FALSE_RETURN_V_MSG_D(directData != nullptr, Status::ERROR_NO_MEMORY, "Allocate annexb data failed");
         context.outputBuffer = directData.get();
         context.outputBufferSize = directBufferSize;
         context.shouldConvert = true;
@@ -697,7 +720,7 @@ Status MPEG4DemuxerPlugin::ConvertSampleMemoryToAnnexb(uint32_t trackIndex,
     } else if (ret == Status::OK) {
         ret = ConvertSampleToAnnexb(mpeg4Sample, trackIndex);
     }
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Convert annexb failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Convert annexb failed");
     if (SetTrackCacheInfo(mpeg4Sample) == false) {
         MEDIA_LOG_D("Set info failed");
     }
@@ -723,37 +746,39 @@ Status MPEG4DemuxerPlugin::ReadSample(uint32_t trackId, std::shared_ptr<AVBuffer
     isPauseReadPacket_.store(false, std::memory_order_release);
     trackId_.store(trackId, std::memory_order_release);
     if (!HasTrackCache(trackId) && timeout == 0) {
-        return Status::ERROR_WAIT_TIMEOUT;
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, Status::ERROR_WAIT_TIMEOUT);
     }
 
     Status ret = EnsureReadLoopStarted();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Ensure read loop started failed");
+    if (ret != Status::OK) {
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, ret);
+    }
     ret = WaitForLoop(trackId, timeout);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Frame reading thread error, ret = " PUBLIC_LOG_D32, ret);
+    if (ret != Status::OK) {
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, ret);
+    }
 
     std::lock_guard<std::mutex> lockTrack(*trackMtx_[trackId].get());
     auto mpeg4Sample = FrontTrackCache(trackId);
-    FALSE_RETURN_V_MSG_E(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr, Status::ERROR_NULL_POINTER,
-        "Cache sample is nullptr");
+    if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr) {
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, Status::ERROR_NULL_POINTER);
+    }
 
     if ((mpeg4Sample->sample->flag & Sample::SampleFlag::EOS) != 0) {
-        ret = SetEosSample(outBuffer, false);
-        if (ret == Status::OK) {
-            PopTrackCache(trackId);
-            cacheSamples_.erase(trackId);
-        }
-        return ret;
+        return LogReadBoundaryResult("ReadSample", trackId, timeout,
+            HandleReadSampleEos(trackId, outBuffer, false));
     }
 
     ret = WriteBuffer(trackId, outBuffer, mpeg4Sample);
     if (ret == Status::ERROR_NOT_ENOUGH_DATA) {
-        return Status::OK;
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, Status::OK);
     } else if (ret == Status::OK) {
-        PopTrackCache(trackId);
-        cacheSamples_.erase(trackId);
+        ConsumeFrontCachedSample(trackId);
     }
-    return ret == Status::ERROR_PACKET_CONVERT_FAILED ?
-        SkipPacketAfterPacketConvertError(trackId, mpeg4Sample, true, false) : ret;
+    if (ret == Status::ERROR_PACKET_CONVERT_FAILED) {
+        ret = SkipPacketAfterPacketConvertError("ReadSample_async", trackId, mpeg4Sample, true, false);
+    }
+    return LogReadBoundaryResult("ReadSample", trackId, timeout, ret);
 }
 
 Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSize, uint32_t timeout)
@@ -775,23 +800,28 @@ Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSi
     isPauseReadPacket_.store(false, std::memory_order_release);
     trackId_.store(trackId, std::memory_order_release);
     if (!HasTrackCache(trackId) && timeout == 0) {
-        return Status::ERROR_WAIT_TIMEOUT;
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::ERROR_WAIT_TIMEOUT);
     }
 
     Status ret = EnsureReadLoopStarted();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Ensure read loop started failed");
+    if (ret != Status::OK) {
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, ret);
+    }
     ret = WaitForLoop(trackId, timeout);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Frame reading thread error, ret = " PUBLIC_LOG_D32, ret);
+    if (ret != Status::OK) {
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, ret);
+    }
 
     std::lock_guard<std::mutex> lockTrack(*trackMtx_[trackId].get());
     auto mpeg4Sample = FrontTrackCache(trackId);
-    FALSE_RETURN_V_MSG_E(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr, Status::ERROR_NULL_POINTER,
-        "Cache sample is nullptr");
+    if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr) {
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::ERROR_NULL_POINTER);
+    }
     if ((mpeg4Sample->sample->flag & Sample::SampleFlag::EOS) != 0) {
-        return Status::END_OF_STREAM;
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::END_OF_STREAM);
     }
     sampleSize = GetSampleSizeWithCodecConfig(mpeg4Sample->sample, trackId);
-    return Status::OK;
+    return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::OK);
 }
 
 Status MPEG4DemuxerPlugin::Pause()
@@ -824,14 +854,15 @@ Status MPEG4DemuxerPlugin::EnsureReadLoopStarted()
     }
     stopReadThread_.store(false, std::memory_order_release);
     readLoopStatus_.store(Status::OK, std::memory_order_release);
+    qosFailureLogged_.store(false, std::memory_order_release);
     readThread_ = std::make_unique<std::thread>(&MPEG4DemuxerPlugin::MPEG4ReadLoop, this);
-    FALSE_RETURN_V_MSG_E(readThread_ != nullptr, Status::ERROR_NO_MEMORY, "Create read thread failed");
+    FALSE_RETURN_V_MSG_D(readThread_ != nullptr, Status::ERROR_NO_MEMORY, "Create read thread failed");
     return Status::OK;
 }
 
 Status MPEG4DemuxerPlugin::WaitForLoop(uint32_t trackId, uint32_t timeout)
 {
-    FALSE_RETURN_V_MSG_E(readThread_ != nullptr, Status::ERROR_UNKNOWN, "Read thread is nullptr");
+    FALSE_RETURN_V_MSG_D(readThread_ != nullptr, Status::ERROR_UNKNOWN, "Read thread is nullptr");
     auto track = FindTrackById(static_cast<int32_t>(trackId));
     if (ShouldWaitForRead(track)) {
         isWaitingForReadThread_.store(true, std::memory_order_release);
@@ -847,8 +878,9 @@ Status MPEG4DemuxerPlugin::WaitForLoop(uint32_t trackId, uint32_t timeout)
                     return !ShouldWaitForRead(track);
                 })) {
                 isWaitingForReadThread_.store(false, std::memory_order_release);
-                FALSE_RETURN_V_MSG_E(readLoopStatus_.load(std::memory_order_acquire) == Status::OK,
-                    readLoopStatus_.load(std::memory_order_acquire), "read thread abnormal end");
+                const Status loopStatus = readLoopStatus_.load(std::memory_order_acquire);
+                FALSE_RETURN_V_MSG_D(loopStatus == Status::OK, loopStatus,
+                    "read thread abnormal end, ret=" PUBLIC_LOG_D32, static_cast<int32_t>(loopStatus));
                 return Status::ERROR_WAIT_TIMEOUT;
             }
         }
@@ -891,7 +923,7 @@ static void UpdateWebVTTDuration(const std::shared_ptr<Sample>& sample, int64_t 
 
 static bool GetRoundedDurationUs(int64_t durationUs, int32_t trackTimeScale, int64_t& roundedDurationUs)
 {
-    FALSE_RETURN_V(durationUs > 0 && trackTimeScale > 0, false);
+    FALSE_RETURN_V_NOLOG(durationUs > 0 && trackTimeScale > 0, false);
 
     constexpr int64_t halfDivisor = 2;
     int64_t durationTicks = 0;
@@ -944,11 +976,11 @@ Status MPEG4DemuxerPlugin::CacheSampleForCurrentReadLocked(uint32_t trackId,
     if (!IsReadConfigCurrentLocked(trackId, expectedReadConfigEpoch)) {
         return Status::ERROR_AGAIN;
     }
-    FALSE_RETURN_V_MSG_E(sample != nullptr && sample->sample != nullptr, Status::ERROR_NULL_POINTER,
+    FALSE_RETURN_V_MSG_D(sample != nullptr && sample->sample != nullptr, Status::ERROR_NULL_POINTER,
         "Sample is nullptr while caching current read");
     sample->offset = 0;
     sample->trackId = trackId;
-    FALSE_RETURN_V_MSG_E(PushTrackCache(trackId, sample), Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(PushTrackCache(trackId, sample), Status::ERROR_UNKNOWN,
         "Push sample to track cache failed");
     return Status::OK;
 }
@@ -957,18 +989,18 @@ Status MPEG4DemuxerPlugin::ProcessWebVTTSampleForCache(
     const std::shared_ptr<MPEG4AtomParser::Track>& track, std::shared_ptr<MPEG4Sample> mpeg4Sample,
     uint64_t expectedReadConfigEpoch)
 {
-    FALSE_RETURN_V_MSG_E(track != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
-    FALSE_RETURN_V_MSG_E(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr,
+    FALSE_RETURN_V_MSG_D(track != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
+    FALSE_RETURN_V_MSG_D(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr,
         Status::ERROR_NULL_POINTER, "Sample is nullptr");
 
     uint32_t trackId = track->trackIndex;
     Status ret = ProcessWebVTTSample(mpeg4Sample);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "ProcessWebVTTSample failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "ProcessWebVTTSample failed");
     uint32_t cacheBytes = UINT32_MAX;
     {
         std::lock_guard<std::mutex> configLock(readConfigMutex_);
         ret = CommitWebVTTSampleForCacheLocked(track, mpeg4Sample, expectedReadConfigEpoch, cacheBytes);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Commit WebVTT sample to cache failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Commit WebVTT sample to cache failed");
     }
     if (cacheBytes < UINT32_MAX) {
         MaybeNotifyCachePressure(trackId, cacheBytes);
@@ -1008,13 +1040,13 @@ Status MPEG4DemuxerPlugin::CommitWebVTTSampleForCacheLocked(
         if (pending != pendingWebVttSamples_.end() && pending->second != nullptr) {
             UpdateWebVTTDuration(pending->second->sample, sample->sample->pts);
             Status ret = enqueue(pending->second);
-            FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Add pending WebVTT cache failed");
+            FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Add pending WebVTT cache failed");
         }
         pendingWebVttSamples_[trackId] = sample;
     } else if (pending != pendingWebVttSamples_.end() && pending->second != nullptr) {
         UpdateWebVTTDuration(pending->second->sample, sample->sample->pts);
         Status ret = enqueue(pending->second);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Add WebVTT cache failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Add WebVTT cache failed");
         pendingWebVttSamples_.erase(pending);
     }
     return Status::OK;
@@ -1039,7 +1071,7 @@ Status MPEG4DemuxerPlugin::FlushPendingWebVTTSample(uint32_t trackId, uint64_t e
         }
         auto queuedSample = iter->second;
         Status ret = CacheSampleForCurrentReadLocked(trackId, expectedReadConfigEpoch, queuedSample);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Push pending WebVTT sample failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Push pending WebVTT sample failed");
         CheckCacheDataLimit(trackId);
         cacheBytes = GetTrackCacheDataSize(trackId);
         pendingWebVttSamples_.erase(iter);
@@ -1065,7 +1097,7 @@ Status MPEG4DemuxerPlugin::FlushPendingWebVTTSamples()
     }
     for (uint32_t trackId : trackIds) {
         Status ret = FlushPendingWebVTTSample(trackId, epoch);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Flush pending WebVTT sample failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Flush pending WebVTT sample failed");
     }
     return Status::OK;
 }
@@ -1137,7 +1169,7 @@ Status MPEG4DemuxerPlugin::ReadSampleToCache(uint32_t trackId, uint64_t expected
     }
     while (!HasTrackCache(trackId)) {
         Status ret = ReadAndCacheNextSample(trackId, expectedReadConfigEpoch);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Read and cache next sample failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Read and cache next sample failed");
     }
     return Status::OK;
 }
@@ -1152,12 +1184,12 @@ Status MPEG4DemuxerPlugin::ReadAndCacheNextSample(uint32_t trackId, uint64_t exp
     }
     SampleReadInfo sampleInfo;
     Status ret = GetUnseekableSampleInfo(sampleInfo);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK || ret == Status::END_OF_STREAM, ret, "Get sample info failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK || ret == Status::END_OF_STREAM, ret, "Get sample info failed");
     if (ret == Status::END_OF_STREAM) {
         ret = FlushMpegAudioSampleToCache(*this, trackId);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Flush pending MPEG audio samples failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Flush pending MPEG audio samples failed");
         ret = FlushPendingWebVTTSample(trackId, expectedReadConfigEpoch);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Flush pending WebVTT samples failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Flush pending WebVTT samples failed");
         return HasTrackCache(trackId) ? Status::OK : Status::END_OF_STREAM;
     }
     return ReadAndCacheResolvedSample(sampleInfo, trackId, expectedReadConfigEpoch);
@@ -1168,16 +1200,16 @@ Status MPEG4DemuxerPlugin::ReadAndCacheResolvedSample(const SampleReadInfo& samp
 {
     Status ret = Status::OK;
     auto currentTrack = FindTrackById(static_cast<int32_t>(sampleInfo.trackId));
-    FALSE_RETURN_V_MSG_E(currentTrack != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
+    FALSE_RETURN_V_MSG_D(currentTrack != nullptr, Status::ERROR_NULL_POINTER, "Track is nullptr");
     auto sample = std::make_shared<Sample>();
-    FALSE_RETURN_V_MSG_E(sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate sample");
+    FALSE_RETURN_V_MSG_D(sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate sample");
     auto mpeg4Sample = std::make_shared<MPEG4Sample>();
-    FALSE_RETURN_V_MSG_E(mpeg4Sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate MPEG4Sample");
+    FALSE_RETURN_V_MSG_D(mpeg4Sample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate MPEG4Sample");
     mpeg4Sample->sample = sample;
     mpeg4Sample->trackId = sampleInfo.trackId;
     mpeg4Sample->sampleIndex = sampleInfo.sampleIndex;
     ret = SetInFlightSample(sampleInfo, expectedReadConfigEpoch);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Mark sample in-flight failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Mark sample in-flight failed");
     {
         std::unique_lock<std::mutex> sLock(syncMutex_);
         ret = ReadSampleData(sample, sampleInfo);
@@ -1208,7 +1240,7 @@ Status MPEG4DemuxerPlugin::ReadAndCacheResolvedSample(const SampleReadInfo& samp
         std::lock_guard<std::mutex> configLock(readConfigMutex_);
         ClearInFlightSampleLocked(sampleInfo, expectedReadConfigEpoch);
     }
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Add cache failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Add cache failed");
     return Status::OK;
 }
 
@@ -1248,13 +1280,13 @@ Status MPEG4DemuxerPlugin::PushEosToCache(uint32_t trackId, uint64_t expectedRea
                 return Status::ERROR_AGAIN;
             }
             auto track = FindTrackById(static_cast<int32_t>(selectedTrackId));
-            FALSE_RETURN_V_MSG_E(track != nullptr && track->cache != nullptr, Status::ERROR_UNKNOWN,
+            FALSE_RETURN_V_MSG_D(track != nullptr && track->cache != nullptr, Status::ERROR_UNKNOWN,
                 "Track cache is unavailable while pushing EOS");
             auto eosSample = std::make_shared<MPEG4Sample>();
-            FALSE_RETURN_V_MSG_E(eosSample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate eos sample");
+            FALSE_RETURN_V_MSG_D(eosSample != nullptr, Status::ERROR_NO_MEMORY, "Failed to allocate eos sample");
             eosSample->trackId = selectedTrackId;
             eosSample->sample = std::make_shared<Sample>();
-            FALSE_RETURN_V_MSG_E(eosSample->sample != nullptr, Status::ERROR_NO_MEMORY,
+            FALSE_RETURN_V_MSG_D(eosSample->sample != nullptr, Status::ERROR_NO_MEMORY,
                 "Failed to allocate eos sample data");
             eosSample->sample->pts = 0;
             eosSample->sample->dts = 0;
@@ -1262,11 +1294,13 @@ Status MPEG4DemuxerPlugin::PushEosToCache(uint32_t trackId, uint64_t expectedRea
             eosSample->sample->flag = Sample::SampleFlag::EOS;
             eosSample->sample->size = 0;
             bool inserted = false;
-            FALSE_RETURN_V_MSG_E(track->cache->PushEosIfAbsent(eosSample, inserted), Status::ERROR_UNKNOWN,
+            FALSE_RETURN_V_MSG_D(track->cache->PushEosIfAbsent(eosSample, inserted), Status::ERROR_UNKNOWN,
                 "Push EOS to track cache failed");
             if (!inserted) {
                 continue;
             }
+            MEDIA_LOG_I("EOS: trackId=" PUBLIC_LOG_U32 ", sampleIndex=" PUBLIC_LOG_U32,
+                selectedTrackId, track->currentSampleIndex);
             CheckCacheDataLimit(selectedTrackId);
             uint32_t cacheBytes = GetTrackCacheDataSize(selectedTrackId);
             cachePressure.emplace_back(selectedTrackId, cacheBytes);
@@ -1280,7 +1314,7 @@ Status MPEG4DemuxerPlugin::PushEosToCache(uint32_t trackId, uint64_t expectedRea
 
 void MPEG4DemuxerPlugin::MPEG4ReadLoop()
 {
-    MEDIA_LOG_I("Read loop start");
+    MEDIA_LOG_D("Read loop start");
     if (isAsyncReadThreadPrioritySet_.load(std::memory_order_acquire)) {
         UpdateAsyncReadThreadPriority();
     }
@@ -1310,22 +1344,19 @@ void MPEG4DemuxerPlugin::MPEG4ReadLoop()
         threadState_.store(ThreadState::NOT_STARTED, std::memory_order_release);
         seekWaitCv_.notify_all();
     }
-    MEDIA_LOG_I("Read loop end");
+    MEDIA_LOG_D("Read loop end");
 }
 
 Status MPEG4DemuxerPlugin::BoostReadThreadPriority()
 {
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
-    if (threadState_.load(std::memory_order_acquire) != ThreadState::NOT_STARTED && readThread_ != nullptr) {
-        MEDIA_LOG_W("Async read thread is running, cannot set priority now");
-        return Status::ERROR_WRONG_STATE;
-    }
-    if (isAsyncReadThreadPrioritySet_.load(std::memory_order_acquire)) {
-        MEDIA_LOG_W("Async read thread priority has been set, cannot set again");
-        return Status::ERROR_WRONG_STATE;
-    }
+    FALSE_RETURN_V_MSG_D(threadState_.load(std::memory_order_acquire) == ThreadState::NOT_STARTED ||
+        readThread_ == nullptr, Status::ERROR_WRONG_STATE,
+        "Async read thread is running, cannot set priority now");
+    FALSE_RETURN_V_MSG_D(!isAsyncReadThreadPrioritySet_.load(std::memory_order_acquire),
+        Status::ERROR_WRONG_STATE, "Async read thread priority has been set, cannot set again");
     isAsyncReadThreadPrioritySet_.store(true, std::memory_order_release);
-    MEDIA_LOG_I("Boost read thread priority to user interactive");
+    MEDIA_LOG_D("Boost read thread priority to user interactive");
     return Status::OK;
 }
 
@@ -1340,9 +1371,12 @@ void MPEG4DemuxerPlugin::UpdateAsyncReadThreadPriority()
 {
     auto ret = SetThreadQos(OHOS::QOS::QosLevel::QOS_USER_INTERACTIVE);
     if (ret != 0) {
-        MEDIA_LOG_E("Set thread qos failed, ret = " PUBLIC_LOG_D32, ret);
+        if (!qosFailureLogged_.exchange(true, std::memory_order_acq_rel)) {
+            MEDIA_LOG_W("QoS set failed: component=READ_THREAD, ret=" PUBLIC_LOG_D32, ret);
+        }
     } else {
-        MEDIA_LOG_I("Set thread qos success, level = " PUBLIC_LOG_U32, OHOS::QOS::QosLevel::QOS_USER_INTERACTIVE);
+        MEDIA_LOG_D("Set thread QoS success, level=" PUBLIC_LOG_U32,
+            OHOS::QOS::QosLevel::QOS_USER_INTERACTIVE);
     }
 }
 
@@ -1370,18 +1404,237 @@ void MPEG4DemuxerPlugin::ReleaseReadLoop()
     readLoopStatus_.store(Status::OK, std::memory_order_release);
 }
 
+void MPEG4DemuxerPlugin::ResetReadLogStates()
+{
+    std::lock_guard<std::mutex> lock(readLogState_.mutex);
+    TakeReadFailureSummaryLocked(readLogState_.sample);
+    TakeReadFailureSummaryLocked(readLogState_.sampleZeroCopy);
+    TakeReadFailureSummaryLocked(readLogState_.nextSampleSize);
+    ResetConvertFailureLogStatesLocked();
+    ResetFailureLogState(readLogState_.sample);
+    ResetFailureLogState(readLogState_.sampleZeroCopy);
+    ResetFailureLogState(readLogState_.nextSampleSize);
+    DemuxerLog::ResetRateLimit(seekLog_.rateLimit);
+    seekLog_.active = false;
+    seekLog_.lastRet = Status::OK;
+    seekLog_.lastMode = 0;
+}
+
+Status MPEG4DemuxerPlugin::LogSeekBoundaryResult(int64_t seekTime, SeekMode mode, Status ret)
+{
+    std::lock_guard<std::mutex> lock(readLogState_.mutex);
+    if (ret == Status::OK) {
+        DemuxerLog::RateLimitSummary summary;
+        if (seekLog_.active && DemuxerLog::TakeRateLimitSummary(seekLog_.rateLimit, summary)) {
+            MEDIA_LOG_I("Seek failure summary: count=" PUBLIC_LOG_U32 ", windowMs=" PUBLIC_LOG_D64
+                ", suppressed=" PUBLIC_LOG_U32 ", lastRet=" PUBLIC_LOG_D32 ", lastMode=" PUBLIC_LOG_D32,
+                summary.total, DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS, summary.suppressed,
+                static_cast<int32_t>(seekLog_.lastRet), seekLog_.lastMode);
+        }
+        seekLog_.active = false;
+        seekLog_.lastRet = Status::OK;
+        seekLog_.lastMode = 0;
+        return ret;
+    }
+    seekLog_.active = true;
+    seekLog_.lastRet = ret;
+    seekLog_.lastMode = static_cast<int32_t>(mode);
+    if (DemuxerLog::ShouldEmitRateLimited(seekLog_.rateLimit, DemuxerLog::CurrentTimeMs())) {
+        MEDIA_LOG_E("Seek failed: targetMs=" PUBLIC_LOG_D64 ", mode=" PUBLIC_LOG_D32 ", ret=" PUBLIC_LOG_D32
+            ", count=" PUBLIC_LOG_U32, seekTime, static_cast<int32_t>(mode), static_cast<int32_t>(ret),
+            seekLog_.rateLimit.total);
+    }
+    return ret;
+}
+
+detail::FailureLogState& MPEG4DemuxerPlugin::GetReadFailureLogState(const char* api)
+{
+    if (std::strcmp(api, "ReadSampleZeroCopy") == 0) {
+        return readLogState_.sampleZeroCopy;
+    }
+    if (std::strcmp(api, "GetNextSampleSize") == 0) {
+        return readLogState_.nextSampleSize;
+    }
+    return readLogState_.sample;
+}
+
+detail::FailureLogState& MPEG4DemuxerPlugin::GetConvertFailureLogStateLocked(
+    uint32_t trackId, bool async)
+{
+    auto& states = async ? readLogState_.asyncConvert : readLogState_.syncConvert;
+    return states.try_emplace(trackId).first->second;
+}
+
+void MPEG4DemuxerPlugin::ResetFailureLogState(detail::FailureLogState& state)
+{
+    DemuxerLog::ResetRateLimit(state.rateLimit);
+    state.lastFailureMs = -1;
+    state.lastTrackId = 0;
+    state.lastRet = Status::OK;
+    state.lastPts = INT64_MIN;
+    state.lastPos = -1;
+    state.summaryPending.store(false, std::memory_order_release);
+}
+
+void MPEG4DemuxerPlugin::TakeReadFailureSummaryLocked(detail::FailureLogState& state)
+{
+    if (!state.summaryPending.load(std::memory_order_acquire)) {
+        return;
+    }
+    DemuxerLog::RateLimitSummary summary;
+    if (DemuxerLog::TakeRateLimitSummary(state.rateLimit, summary)) {
+        MEDIA_LOG_I("Read failure summary: count=" PUBLIC_LOG_U32 ", windowMs=" PUBLIC_LOG_D64
+            ", suppressed=" PUBLIC_LOG_U32 ", lastTrackId=" PUBLIC_LOG_U32 ", lastRet=" PUBLIC_LOG_D32,
+            summary.total, DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS, summary.suppressed,
+            state.lastTrackId, static_cast<int32_t>(state.lastRet));
+    }
+    state.lastFailureMs = -1;
+    state.lastTrackId = 0;
+    state.lastRet = Status::OK;
+    state.summaryPending.store(false, std::memory_order_release);
+}
+
+void MPEG4DemuxerPlugin::TakeConvertFailureSummaryLocked(detail::FailureLogState& state)
+{
+    if (!state.summaryPending.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (state.rateLimit.total > 0) {
+        MEDIA_LOG_I("Convert failure summary: count=" PUBLIC_LOG_U32 ", lastTrackId=" PUBLIC_LOG_U32
+            ", lastRet=" PUBLIC_LOG_D32 ", lastPts=" PUBLIC_LOG_D64 ", lastPos=" PUBLIC_LOG_D64,
+            state.rateLimit.total, state.lastTrackId, static_cast<int32_t>(state.lastRet),
+            state.lastPts, state.lastPos);
+    }
+    ResetFailureLogState(state);
+}
+
+void MPEG4DemuxerPlugin::LogReadFailureSummary(detail::FailureLogState& state)
+{
+    if (!state.summaryPending.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(readLogState_.mutex);
+    TakeReadFailureSummaryLocked(state);
+}
+
+void MPEG4DemuxerPlugin::ResetConvertFailureLogStatesLocked()
+{
+    for (auto& entry : readLogState_.syncConvert) {
+        TakeConvertFailureSummaryLocked(entry.second);
+    }
+    for (auto& entry : readLogState_.asyncConvert) {
+        TakeConvertFailureSummaryLocked(entry.second);
+    }
+    readLogState_.syncConvert.clear();
+    readLogState_.asyncConvert.clear();
+    readLogState_.syncConvertFailurePending.store(false, std::memory_order_release);
+    readLogState_.asyncConvertFailurePending.store(false, std::memory_order_release);
+}
+
+void MPEG4DemuxerPlugin::LogConvertFailureSummary(uint32_t trackId, bool async, bool force)
+{
+    std::atomic<bool>& pending = async ? readLogState_.asyncConvertFailurePending :
+        readLogState_.syncConvertFailurePending;
+    if (!pending.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(readLogState_.mutex);
+    auto& states = async ? readLogState_.asyncConvert : readLogState_.syncConvert;
+    auto iter = states.find(trackId);
+    if (iter == states.end()) {
+        return;
+    }
+    // A successful read between intermittent failures must not restart the aggregation window.
+    if (!force && !DemuxerLog::HasRateLimitQuietPeriodElapsed(iter->second.lastFailureMs,
+        DemuxerLog::CurrentTimeMs())) {
+        return;
+    }
+    TakeConvertFailureSummaryLocked(iter->second);
+    states.erase(iter);
+    if (states.empty()) {
+        pending.store(false, std::memory_order_release);
+    }
+}
+
+Status MPEG4DemuxerPlugin::LogReadBoundaryResult(const char* api, uint32_t trackId, int64_t timeoutMs, Status ret)
+{
+    if (ret == Status::ERROR_PACKET_CONVERT_FAILED) {
+        return ret;
+    }
+    if (ret == Status::OK || ret == Status::END_OF_STREAM || ret == Status::ERROR_WRONG_STATE) {
+        detail::FailureLogState& state = GetReadFailureLogState(api);
+        if (state.summaryPending.load(std::memory_order_acquire)) {
+            LogReadFailureSummary(state);
+        }
+        if (IsReadSampleApi(api)) {
+            LogConvertFailureSummary(trackId, IsAsyncReadApi(api), ret != Status::OK);
+        }
+        return ret;
+    }
+    if (ret == Status::ERROR_AGAIN || ret == Status::ERROR_NOT_ENOUGH_DATA) {
+        detail::FailureLogState& state = GetReadFailureLogState(api);
+        if (state.summaryPending.load(std::memory_order_acquire)) {
+            LogReadFailureSummary(state);
+        }
+        return ret;
+    }
+    if (ret == Status::ERROR_WAIT_TIMEOUT && timeoutMs == 0) {
+        return ret;
+    }
+
+    detail::FailureLogState& state = GetReadFailureLogState(api);
+    std::lock_guard<std::mutex> lock(readLogState_.mutex);
+    state.lastTrackId = trackId;
+    state.lastRet = ret;
+    state.summaryPending.store(true, std::memory_order_release);
+    if (!DemuxerLog::ShouldEmitRateLimited(state.rateLimit, DemuxerLog::CurrentTimeMs())) {
+        return ret;
+    }
+    if (ret == Status::ERROR_WAIT_TIMEOUT) {
+        MEDIA_LOG_E("Read timeout: trackId=" PUBLIC_LOG_U32 ", timeoutMs=" PUBLIC_LOG_D64
+            ", ret=" PUBLIC_LOG_D32 ", count=" PUBLIC_LOG_U32 ", windowMs=" PUBLIC_LOG_D64,
+            trackId, timeoutMs, static_cast<int32_t>(ret), state.rateLimit.total,
+            DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS);
+        return ret;
+    }
+    MEDIA_LOG_E("Read failed: trackId=" PUBLIC_LOG_U32 ", timeoutMs=" PUBLIC_LOG_D64
+        ", ret=" PUBLIC_LOG_D32 ", count=" PUBLIC_LOG_U32 ", windowMs=" PUBLIC_LOG_D64,
+        trackId, timeoutMs, static_cast<int32_t>(ret), state.rateLimit.total,
+        DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS);
+    return ret;
+}
+
+void MPEG4DemuxerPlugin::RecordConvertFailure(const char* api, uint32_t trackId,
+    const std::shared_ptr<MPEG4Sample>& mpeg4Sample)
+{
+    const bool async = IsAsyncReadApi(api);
+
+    std::lock_guard<std::mutex> lock(readLogState_.mutex);
+    detail::FailureLogState& state = GetConvertFailureLogStateLocked(trackId, async);
+    const int64_t nowMs = DemuxerLog::CurrentTimeMs();
+    if (state.summaryPending.load(std::memory_order_acquire) &&
+        DemuxerLog::HasRateLimitQuietPeriodElapsed(state.lastFailureMs, nowMs)) {
+        TakeConvertFailureSummaryLocked(state);
+    }
+    state.lastFailureMs = nowMs;
+    DemuxerLog::IncrementSaturated(state.rateLimit.total);
+    state.lastTrackId = trackId;
+    state.lastRet = Status::ERROR_PACKET_CONVERT_FAILED;
+    state.lastPts = mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr ?
+        mpeg4Sample->sample->pts : INT64_MIN;
+    state.lastPos = mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr ?
+        mpeg4Sample->sample->pos : -1;
+    state.summaryPending.store(true, std::memory_order_release);
+    std::atomic<bool>& pending = async ? readLogState_.asyncConvertFailurePending :
+        readLogState_.syncConvertFailurePending;
+    pending.store(true, std::memory_order_release);
+}
+
 // restoreCacheInfo must be true only when the current sample was removed from cache statistics before conversion.
-Status MPEG4DemuxerPlugin::SkipPacketAfterPacketConvertError(
+Status MPEG4DemuxerPlugin::SkipPacketAfterPacketConvertError(const char* api,
     uint32_t trackId, const std::shared_ptr<MPEG4Sample>& mpeg4Sample, bool popSample, bool restoreCacheInfo)
 {
-    std::shared_ptr<Sample> sample =
-        (mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr) ? mpeg4Sample->sample : nullptr;
-    int64_t pts = (sample != nullptr) ? sample->pts : INT64_MIN;
-    int64_t dts = (sample != nullptr) ? sample->dts : INT64_MIN;
-    int32_t size = (sample != nullptr) ? sample->size : INT32_MIN;
-    MEDIA_LOG_W("Skip packet due to annexb convert error, trackId=" PUBLIC_LOG_U32 ", ret=" PUBLIC_LOG_D32
-        ", pts=" PUBLIC_LOG_D64 ", dts=" PUBLIC_LOG_D64 ", size=" PUBLIC_LOG_D32,
-        trackId, static_cast<int32_t>(Status::ERROR_PACKET_CONVERT_FAILED), pts, dts, size);
+    RecordConvertFailure(api, trackId, mpeg4Sample);
     if (restoreCacheInfo && mpeg4Sample != nullptr && !SetTrackCacheInfo(mpeg4Sample)) {
         MEDIA_LOG_D("Set info failed before skip packet");
     }
@@ -1410,35 +1663,53 @@ Status MPEG4DemuxerPlugin::ReadSampleZeroCopy(uint32_t trackId, std::shared_ptr<
     isPauseReadPacket_.store(false, std::memory_order_release);
     trackId_.store(trackId, std::memory_order_release);
     if (!HasTrackCache(trackId) && timeout == 0) {
-        return Status::ERROR_WAIT_TIMEOUT;
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, Status::ERROR_WAIT_TIMEOUT);
     }
 
     Status ret = EnsureReadLoopStarted();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Ensure read loop started failed");
+    if (ret != Status::OK) {
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, ret);
+    }
     ret = WaitForLoop(trackId, timeout);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Frame reading thread error, ret = " PUBLIC_LOG_D32, ret);
+    if (ret != Status::OK) {
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, ret);
+    }
 
     std::lock_guard<std::mutex> lockTrack(*trackMtx_[trackId].get());
     auto mpeg4Sample = FrontTrackCache(trackId);
-    FALSE_RETURN_V_MSG_E(mpeg4Sample != nullptr && mpeg4Sample->sample != nullptr, Status::ERROR_NULL_POINTER,
-        "Cache sample is nullptr");
+    if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr) {
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, Status::ERROR_NULL_POINTER);
+    }
 
     if ((mpeg4Sample->sample->flag & Sample::SampleFlag::EOS) != 0) {
-        ret = SetEosSample(outBuffer, true);
-        if (ret == Status::OK) {
-            PopTrackCache(trackId);
-            cacheSamples_.erase(trackId);
-        }
-        return ret;
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout,
+            HandleReadSampleEos(trackId, outBuffer, true));
     }
 
     ret = WriteSampleMemory(trackId, outBuffer, mpeg4Sample);
     if (ret == Status::OK) {
-        PopTrackCache(trackId);
-        cacheSamples_.erase(trackId);
+        ConsumeFrontCachedSample(trackId);
     }
-    return ret == Status::ERROR_PACKET_CONVERT_FAILED ?
-        SkipPacketAfterPacketConvertError(trackId, mpeg4Sample, true, true) : ret;
+    if (ret == Status::ERROR_PACKET_CONVERT_FAILED) {
+        ret = SkipPacketAfterPacketConvertError("ReadSampleZeroCopy", trackId, mpeg4Sample, true, true);
+    }
+    return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, ret);
+}
+
+void MPEG4DemuxerPlugin::ConsumeFrontCachedSample(uint32_t trackId)
+{
+    PopTrackCache(trackId);
+    cacheSamples_.erase(trackId);
+}
+
+Status MPEG4DemuxerPlugin::HandleReadSampleEos(uint32_t trackId, const std::shared_ptr<AVBuffer>& outBuffer,
+    bool replaceMemory)
+{
+    Status ret = SetEosSample(outBuffer, replaceMemory);
+    if (ret == Status::OK) {
+        ConsumeFrontCachedSample(trackId);
+    }
+    return ret;
 }
 } // namespace MPEG4
 } // namespace Plugins

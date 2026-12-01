@@ -58,6 +58,7 @@ namespace OHOS {
 namespace Media {
 namespace Plugins {
 namespace MPEG4 {
+using namespace detail;
 
 using RefTrace = MediaAVCodec::AVCodecTrace;
 
@@ -89,21 +90,14 @@ bool MPEG4DemuxerPlugin::GetReferenceParserCapability(int32_t& trackIndex, std::
 bool MPEG4DemuxerPlugin::IsRefParserSupported()
 {
     FileType fileType = FileType::UNKNOW;
-    FALSE_RETURN_V_MSG_E(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), false,
+    FALSE_RETURN_V_MSG_D(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), false,
         "fileType does not exist in mediaInfo_");
-    FALSE_RETURN_V_MSG_E(fileType == FileType::MP4 || fileType == FileType::MOV, false,
+    FALSE_RETURN_V_MSG_D(fileType == FileType::MP4 || fileType == FileType::MOV, false,
         "RefParser unsupported file type " PUBLIC_LOG_D32, fileType);
     // Capability checks stay side-effect free; heavy GOP state is prepared on first ParserRefInfo().
     int32_t trackIndex = -1;
     std::string mimeType;
     return GetReferenceParserCapability(trackIndex, mimeType);
-}
-
-Status MPEG4DemuxerPlugin::GetReferenceSampleTime(
-    uint32_t sampleIndex, int64_t& ptsUs, int64_t& dtsUs) const
-{
-    std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-    return GetReferenceSampleTimeLocked(sampleIndex, ptsUs, dtsUs);
 }
 
 Status MPEG4DemuxerPlugin::GetReferenceSampleTimeLocked(
@@ -150,24 +144,25 @@ Status MPEG4DemuxerPlugin::EnsureReferenceParserPrepared()
     syncSamplesIndex_ = track->sampleHelper->GetSyncSamplesIndexFromStssEntry();
     int64_t firstDtsUs = 0;
     refPrepareStatus_ = GetReferenceSampleTimeLocked(0, startPts_, firstDtsUs);
-    MEDIA_LOG_I("Reference parser prepared, track=" PUBLIC_LOG_D32 ", sync samples=" PUBLIC_LOG_ZU,
+    MEDIA_LOG_D("Reference parser prepared: trackId=" PUBLIC_LOG_D32 ", syncSampleCount=" PUBLIC_LOG_ZU,
         refParserTrackIdx_, syncSamplesIndex_.size());
     return refPrepareStatus_;
 }
 
 Status MPEG4DemuxerPlugin::ParserRefUpdatePos(int64_t timeStampMs, bool isForward)
 {
-    FALSE_RETURN_V_MSG_E(IsRefParserSupported(), Status::ERROR_UNSUPPORTED_FORMAT, "Unsupport ref parser");
+    FALSE_RETURN_V_MSG_D(IsRefParserSupported(), Status::ERROR_UNSUPPORTED_FORMAT,
+        "Reference parser unsupported: reason=UNSUPPORTED_FORMAT");
     int64_t clipTimeStampMs = std::max(timeStampMs, static_cast<int64_t>(0));
     int32_t curGopId = 0;
     {
         // Snapshot under the state lock; this section may also publish the pending seek, hence exclusive.
         std::unique_lock<std::shared_mutex> lock(refStateMutex_);
         if (syncSamplesIndex_.size() == 0 || referenceParser_ == nullptr) {
-            MEDIA_LOG_W("ParserRefUpdatePos failed, syncSamplesIndex_ size is " PUBLIC_LOG_ZU,
-                syncSamplesIndex_.size());
             refParserPendingSeekMsTime_ = clipTimeStampMs;
             refParserIsForward_ = isForward;
+            MEDIA_LOG_D("Reference parser not ready: pendingMs=" PUBLIC_LOG_D64 ", forward=" PUBLIC_LOG_D32,
+                refParserPendingSeekMsTime_, static_cast<int32_t>(refParserIsForward_));
             return Status::OK;
         }
         curGopId = refParserCurGopId_;
@@ -175,7 +170,7 @@ Status MPEG4DemuxerPlugin::ParserRefUpdatePos(int64_t timeStampMs, bool isForwar
 
     // GetGopIdFromSeekPos() and the getter take refStateMutex_ themselves, so they run without it.
     int32_t gopId = 0;
-    FALSE_RETURN_V_MSG_E(GetGopIdFromSeekPos(clipTimeStampMs, gopId) == Status::OK, Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(GetGopIdFromSeekPos(clipTimeStampMs, gopId) == Status::OK, Status::ERROR_UNKNOWN,
         "GetGopIdFromSeekPos failed.");
 
     GopLayerInfo gopLayerInfo;
@@ -184,7 +179,7 @@ Status MPEG4DemuxerPlugin::ParserRefUpdatePos(int64_t timeStampMs, bool isForwar
     if (ret == Status::ERROR_AGAIN && gopId != curGopId) {
         refParserPendingSeekMsTime_ = clipTimeStampMs;
         refParserState_ = false;
-        MEDIA_LOG_I("Pending time: " PUBLIC_LOG_D64, refParserPendingSeekMsTime_);
+        MEDIA_LOG_D("Reference parser pending seek: pendingMs=" PUBLIC_LOG_D64, refParserPendingSeekMsTime_);
     }
     refParserIsForward_ = isForward;
     return Status::OK;
@@ -200,40 +195,32 @@ Status MPEG4DemuxerPlugin::EnsureParserRefInfoInitialized()
     }
     FileType fileType = FileType::UNKNOW;
     // Keep the historical no-source behavior: RefParserInit() used to fail on an empty sync table first.
-    FALSE_RETURN_V_MSG_E(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_UNKNOWN,
         "fileType does not exist in mediaInfo_");
     Status prepareRet = EnsureReferenceParserPrepared();
-    FALSE_RETURN_V_MSG_E(prepareRet == Status::OK, prepareRet, "Prepare reference parser failed");
+    FALSE_RETURN_V_MSG_D(prepareRet == Status::OK, prepareRet, "Prepare reference parser failed");
     // RefParserInit() publishes isInit_ itself, only after the parser object is fully initialized.
     Status ret = RefParserInit();
     FALSE_RETURN_V_NOLOG(ret != Status::END_OF_STREAM, Status::OK);
-    FALSE_RETURN_V(ret == Status::OK, Status::ERROR_UNKNOWN);
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, Status::ERROR_UNKNOWN);
     return Status::OK;
 }
 
 Status MPEG4DemuxerPlugin::ParserRefInfo()
 {
     if (refParserTerminalError_.load(std::memory_order_acquire)) {
-        MEDIA_LOG_W("Reference parsing already stopped after invalid sample data");
+        MEDIA_LOG_D("Reference parsing already stopped after invalid sample data");
         return Status::ERROR_UNKNOWN;
     }
-    auto handleParserError = [this](Status status) {
-        if (status == Status::ERROR_INVALID_DATA) {
-            refParserTerminalError_.store(true, std::memory_order_release);
-            MEDIA_LOG_E("Stop MPEG4 reference parsing after invalid data");
-            return Status::ERROR_UNKNOWN;
-        }
-        return status;
-    };
     int32_t startGopId = 0;
     {
         std::shared_lock<std::shared_mutex> lock(refStateMutex_);
         startGopId = refParserCurGopId_;
     }
-    MEDIA_LOG_I("ParserRefInfo start, refParserCurGopId_ is " PUBLIC_LOG_D32, startGopId);
+    MEDIA_LOG_D("ParserRefInfo start, refParserCurGopId_ is " PUBLIC_LOG_D32, startGopId);
     Status initRet = EnsureParserRefInfoInitialized();
     if (initRet != Status::OK) {
-        return handleParserError(initRet);
+        return HandleParserRefError(initRet, "INIT", 0, false);
     }
     int32_t curGopId = 0;
     int64_t startTime = 0;
@@ -244,19 +231,48 @@ Status MPEG4DemuxerPlugin::ParserRefInfo()
     }
     int64_t duration = GetDuration(startTime);
     RefTrace trace("ParserRefCost_2_" + std::to_string(duration) + "_" + std::to_string(curGopId));
-    FALSE_RETURN_V_MSG_W(duration < REFERENCE_PARSER_TIMEOUT_MS, Status::ERROR_UNKNOWN, "Reference parser timeout");
-    FALSE_RETURN_V_MSG(curGopId != -1, Status::OK, "Reference parser end");  // referenceship parse done
-    FALSE_RETURN_V_MSG_E(SelectProGopId() == Status::OK, Status::ERROR_UNKNOWN, "Call selectProGopId failed");
+    FALSE_RETURN_V_MSG_D(duration < REFERENCE_PARSER_TIMEOUT_MS, Status::ERROR_UNKNOWN, "Reference parser timeout");
+    FALSE_RETURN_V_MSG_D(curGopId != -1, Status::OK, "Reference parser end");  // referenceship parse done
+    FALSE_RETURN_V_MSG_D(SelectProGopId() == Status::OK, Status::ERROR_UNKNOWN, "Call selectProGopId failed");
     // sync sample index of current gop(start from 0); resolved against the live table under the lock.
     uint32_t curSampleIndex = 0;
     {
         std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-        FALSE_RETURN_V_MSG_E(refParserCurGopId_ >= 0 &&
+        FALSE_RETURN_V_MSG_D(refParserCurGopId_ >= 0 &&
             static_cast<size_t>(refParserCurGopId_) < syncSamplesIndex_.size(), Status::ERROR_UNKNOWN,
             "Reference GOP id is out of range");
         curSampleIndex = syncSamplesIndex_[refParserCurGopId_];
     }
-    return handleParserError(ParseRefInfoGopSamples(curSampleIndex, duration));
+    return HandleParserRefError(ParseRefInfoGopSamples(curSampleIndex, duration), "SAMPLE", curSampleIndex, true);
+}
+
+Status MPEG4DemuxerPlugin::HandleParserRefError(Status status, const char* phase, uint32_t sampleIndex,
+    bool hasSampleIndex)
+{
+    if (status != Status::ERROR_INVALID_DATA) {
+        return status;
+    }
+    refParserTerminalError_.store(true, std::memory_order_release);
+    int32_t trackId = -1;
+    {
+        std::shared_lock<std::shared_mutex> lock(refStateMutex_);
+        trackId = refParserTrackIdx_;
+    }
+    if (trackId >= 0 && hasSampleIndex) {
+        MEDIA_LOG_E("Reference parsing stopped: trackId=" PUBLIC_LOG_D32
+            ", sampleIndex=" PUBLIC_LOG_U32 ", phase=" PUBLIC_LOG_S ", ret=" PUBLIC_LOG_D32,
+            trackId, sampleIndex, phase, static_cast<int32_t>(Status::ERROR_INVALID_DATA));
+    } else if (trackId >= 0) {
+        MEDIA_LOG_E("Reference parsing stopped: trackId=" PUBLIC_LOG_D32 ", phase=" PUBLIC_LOG_S
+            ", ret=" PUBLIC_LOG_D32, trackId, phase, static_cast<int32_t>(Status::ERROR_INVALID_DATA));
+    } else if (hasSampleIndex) {
+        MEDIA_LOG_E("Reference parsing stopped: sampleIndex=" PUBLIC_LOG_U32 ", phase=" PUBLIC_LOG_S
+            ", ret=" PUBLIC_LOG_D32, sampleIndex, phase, static_cast<int32_t>(Status::ERROR_INVALID_DATA));
+    } else {
+        MEDIA_LOG_E("Reference parsing stopped: phase=" PUBLIC_LOG_S ", ret=" PUBLIC_LOG_D32, phase,
+            static_cast<int32_t>(Status::ERROR_INVALID_DATA));
+    }
+    return Status::ERROR_UNKNOWN;
 }
 
 Status MPEG4DemuxerPlugin::ParseRefInfoGopSamples(uint32_t sampleIndex, int64_t duration)
@@ -270,11 +286,11 @@ Status MPEG4DemuxerPlugin::ParseRefInfoGopSamples(uint32_t sampleIndex, int64_t 
         processingSize = processingSyncSamplesIndex_.size();
         trackIndex = refParserTrackIdx_;
     }
-    MEDIA_LOG_I("curSampleIndex is " PUBLIC_LOG_U32 ", refParserCurGopId_ is " PUBLIC_LOG_D32
+    MEDIA_LOG_D("curSampleIndex is " PUBLIC_LOG_U32 ", refParserCurGopId_ is " PUBLIC_LOG_D32
         ", processingSyncSamplesIndex_ size is " PUBLIC_LOG_ZU, sampleIndex, curGopId, processingSize);
 
     std::shared_ptr<Sample> sample = std::make_shared<Sample>();
-    FALSE_RETURN_V_MSG_E(sample != nullptr, Status::ERROR_UNKNOWN, "sample is nullptr");
+    FALSE_RETURN_V_MSG_D(sample != nullptr, Status::ERROR_UNKNOWN, "sample is nullptr");
 
     // SelectTrack() takes sharedMutex_ exclusively, so it stays outside refStateMutex_.
     SelectTrack(trackIndex);
@@ -284,12 +300,12 @@ Status MPEG4DemuxerPlugin::ParseRefInfoGopSamples(uint32_t sampleIndex, int64_t 
         std::shared_lock<std::shared_mutex> lock(refStateMutex_);
         track = trackOfRefParser_;
         if (track == nullptr || track->sampleHelper == nullptr) {
-            MEDIA_LOG_E("trackOfRefParser_ or sampleHelper is nullptr");
+            MEDIA_LOG_D("trackOfRefParser_ or sampleHelper is nullptr");
             return Status::ERROR_INVALID_DATA;
         }
         sampleCount = track->sampleHelper->GetSampleCount();
     }
-    MEDIA_LOG_I("size of sampleIndexEntries_ is " PUBLIC_LOG_ZU, sampleCount);
+    MEDIA_LOG_D("Reference sample count=" PUBLIC_LOG_ZU, sampleCount);
     return ParseRefInfoGopSampleLoop(sample, sampleIndex, duration);
 }
 
@@ -308,7 +324,7 @@ Status MPEG4DemuxerPlugin::ParseRefInfoGopSampleLoop(std::shared_ptr<Sample> sam
         }
         Status rlt = ParserRefInfoLoop(sample, sampleIndex);
         if (rlt == Status::ERROR_EARLY_STOP) {  // 编码格式等不符合快速解析时，直接跳过
-            MEDIA_LOG_I("Exiting reference parsing early due to simple first GOP structure.");
+            MEDIA_LOG_D("Exiting reference parsing early due to simple first GOP structure.");
             refParserState_ = true;
             return Status::OK;
         }
@@ -319,7 +335,7 @@ Status MPEG4DemuxerPlugin::ParseRefInfoGopSampleLoop(std::shared_ptr<Sample> sam
             }
             std::string suffix = "_" + std::to_string(loopGopId) + "_" + std::to_string(sampleIndex);
             RefTrace traceInLoop("ParserRefCost_3_" + std::to_string(duration) + suffix);
-            FALSE_RETURN_V_MSG_W(duration < REFERENCE_PARSER_TIMEOUT_MS, Status::ERROR_UNKNOWN, "Infoloop timeout");
+            FALSE_RETURN_V_MSG_D(duration < REFERENCE_PARSER_TIMEOUT_MS, Status::ERROR_UNKNOWN, "Infoloop timeout");
         }
         if (rlt != Status::OK) {
             refParserState_ = true;
@@ -333,16 +349,16 @@ Status MPEG4DemuxerPlugin::ParseRefInfoGopSampleLoop(std::shared_ptr<Sample> sam
 
 Status MPEG4DemuxerPlugin::GetFrameLayerInfo(std::shared_ptr<AVBuffer> videoSample, FrameLayerInfo &frameLayerInfo)
 {
-    FALSE_RETURN_V_MSG_W(videoSample != nullptr, Status::ERROR_NULL_POINTER, "videoSample is nullptr");
-    MEDIA_LOG_I("GetFrameLayerInfo start, dts is " PUBLIC_LOG_D64, videoSample->dts_);
+    FALSE_RETURN_V_MSG_D(videoSample != nullptr, Status::ERROR_NULL_POINTER, "videoSample is nullptr");
+    MEDIA_LOG_D("GetFrameLayerInfo start, dts is " PUBLIC_LOG_D64, videoSample->dts_);
     // A single hold covers the null check, the frameId lookup and the .so call: releasing between them
     // would let Release() swap the parser so that a frameId computed by the old one is used by the new one.
     std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-    FALSE_RETURN_V_MSG_W(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
+    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
     if (isSdtpExist_) {
         uint32_t frameId = 0;
         Status ret = Dts2FrameIdLocked(videoSample->dts_, frameId);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Dts2FrameId failed");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Dts2FrameId failed");
         return referenceParser_->GetFrameLayerInfo(frameId, frameLayerInfo);
     }
     return referenceParser_->GetFrameLayerInfo(videoSample->dts_, frameLayerInfo);
@@ -350,17 +366,17 @@ Status MPEG4DemuxerPlugin::GetFrameLayerInfo(std::shared_ptr<AVBuffer> videoSamp
 
 Status MPEG4DemuxerPlugin::GetFrameLayerInfo(uint32_t frameId, FrameLayerInfo &frameLayerInfo)
 {
-    MEDIA_LOG_I("GetFrameLayerInfo start, frameId is " PUBLIC_LOG_U32, frameId);
+    MEDIA_LOG_D("GetFrameLayerInfo start, frameId is " PUBLIC_LOG_U32, frameId);
     std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-    FALSE_RETURN_V_MSG_W(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
+    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
     return referenceParser_->GetFrameLayerInfo(frameId, frameLayerInfo);
 }
 
 Status MPEG4DemuxerPlugin::GetGopLayerInfo(uint32_t gopId, GopLayerInfo &gopLayerInfo)
 {
-    MEDIA_LOG_I("GetGopLayerInfo start, gopId is " PUBLIC_LOG_U32, gopId);
+    MEDIA_LOG_D("GetGopLayerInfo start, gopId is " PUBLIC_LOG_U32, gopId);
     std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-    FALSE_RETURN_V_MSG_W(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
+    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
     return referenceParser_->GetGopLayerInfo(gopId, gopLayerInfo);
 }
 
@@ -383,13 +399,13 @@ Status MPEG4DemuxerPlugin::GetIFramePos(std::vector<uint32_t> &IFramePos)
             track = track->next;
             continue;
         }
-        FALSE_RETURN_V_MSG_E(track->sampleHelper != nullptr, Status::ERROR_INVALID_DATA,
+        FALSE_RETURN_V_MSG_D(track->sampleHelper != nullptr, Status::ERROR_INVALID_DATA,
             "Reference parser track is invalid");
         // GetIFramePos historically used the first video sync table and does not require RefParser preparation.
         IFramePos = track->sampleHelper->GetSyncSamplesIndexFromStssEntry();
         break;
     }
-    FALSE_RETURN_V_MSG_E(!IFramePos.empty(), Status::ERROR_UNKNOWN, "sync sample size is 0");
+    FALSE_RETURN_V_MSG_D(!IFramePos.empty(), Status::ERROR_UNKNOWN, "sync sample size is 0");
     return Status::OK;
 }
 
@@ -397,10 +413,10 @@ Status MPEG4DemuxerPlugin::Dts2FrameId(int64_t dts, uint32_t &frameId)
 {
     FileType fileType = FileType::UNKNOW;
     // Preserve the empty-map result returned before reference-parser preparation became lazy.
-    FALSE_RETURN_V_MSG_E(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_OUT_OF_RANGE,
+    FALSE_RETURN_V_MSG_D(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_OUT_OF_RANGE,
         "fileType does not exist in mediaInfo_");
     Status ret = EnsureReferenceParserPrepared();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Prepare reference parser failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Prepare reference parser failed");
     std::shared_lock<std::shared_mutex> lock(refStateMutex_);
     return Dts2FrameIdLocked(dts, frameId);
 }
@@ -409,7 +425,7 @@ Status MPEG4DemuxerPlugin::Dts2FrameIdLocked(int64_t dts, uint32_t &frameId) con
 {
     // ReleaseReferenceParserState() clears trackOfRefParser_ under the same lock, so the null check and
     // both dereferences below happen in one hold (previously they were separated by two bare reads).
-    FALSE_RETURN_V_MSG_E(trackOfRefParser_ != nullptr && trackOfRefParser_->sampleHelper != nullptr,
+    FALSE_RETURN_V_MSG_D(trackOfRefParser_ != nullptr && trackOfRefParser_->sampleHelper != nullptr,
         Status::ERROR_NULL_POINTER, "trackOfRefParser_ or sampleHelper is nullptr");
     uint32_t sampleCount = static_cast<uint32_t>(trackOfRefParser_->sampleHelper->GetSampleCount());
     uint32_t left = 0;
@@ -418,7 +434,7 @@ Status MPEG4DemuxerPlugin::Dts2FrameIdLocked(int64_t dts, uint32_t &frameId) con
         uint32_t middle = left + (right - left) / 2;
         int64_t ptsUs = 0;
         int64_t dtsUs = 0;
-        FALSE_RETURN_V_MSG_E(GetReferenceSampleTimeLocked(middle, ptsUs, dtsUs) == Status::OK,
+        FALSE_RETURN_V_MSG_D(GetReferenceSampleTimeLocked(middle, ptsUs, dtsUs) == Status::OK,
             Status::ERROR_INVALID_DATA, "Get sample time failed");
         if (dtsUs < dts) {
             left = middle + 1;
@@ -426,9 +442,9 @@ Status MPEG4DemuxerPlugin::Dts2FrameIdLocked(int64_t dts, uint32_t &frameId) con
             right = middle;
         }
     }
-    FALSE_RETURN_V_MSG_E(left < sampleCount, Status::ERROR_OUT_OF_RANGE, "Failed to find nearest frame");
+    FALSE_RETURN_V_MSG_D(left < sampleCount, Status::ERROR_OUT_OF_RANGE, "Failed to find nearest frame");
     frameId = left;
-    MEDIA_LOG_I("Dts2FrameId, dts is " PUBLIC_LOG_D64 ", frameId is " PUBLIC_LOG_U32, dts, frameId);
+    MEDIA_LOG_D("Dts2FrameId, dts is " PUBLIC_LOG_D64 ", frameId is " PUBLIC_LOG_U32, dts, frameId);
     return Status::OK;
 }
 
@@ -436,68 +452,31 @@ Status MPEG4DemuxerPlugin::FrameId2SeekMs(uint32_t frameId, int64_t &seekMs)
 {
     FileType fileType = FileType::UNKNOW;
     // Keep the previous no-source status from the empty sampleIndex2Pts_ lookup path.
-    FALSE_RETURN_V_MSG_E(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_UNKNOWN,
         "fileType does not exist in mediaInfo_");
     Status ret = EnsureReferenceParserPrepared();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Prepare reference parser failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Prepare reference parser failed");
     int64_t ptsUs = 0;
     int64_t dtsUs = 0;
     int64_t startPtsUs = 0;
     {
         std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-        FALSE_RETURN_V_MSG_E(GetReferenceSampleTimeLocked(frameId, ptsUs, dtsUs) == Status::OK,
+        FALSE_RETURN_V_MSG_D(GetReferenceSampleTimeLocked(frameId, ptsUs, dtsUs) == Status::OK,
             Status::ERROR_UNKNOWN, "frameId is invalid");
         startPtsUs = startPts_;
     }
-    FALSE_RETURN_V_MSG_E(!__builtin_sub_overflow(ptsUs, startPtsUs, &ptsUs),
+    FALSE_RETURN_V_MSG_D(!__builtin_sub_overflow(ptsUs, startPtsUs, &ptsUs),
         Status::ERROR_INVALID_DATA, "Relative pts overflow");
     seekMs = ptsUs / US_TO_MS;
     return Status::OK;
 }
 
-bool MPEG4DemuxerPlugin::IsMultiVideoTracks() const
-{
-    uint32_t videoTrackCount = 0;
-    for (uint32_t i = 0; i < mediaInfo_.tracks.size(); ++i) {
-        MediaType trackType = MediaType::UNKNOWN;
-        mediaInfo_.tracks[i].Get<Tag::MEDIA_TYPE>(trackType);
-        std::string mimeType = MimeType::INVALID_TYPE;
-        mediaInfo_.tracks[i].Get<Tag::MIME_TYPE>(mimeType);
-        MEDIA_LOG_I("track index is " PUBLIC_LOG_U32 ", trackType is " PUBLIC_LOG_D32 ", mimeType is " PUBLIC_LOG_S, i,
-            trackType, mimeType.c_str());
-        if (trackType == MediaType::VIDEO && StartWith(mimeType.c_str(), "video/")) {
-            videoTrackCount++;
-            if (videoTrackCount > 1) {  // multi video tracks
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-bool MPEG4DemuxerPlugin::IsSupportedCodec() const
-{
-    for (uint32_t i = 0; i < mediaInfo_.tracks.size(); ++i) {
-        MediaType trackType = MediaType::UNKNOWN;
-        mediaInfo_.tracks[i].Get<Tag::MEDIA_TYPE>(trackType);
-        if (trackType == MediaType::VIDEO) {
-            std::string mimeType = MimeType::INVALID_TYPE;
-            mediaInfo_.tracks[i].Get<Tag::MIME_TYPE>(mimeType);
-            if (mimeType == MimeType::VIDEO_AVC || mimeType == MimeType::VIDEO_HEVC) {
-                return true;
-            }
-            return false;
-        }
-    }
-    return false;
-}
-
 Status MPEG4DemuxerPlugin::GetGopIdFromSeekPos(int64_t seekMs, int32_t &gopId)
 {
-    FALSE_RETURN_V_MSG_E(seekMs >= 0, Status::ERROR_INVALID_PARAMETER, "SeekMs is less than 0");
+    FALSE_RETURN_V_MSG_D(seekMs >= 0, Status::ERROR_INVALID_PARAMETER, "SeekMs is less than 0");
     uint32_t sampleIdx = 0;
     Status ret = SeekMs2FrameId(seekMs, sampleIdx);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "GetSampleIdByDts failed, seekMs is" PUBLIC_LOG_D64, seekMs);
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "SeekMs2FrameId failed: seekMs=" PUBLIC_LOG_D64, seekMs);
 
     int32_t found = 0;
     {
@@ -505,8 +484,9 @@ Status MPEG4DemuxerPlugin::GetGopIdFromSeekPos(int64_t seekMs, int32_t &gopId)
         found = static_cast<int32_t>(std::upper_bound(syncSamplesIndex_.begin(), syncSamplesIndex_.end(),
             sampleIdx) - syncSamplesIndex_.begin());
     }
-    MEDIA_LOG_I("gopId is " PUBLIC_LOG_D32, found - 1);
     gopId = found > 0 ? found - 1 : found;
+    MEDIA_LOG_D("GetGopIdFromSeekPos: sampleIndex=" PUBLIC_LOG_U32 ", gopId=" PUBLIC_LOG_D32,
+        sampleIdx, gopId);
     return Status::OK;
 }
 
@@ -550,16 +530,16 @@ Status MPEG4DemuxerPlugin::EnsureReferencePtsOrder()
 
 Status MPEG4DemuxerPlugin::SeekMs2FrameId(int64_t seekMs, uint32_t &frameId)
 {
-    MEDIA_LOG_I("SeekMs2FrameId start, seekMs is " PUBLIC_LOG_D64, seekMs);
-    FALSE_RETURN_V_MSG_E(seekMs >= 0, Status::ERROR_INVALID_PARAMETER, "SeekMs is less than 0");
+    MEDIA_LOG_D("SeekMs2FrameId start, seekMs is " PUBLIC_LOG_D64, seekMs);
+    FALSE_RETURN_V_MSG_D(seekMs >= 0, Status::ERROR_INVALID_PARAMETER, "SeekMs is less than 0");
     FileType fileType = FileType::UNKNOW;
     // Match the old empty dts lookup result without dereferencing an empty map.
-    FALSE_RETURN_V_MSG_E(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_OUT_OF_RANGE,
+    FALSE_RETURN_V_MSG_D(mediaInfo_.general.Get<Tag::MEDIA_FILE_TYPE>(fileType), Status::ERROR_OUT_OF_RANGE,
         "fileType does not exist in mediaInfo_");
     Status ret = EnsureReferencePtsOrder();
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "Prepare pts order failed");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, ret, "Prepare pts order failed");
     int64_t relativePtsUs = 0;
-    FALSE_RETURN_V_MSG_E(!__builtin_mul_overflow(seekMs, MS_TO_US, &relativePtsUs),
+    FALSE_RETURN_V_MSG_D(!__builtin_mul_overflow(seekMs, MS_TO_US, &relativePtsUs),
         Status::ERROR_INVALID_DATA, "Overflow");
     int64_t selectedDtsUs = 0;
     {
@@ -579,9 +559,9 @@ Status MPEG4DemuxerPlugin::SeekMs2FrameId(int64_t seekMs, uint32_t &frameId)
         if (iter != refPtsOrder_.begin()) {
             --iter;
         }
-        FALSE_RETURN_V_MSG_E(iter != refPtsOrder_.end(), Status::ERROR_OUT_OF_RANGE, "No sample for pts");
+        FALSE_RETURN_V_MSG_D(iter != refPtsOrder_.end(), Status::ERROR_OUT_OF_RANGE, "No sample for pts");
         int64_t ptsUs = 0;
-        FALSE_RETURN_V_MSG_E(GetReferenceSampleTimeLocked(*iter, ptsUs, selectedDtsUs) == Status::OK,
+        FALSE_RETURN_V_MSG_D(GetReferenceSampleTimeLocked(*iter, ptsUs, selectedDtsUs) == Status::OK,
             Status::ERROR_INVALID_DATA, "Get sample time failed");
     }
     return Dts2FrameId(selectedDtsUs, frameId);
@@ -594,16 +574,16 @@ Status MPEG4DemuxerPlugin::RefParserInit()
         std::chrono::system_clock::now().time_since_epoch()).count();
     std::string suffix = std::to_string(refParserStartTime_) + "_" + std::to_string(syncSamplesIndex_.size());
     RefTrace trace("ParserRefCost_1_" + suffix);
-    FALSE_RETURN_V_MSG_E(syncSamplesIndex_.size() > 0, Status::ERROR_UNKNOWN,
-        "Init failed, syncSamplesIndex_ size is" PUBLIC_LOG_ZU, syncSamplesIndex_.size());
+    FALSE_RETURN_V_MSG_D(syncSamplesIndex_.size() > 0, Status::ERROR_UNKNOWN,
+        "Init failed, syncSamplesIndex size=" PUBLIC_LOG_ZU, syncSamplesIndex_.size());
 
     processingSyncSamplesIndex_.assign(syncSamplesIndex_.begin(), syncSamplesIndex_.end());
     CodecType codecType = mimeTypeOfVideoStream_ == MimeType::VIDEO_HEVC ? CodecType::H265 : CodecType::H264;
     referenceParser_ = ReferenceParserManager::Create(codecType, syncSamplesIndex_);
-    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
+    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "referenceParser_ is nullptr");
 
     trackOfRefParser_ = FindTrackById(refParserTrackIdx_);
-    FALSE_RETURN_V_MSG_E(trackOfRefParser_ && trackOfRefParser_->sampleHelper, Status::ERROR_INVALID_DATA,
+    FALSE_RETURN_V_MSG_D(trackOfRefParser_ && trackOfRefParser_->sampleHelper, Status::ERROR_INVALID_DATA,
         "trackOfRefParser_ or sampleHelper is nullptr");
     MPEG4SampleHelper::SdtpEntry sdtpEntry = trackOfRefParser_->sampleHelper->GetSdtpEntry();
     if (sdtpEntry.sdtpEntryCount > 0 && !sdtpEntry.sdtpData.empty()) {
@@ -635,13 +615,13 @@ Status MPEG4DemuxerPlugin::SelectProGopId()
     if (pendingSeekMs >= 0) {
         // GetGopIdFromSeekPos() takes refStateMutex_ itself; compute the gop outside and publish it below.
         int32_t gopId = 0;
-        FALSE_RETURN_V_MSG_E(GetGopIdFromSeekPos(pendingSeekMs, gopId) == Status::OK,
+        FALSE_RETURN_V_MSG_D(GetGopIdFromSeekPos(pendingSeekMs, gopId) == Status::OK,
             Status::ERROR_UNKNOWN, "GetGopIdFromSeekPos failed");
         std::unique_lock<std::shared_mutex> lock(refStateMutex_);
         refParserCurGopId_ = gopId;
     }
     std::shared_lock<std::shared_mutex> lock(refStateMutex_);
-    FALSE_RETURN_V_MSG_E(refParserCurGopId_ >= 0 &&
+    FALSE_RETURN_V_MSG_D(refParserCurGopId_ >= 0 &&
         static_cast<size_t>(refParserCurGopId_) < syncSamplesIndex_.size(), Status::ERROR_UNKNOWN,
         "Reference GOP id is out of range");
     return Status::OK;
@@ -659,11 +639,11 @@ Status MPEG4DemuxerPlugin::PrepareRefParserSample(std::shared_ptr<Sample>& sampl
         trackIndex = refParserTrackIdx_;
     }
     std::unique_lock<std::mutex> sLock(syncMutex_);
-    FALSE_RETURN_V_MSG_E(track != nullptr && track->sampleHelper != nullptr,
+    FALSE_RETURN_V_MSG_D(track != nullptr && track->sampleHelper != nullptr,
         Status::ERROR_UNKNOWN, "trackOfRefParser_ or sampleHelper is nullptr");
     size_t sampleCount = track->sampleHelper->GetSampleCount();
     if (sampleIndex > sampleCount) {
-        MEDIA_LOG_E("sample index(" PUBLIC_LOG_U32 ") out of range", sampleIndex);
+        MEDIA_LOG_D("sample index(" PUBLIC_LOG_U32 ") out of range", sampleIndex);
         return Status::ERROR_UNKNOWN;
     }
     if (sampleIndex == sampleCount) {
@@ -672,14 +652,14 @@ Status MPEG4DemuxerPlugin::PrepareRefParserSample(std::shared_ptr<Sample>& sampl
         sample->flag = Sample::SampleFlag::EOS;
     } else {
         MPEG4SampleHelper::SampleIndexView currentSample;
-        FALSE_RETURN_V_MSG_E(track->sampleHelper->GetSampleIndexView(sampleIndex, currentSample) ==
+        FALSE_RETURN_V_MSG_D(track->sampleHelper->GetSampleIndexView(sampleIndex, currentSample) ==
             Status::OK, Status::ERROR_UNKNOWN, "Get sample view failed");
         detail::SampleReadInfo sampleInfo {trackIndex, sampleIndex, currentSample, true};
         Status ret = ReadSampleData(sample, sampleInfo);
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to read sample.");
+        FALSE_RETURN_V_MSG_D(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to read sample.");
         int32_t timeScale = track->timeScale;
-        FALSE_RETURN_V_MSG_E(timeScale > 0, Status::ERROR_UNKNOWN, "timeScale is invalid");
-        FALSE_RETURN_V_MSG_E(ConvertTrackTimeToUs(currentSample.pts, timeScale, sample->pts) == Status::OK &&
+        FALSE_RETURN_V_MSG_D(timeScale > 0, Status::ERROR_UNKNOWN, "timeScale is invalid");
+        FALSE_RETURN_V_MSG_D(ConvertTrackTimeToUs(currentSample.pts, timeScale, sample->pts) == Status::OK &&
             ConvertTrackTimeToUs(currentSample.dts, timeScale, sample->dts) == Status::OK,
             Status::ERROR_UNKNOWN, "Convert sample time failed");
         sample->flag = currentSample.flag;
@@ -690,17 +670,17 @@ Status MPEG4DemuxerPlugin::PrepareRefParserSample(std::shared_ptr<Sample>& sampl
 
 Status MPEG4DemuxerPlugin::ParserRefInfoLoop(std::shared_ptr<Sample> sample, uint32_t sampleIndex)
 {
-    MEDIA_LOG_I("ParserRefInfoLoop start, sampleIndex is " PUBLIC_LOG_U32, sampleIndex);
+    MEDIA_LOG_D("ParserRefInfoLoop start, sampleIndex is " PUBLIC_LOG_U32, sampleIndex);
     Status result = PrepareRefParserSample(sample, sampleIndex);
-    FALSE_RETURN_V_MSG_E(result == Status::OK, result, "Prepare reference parser sample failed");
-    FALSE_RETURN_V_MSG_E(sample != nullptr, Status::ERROR_UNKNOWN, "sample is nullptr!");
+    FALSE_RETURN_V_MSG_D(result == Status::OK, result, "Prepare reference parser sample failed");
+    FALSE_RETURN_V_MSG_D(sample != nullptr, Status::ERROR_UNKNOWN, "sample is nullptr!");
     // ReleaseReferenceParserState() nulls referenceParser_ under this lock, so the .so call and the cursor
     // update that follows it run in one hold; UpdateParserGopIdLocked() keeps that single-layer rule.
     std::unique_lock<std::shared_mutex> lock(refStateMutex_);
-    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER,
+    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER,
         "referenceParser_ is nullptr");
     result = referenceParser_->ParserNalUnits(sample->data.get(), sample->size, sampleIndex, sample->dts);
-    FALSE_RETURN_V_MSG_E(result == Status::OK, result, "parse nal units end! ret is " PUBLIC_LOG_D32,
+    FALSE_RETURN_V_MSG_D(result == Status::OK, result, "Parse NAL units failed: ret=" PUBLIC_LOG_D32,
         static_cast<int32_t>(result));
     int32_t syncSampleNum = static_cast<int32_t>(syncSamplesIndex_.size());
     if (syncSampleNum <= 0 || refParserCurGopId_ < 0 || refParserCurGopId_ >= syncSampleNum) {
@@ -729,7 +709,7 @@ Status MPEG4DemuxerPlugin::UpdateParserGopId(int32_t syncSamplesPtsSize)
 
 Status MPEG4DemuxerPlugin::UpdateParserGopIdLocked(int32_t syncSamplesPtsSize)
 {
-    MEDIA_LOG_I("UpdateParserGopId start, syncSamplesPtsSize is " PUBLIC_LOG_D32 ", refParserCurGopId_ is "
+    MEDIA_LOG_D("UpdateParserGopId: syncSampleCount=" PUBLIC_LOG_D32 ", currentGopId="
         PUBLIC_LOG_D32, syncSamplesPtsSize, refParserCurGopId_);
     FALSE_RETURN_V_NOLOG(syncSamplesPtsSize != 0, Status::ERROR_UNKNOWN);
     // Bounds are re-read from the live table: Release() replaces syncSamplesIndex_ under this same lock.
@@ -748,7 +728,7 @@ Status MPEG4DemuxerPlugin::UpdateParserGopIdLocked(int32_t syncSamplesPtsSize)
             refParserCurGopId_ = refParserCurGopId_ == 0 ? syncSamplesPtsSize - 1 : refParserCurGopId_ - 1;
         }
         searchCnt++;
-        FALSE_RETURN_V_MSG_E(searchCnt < syncSamplesPtsSize, Status::ERROR_UNKNOWN, "Cannot find gop");
+        FALSE_RETURN_V_MSG_D(searchCnt < syncSamplesPtsSize, Status::ERROR_UNKNOWN, "Cannot find gop");
     }
     if (tmpGopId + 1 != refParserCurGopId_ || !updatePosIsForward_) {
         MEDIA_LOG_D("UpdateParserGopId, refParserCurGopId_ is " PUBLIC_LOG_D32, refParserCurGopId_);
@@ -760,38 +740,38 @@ Status MPEG4DemuxerPlugin::UpdateParserGopIdLocked(int32_t syncSamplesPtsSize)
 Status MPEG4DemuxerPlugin::GetIndexByRelativePresentationTimeUs(const uint32_t trackIndex,
     const uint64_t relativePresentationTimeUs, uint32_t &index)
 {
-    MEDIA_LOG_I("GetIndexByRelativePresentationTimeUs, trackIndex is " PUBLIC_LOG_U32 ", time is " PUBLIC_LOG_U64
-        ", index is " PUBLIC_LOG_U32, trackIndex, relativePresentationTimeUs, index);
+    MEDIA_LOG_D("GetIndexByRelativePresentationTimeUs: trackIndex=" PUBLIC_LOG_U32 ", timeUs=" PUBLIC_LOG_U64,
+        trackIndex, relativePresentationTimeUs);
     // The conversion keeps its per-call scratch state in members, so the whole scan is exclusive.
     std::unique_lock<std::shared_mutex> lock(sharedMutex_);
     uint32_t trackCount = static_cast<uint32_t>(CountTracks());
-    FALSE_RETURN_V_MSG_E(trackIndex < trackCount, Status::ERROR_INVALID_DATA, "Track is out of range");
+    FALSE_RETURN_V_MSG_D(trackIndex < trackCount, Status::ERROR_INVALID_DATA, "Track is out of range");
 
     uint32_t sampleCount = 0;
-    FALSE_RETURN_V_MSG_E(GetSampleCount(trackIndex, sampleCount) == Status::OK && sampleCount > 0 &&
+    FALSE_RETURN_V_MSG_D(GetSampleCount(trackIndex, sampleCount) == Status::OK && sampleCount > 0 &&
         sampleCount <= REFERENCE_PARSER_PTS_LIST_UPPER_LIMIT, Status::ERROR_INVALID_DATA,
         "Sample count is invalid");
-    FALSE_RETURN_V_MSG_E(relativePresentationTimeUs <= static_cast<uint64_t>(INT64_MAX),
+    FALSE_RETURN_V_MSG_D(relativePresentationTimeUs <= static_cast<uint64_t>(INT64_MAX),
         Status::ERROR_INVALID_DATA, "Relative PTS is out of range");
     
     ResetParametersOfPTSAndIndexConversion();
     // Obtain the absolute pts of the first sample
     Status ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, trackIndex,
         static_cast<int64_t>(relativePresentationTimeUs), index, sampleCount);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, Status::ERROR_UNKNOWN,
         "Failed to get the absolute pts of the first sample");
-    FALSE_RETURN_V_MSG_E(absolutePTSOfIndexZero_ != INT64_MAX, Status::ERROR_INVALID_DATA,
+    FALSE_RETURN_V_MSG_D(absolutePTSOfIndexZero_ != INT64_MAX, Status::ERROR_INVALID_DATA,
         "Absolute PTS index zero is invalid");
 
     int64_t absolutePTS = 0;
-    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(static_cast<int64_t>(relativePresentationTimeUs),
+    FALSE_RETURN_V_MSG_D(!__builtin_add_overflow(static_cast<int64_t>(relativePresentationTimeUs),
         absolutePTSOfIndexZero_, &absolutePTS), Status::ERROR_INVALID_DATA, "Absolute PTS overflow");
 
     ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::RELATIVEPTS_TO_INDEX, trackIndex,
         absolutePTS, index, sampleCount);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to get pts");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to get pts");
 
-    FALSE_RETURN_V_MSG_E(absolutePTS >= minRelativePTS_ && absolutePTS <= maxRelativePTS_, Status::ERROR_INVALID_DATA,
+    FALSE_RETURN_V_MSG_D(absolutePTS >= minRelativePTS_ && absolutePTS <= maxRelativePTS_, Status::ERROR_INVALID_DATA,
         "Pts is out of range");
     if (minRelativePTSDiffOfLeft_ == 0 || minRelativePTSDiffOfRight_ == 0 ||
         minRelativePTSDiffOfLeft_ >= minRelativePTSDiffOfRight_) {
@@ -807,35 +787,35 @@ Status MPEG4DemuxerPlugin::GetIndexByRelativePresentationTimeUs(const uint32_t t
 Status MPEG4DemuxerPlugin::GetRelativePresentationTimeUsByIndex(const uint32_t trackIndex,
     const uint32_t index, uint64_t &relativePresentationTimeUs)
 {
-    MEDIA_LOG_I("GetRelativePresentationTimeUsByIndex, trackIndex is " PUBLIC_LOG_U32 ", time is " PUBLIC_LOG_U64
-        ", index is " PUBLIC_LOG_U32, trackIndex, relativePresentationTimeUs, index);
+    MEDIA_LOG_D("GetRelativePresentationTimeUsByIndex: trackIndex=" PUBLIC_LOG_U32 ", index=" PUBLIC_LOG_U32,
+        trackIndex, index);
     // Same scratch members as GetIndexByRelativePresentationTimeUs(); exclusive for the whole scan.
     std::unique_lock<std::shared_mutex> lock(sharedMutex_);
     uint32_t trackCount = static_cast<uint32_t>(CountTracks());
-    FALSE_RETURN_V_MSG_E(trackIndex < trackCount, Status::ERROR_INVALID_DATA, "Track is out of range");
+    FALSE_RETURN_V_MSG_D(trackIndex < trackCount, Status::ERROR_INVALID_DATA, "Track is out of range");
     
-    FALSE_RETURN_V_MSG_E(index < UINT32_MAX, Status::ERROR_INVALID_DATA, "Index is out of range");
+    FALSE_RETURN_V_MSG_D(index < UINT32_MAX, Status::ERROR_INVALID_DATA, "Index is out of range");
     uint32_t sampleCount = 0;
-    FALSE_RETURN_V_MSG_E(GetSampleCount(trackIndex, sampleCount) == Status::OK && sampleCount > 0 &&
+    FALSE_RETURN_V_MSG_D(GetSampleCount(trackIndex, sampleCount) == Status::OK && sampleCount > 0 &&
         sampleCount <= REFERENCE_PARSER_PTS_LIST_UPPER_LIMIT, Status::ERROR_INVALID_DATA,
         "Sample count is invalid");
-    FALSE_RETURN_V_MSG_E(index + 1 <= sampleCount, Status::ERROR_INVALID_DATA, "Index is out of range");
+    FALSE_RETURN_V_MSG_D(index + 1 <= sampleCount, Status::ERROR_INVALID_DATA, "Index is out of range");
     
     ResetParametersOfPTSAndIndexConversion();
     // Obtain the absolute pts of the first sample
     Status ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, trackIndex,
         static_cast<int64_t>(relativePresentationTimeUs), index, sampleCount);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN,
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, Status::ERROR_UNKNOWN,
         "Failed to get the absolute pts of the first sample");
 
     ret = GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConversionMode::INDEX_TO_RELATIVEPTS, trackIndex,
         static_cast<int64_t>(relativePresentationTimeUs), index, sampleCount);
-    FALSE_RETURN_V_MSG_E(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to get pts");
+    FALSE_RETURN_V_MSG_D(ret == Status::OK, Status::ERROR_UNKNOWN, "Failed to get pts");
 
     // The heap keeps min(converted samples, index + 1): reject an unconverted or under-converted index.
-    FALSE_RETURN_V_MSG_E(index2RelativePTSHeap_.size() == static_cast<size_t>(index) + 1,
+    FALSE_RETURN_V_MSG_D(index2RelativePTSHeap_.size() == static_cast<size_t>(index) + 1,
         Status::ERROR_INVALID_DATA, "Index to relative pts conversion failed");
-    FALSE_RETURN_V_MSG_E(index2RelativePTSHeap_.top() >= absolutePTSOfIndexZero_,
+    FALSE_RETURN_V_MSG_D(index2RelativePTSHeap_.top() >= absolutePTSOfIndexZero_,
                          Status::ERROR_INVALID_DATA, "Calculation results less than 0");
     int64_t relativePts = index2RelativePTSHeap_.top() - absolutePTSOfIndexZero_;
     relativePresentationTimeUs = static_cast<uint64_t>(relativePts);
@@ -846,7 +826,7 @@ Status MPEG4DemuxerPlugin::GetRelativePresentationTimeUsByIndex(const uint32_t t
 Status MPEG4DemuxerPlugin::GetSampleCount(uint32_t trackIndex, uint32_t& sampleCount)
 {
     std::shared_ptr<MPEG4AtomParser::Track> track = FindTrackById(trackIndex);
-    FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "firstTrack_ is nullptr");
+    FALSE_RETURN_V_MSG_D(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
     return track->sampleHelper->CalculateSampleCount(sampleCount);
 }
 
@@ -865,10 +845,10 @@ Status MPEG4DemuxerPlugin::GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConv
     int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount)
 {
     std::shared_ptr<MPEG4AtomParser::Track> track = FindTrackById(trackIndex);
-    FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
+    FALSE_RETURN_V_MSG_D(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
 
     uint32_t sttsEnrtyCount = track->sampleHelper->GetSttsEntryCount();
-    FALSE_RETURN_V_MSG_E(sttsEnrtyCount != 0, Status::ERROR_INVALID_DATA, "sttsEnrtyCount is empty");
+    FALSE_RETURN_V_MSG_D(sttsEnrtyCount != 0, Status::ERROR_INVALID_DATA, "sttsEnrtyCount is empty");
     uint32_t cttsEnrtyCount = track->sampleHelper->GetCttsEntryCount();
 
     return (cttsEnrtyCount == 0) ? ConvertPTSAndIndexOnlyByStts(track, mode, absolutePTS, sampleIndex, sampleCount) :
@@ -878,11 +858,11 @@ Status MPEG4DemuxerPlugin::GetPresentationTimeUsByMpeg4BoxParser(IndexAndPTSConv
 Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
     IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount)
 {
-    MEDIA_LOG_I("absolutePTS is " PUBLIC_LOG_D64 ", sampleIndex is " PUBLIC_LOG_U32, absolutePTS, sampleIndex);
-    FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
+    MEDIA_LOG_D("absolutePTS is " PUBLIC_LOG_D64 ", sampleIndex is " PUBLIC_LOG_U32, absolutePTS, sampleIndex);
+    FALSE_RETURN_V_MSG_D(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
 
     int32_t timeScale = track->timeScale;
-    FALSE_RETURN_V_MSG_E(timeScale > 0, Status::ERROR_INVALID_DATA, "timescale is invalid");
+    FALSE_RETURN_V_MSG_D(timeScale > 0, Status::ERROR_INVALID_DATA, "timescale is invalid");
 
     uint32_t sttsEntryIndex = 0;
     uint32_t sttsEntryCount = track->sampleHelper->GetSttsEntryCount();
@@ -892,8 +872,8 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MP
 
     // Iteration budget: the loop follows the stts counts, which were validated to sum up to sampleCount.
     for (uint32_t visited = 0; sttsEntryIndex < sttsEntryCount; ++visited) {
-        FALSE_RETURN_V_MSG_E(visited < sampleCount, Status::ERROR_INVALID_DATA, "stts loop over budget");
-        FALSE_RETURN_V_MSG_E(ConvertTrackTimeToUs(dts, timeScale, pts) == Status::OK,
+        FALSE_RETURN_V_MSG_D(visited < sampleCount, Status::ERROR_INVALID_DATA, "stts loop over budget");
+        FALSE_RETURN_V_MSG_D(ConvertTrackTimeToUs(dts, timeScale, pts) == Status::OK,
             Status::ERROR_INVALID_DATA, "Convert dts to pts failed");
         ProcessConversionByMode(mode, pts, absolutePTS, sampleIndex);
 
@@ -903,7 +883,7 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MP
         sampleCountOfCurrentSttsEntry--;
         int64_t sampleDeltaOfCurrentSttsEntry =
             static_cast<int64_t>(track->sampleHelper->GetSampleDeltaOfSttsEntry(sttsEntryIndex));
-        FALSE_RETURN_V_MSG_E(INT64_MAX - dts >= sampleDeltaOfCurrentSttsEntry, Status::ERROR_INVALID_DATA,
+        FALSE_RETURN_V_MSG_D(INT64_MAX - dts >= sampleDeltaOfCurrentSttsEntry, Status::ERROR_INVALID_DATA,
             "dts overflow");
 
         dts += sampleDeltaOfCurrentSttsEntry;
@@ -919,10 +899,10 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexOnlyByStts(const std::shared_ptr<MP
 Status MPEG4DemuxerPlugin::ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr<MPEG4AtomParser::Track>& track,
     IndexAndPTSConversionMode mode, int64_t absolutePTS, uint32_t sampleIndex, uint32_t sampleCount)
 {
-    FALSE_RETURN_V_MSG_E(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
+    FALSE_RETURN_V_MSG_D(track && track->sampleHelper, Status::ERROR_INVALID_DATA, "track or sampleHelper is nullptr");
 
     int32_t timeScale = track->timeScale;
-    FALSE_RETURN_V_MSG_E(timeScale > 0, Status::ERROR_INVALID_DATA, "timescale is invalid");
+    FALSE_RETURN_V_MSG_D(timeScale > 0, Status::ERROR_INVALID_DATA, "timescale is invalid");
 
     uint32_t sttsEntryIndex = 0;
     uint32_t sttsEntryCount = track->sampleHelper->GetSttsEntryCount();
@@ -938,7 +918,7 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr
 
     // Iteration budget: the loop follows the stts counts, which were validated to sum up to sampleCount.
     for (uint32_t visited = 0; sttsEntryIndex < sttsEntryCount && cttsEntryIndex < cttsEntryCount; ++visited) {
-        FALSE_RETURN_V_MSG_E(visited < sampleCount, Status::ERROR_INVALID_DATA, "stts loop over budget");
+        FALSE_RETURN_V_MSG_D(visited < sampleCount, Status::ERROR_INVALID_DATA, "stts loop over budget");
         if (sampleCountOfCurrentCttsEntry == 0) {
             cttsEntryIndex++;
             if (cttsEntryIndex >= cttsEntryCount) {
@@ -954,7 +934,7 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr
         int64_t sampleOffsetOfCurrentCttsEntry = static_cast<int64_t>(
             track->sampleHelper->GetSampleOffsetOfCttsEntry(cttsEntryIndex)) -
             static_cast<int64_t>(minSampleOffsetOfCttsEntry);
-        FALSE_RETURN_V_MSG_E(UpdatePTSBySttsAndCtts(pts, dts, timeScale, sampleOffsetOfCurrentCttsEntry) ==
+        FALSE_RETURN_V_MSG_D(UpdatePTSBySttsAndCtts(pts, dts, timeScale, sampleOffsetOfCurrentCttsEntry) ==
             Status::OK, Status::ERROR_INVALID_DATA,  "dts overflow");
         ProcessConversionByMode(mode, pts, absolutePTS, sampleIndex);
         if (sampleCountOfCurrentSttsEntry == 0) {
@@ -963,7 +943,7 @@ Status MPEG4DemuxerPlugin::ConvertPTSAndIndexBySttsAndCtts(const std::shared_ptr
         sampleCountOfCurrentSttsEntry--;
         int64_t sampleDeltaOfCurrentSttsEntry =
             static_cast<int64_t>(track->sampleHelper->GetSampleDeltaOfSttsEntry(sttsEntryIndex));
-        FALSE_RETURN_V_MSG_E(INT64_MAX - dts >= sampleDeltaOfCurrentSttsEntry, Status::ERROR_INVALID_DATA,
+        FALSE_RETURN_V_MSG_D(INT64_MAX - dts >= sampleDeltaOfCurrentSttsEntry, Status::ERROR_INVALID_DATA,
             "dts overflow");
         dts += sampleDeltaOfCurrentSttsEntry;
         if (sampleCountOfCurrentSttsEntry == 0) {
@@ -981,9 +961,9 @@ Status MPEG4DemuxerPlugin::UpdatePTSBySttsAndCtts(int64_t& pts, int64_t dts, int
     MEDIA_LOG_D("pts is " PUBLIC_LOG_D64 ", dts is " PUBLIC_LOG_D64 ", timeScale is " PUBLIC_LOG_D32
         ", sampleOffsetOfCurrentCttsEntry is " PUBLIC_LOG_D64, pts, dts, timeScale, sampleOffsetOfCurrentCttsEntry);
     int64_t correctedPts = 0;
-    FALSE_RETURN_V_MSG_E(!__builtin_add_overflow(dts, sampleOffsetOfCurrentCttsEntry, &correctedPts),
+    FALSE_RETURN_V_MSG_D(!__builtin_add_overflow(dts, sampleOffsetOfCurrentCttsEntry, &correctedPts),
         Status::ERROR_INVALID_DATA, "pts overflow");
-    FALSE_RETURN_V_MSG_E(ConvertTrackTimeToUs(correctedPts, timeScale, pts) == Status::OK,
+    FALSE_RETURN_V_MSG_D(ConvertTrackTimeToUs(correctedPts, timeScale, pts) == Status::OK,
         Status::ERROR_INVALID_DATA, "Convert pts failed");
     return Status::OK;
 }
@@ -1002,7 +982,7 @@ void MPEG4DemuxerPlugin::ProcessConversionByMode(IndexAndPTSConversionMode mode,
             ProcessRelativePTS2Index(pts, absolutePTS);
             break;
         default:
-            MEDIA_LOG_E("mode(" PUBLIC_LOG_U32 ") is invalid", mode);
+            MEDIA_LOG_D("mode(" PUBLIC_LOG_U32 ") is invalid", mode);
             break;
     }
 }
@@ -1023,7 +1003,7 @@ void MPEG4DemuxerPlugin::ProcessRelativePTS2Index(int64_t pts, int64_t absoluteP
     maxRelativePTS_ = maxRelativePTS_ < pts ? pts : maxRelativePTS_;
     
     int64_t diff = 0;
-    FALSE_RETURN_MSG(!__builtin_sub_overflow(pts, absolutePTS, &diff), "diff overflow");
+    FALSE_RETURN_MSG_D(!__builtin_sub_overflow(pts, absolutePTS, &diff), "diff overflow");
     diff = (diff == INT64_MIN) ? INT64_MAX : diff;
     int64_t relativePTSDiff = (diff > 0) ? diff : -diff;
     if (pts < absolutePTS && relativePTSDiff < minRelativePTSDiffOfLeft_) {

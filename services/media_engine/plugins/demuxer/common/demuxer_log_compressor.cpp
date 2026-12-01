@@ -128,11 +128,41 @@ std::vector<TagType> g_supportSourceFormat = {
     Tag::MEDIA_AIGC
 };
 
+namespace DemuxerLog {
+bool ShouldEmitRateLimited(RateLimitState& state, int64_t nowMs, int64_t windowMs, uint32_t maxCount)
+{
+    IncrementSaturated(state.total);
+    if (maxCount == 0) {
+        IncrementSaturated(state.suppressed);
+        return false;
+    }
+    if (windowMs <= 0) {
+        IncrementSaturated(state.emittedInWindow);
+        return true;
+    }
+
+    const int64_t sanitizedNowMs = nowMs < 0 ? 0 : nowMs;
+    const bool restartWindow = !state.windowInitialized || sanitizedNowMs < state.windowStartMs ||
+        sanitizedNowMs - state.windowStartMs >= windowMs;
+    if (restartWindow) {
+        state.windowInitialized = true;
+        state.windowStartMs = sanitizedNowMs;
+        state.emittedInWindow = 0;
+    }
+    if (state.emittedInWindow >= maxCount) {
+        IncrementSaturated(state.suppressed);
+        return false;
+    }
+    IncrementSaturated(state.emittedInWindow);
+    return true;
+}
+} // namespace DemuxerLog
+
 std::string DemuxerLogCompressor::FormatTagSerialize(Format& format)
 {
     std::stringstream dumpStr;
     auto meta = format.GetMeta();
-    FALSE_RETURN_V_MSG_E(meta != nullptr, "", "Meta is nullptr");
+    FALSE_RETURN_V_MSG_D(meta != nullptr, "", "Meta is nullptr");
     for (auto iter = meta->begin(); iter != meta->end(); ++iter) {
         if (g_formatToIndex.find(iter->first) == g_formatToIndex.end()) {
             continue;
@@ -162,7 +192,7 @@ std::string DemuxerLogCompressor::FormatTagSerialize(Format& format)
                 break;
             }
             default:
-                MEDIA_LOG_E("Stringify failed, Key " PUBLIC_LOG_S, iter->first.c_str());
+                MEDIA_LOG_D("Stringify failed: key=" PUBLIC_LOG_S, iter->first.c_str());
         }
     }
     return dumpStr.str();
