@@ -66,6 +66,7 @@ private:
         const BufferNotifyFunc &notifyFunc);
 
     int HandleOnError(MessageParcel &data, bool needNotify);
+    int HandleOnFrameDropped(MessageParcel &data, bool needNotify);
     int HandleOnOutputFormatChanged(MessageParcel &data, bool needNotify);
     int HandleOnInputBufferAvailable(MessageParcel &data, bool needNotify);
     int HandleOnOutputBufferAvailable(MessageParcel &data, bool needNotify);

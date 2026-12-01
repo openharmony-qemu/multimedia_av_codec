@@ -86,6 +86,7 @@ public:
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;
     void OnOutputBufferUnbinded() override;
     void OnReclaim() override;
+    void OnFrameDropped(int64_t pts) override;
 
 private:
     int32_t CreateListenerObject();

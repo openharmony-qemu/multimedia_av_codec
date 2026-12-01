@@ -57,6 +57,13 @@ void CodecBaseCallback::OnMemoryChanged(uint32_t dmaSize)
     codec->OnMemoryChanged(dmaSize);
 }
 
+void CodecBaseCallback::OnFrameDropped(int64_t pts)
+{
+    std::shared_ptr<CodecServer> codec = weakCodec_.lock();
+    CHECK_AND_RETURN_LOG(codec != nullptr, "codec is nullptr!");
+    codec->OnFrameDropped(pts);
+}
+
 void CodecBaseCallback::OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer)
 {
     std::shared_ptr<CodecServer> codec = weakCodec_.lock();

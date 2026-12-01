@@ -227,6 +227,21 @@ int CodecListenerStub::HandleOnError(MessageParcel &data, bool needNotify)
     return AVCS_ERR_OK;
 }
 
+int CodecListenerStub::HandleOnFrameDropped(MessageParcel &data, bool needNotify)
+{
+    if (!needNotify) {
+        AVCODEC_LOGW_LIMIT(LOG_FREQ, "abandon message: ON_FRAME_DROPPED");
+        return AVCS_ERR_OK;
+    }
+    int64_t pts = 0;
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(data.ReadInt64(pts), AVCS_ERR_OK, "read pts from parcel failed");
+    std::shared_ptr<MediaCodecCallback> mediaCb = callback_.lock();
+    if (mediaCb != nullptr) {
+        mediaCb->OnFrameDropped(pts);
+    }
+    return AVCS_ERR_OK;
+}
+
 int CodecListenerStub::HandleOnOutputFormatChanged(MessageParcel &data, bool needNotify)
 {
     if (!needNotify) {
@@ -302,6 +317,9 @@ int CodecListenerStub::OnRemoteRequest(uint32_t code, MessageParcel &data, Messa
                 mediaCb->OnReclaim();
             }
             return AVCS_ERR_OK;
+        }
+        case static_cast<uint32_t>(CodecListenerInterfaceCode::ON_FRAME_DROPPED): {
+            return HandleOnFrameDropped(data, needNotify);
         }
         default: {
             AVCODEC_LOGE_WITH_TAG("Default case, please check codec listener stub");

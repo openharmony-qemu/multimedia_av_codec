@@ -70,6 +70,7 @@ public:
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap);
     void OnOutputBufferUnbinded();
+    void OnFrameDropped(int64_t pts);
 
 private:
     typedef enum : uint8_t {

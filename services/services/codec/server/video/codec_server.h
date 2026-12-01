@@ -104,6 +104,7 @@ public:
     void OnError(int32_t errorType, int32_t errorCode);
     void OnOutputFormatChanged(const Format &format);
     void OnMemoryChanged(uint32_t dmaSize);
+    void OnFrameDropped(int64_t pts);
     void OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer);
     int32_t CalculateLayerIdByTemporalInfo(int32_t poc);
@@ -281,6 +282,7 @@ public:
     void OnError(AVCodecErrorType errorType, int32_t errorCode) override;
     void OnOutputFormatChanged(const Format &format) override;
     void OnMemoryChanged(uint32_t dmaSize) override;
+    void OnFrameDropped(int64_t pts) override;
     void OnInputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferAvailable(uint32_t index, std::shared_ptr<AVBuffer> buffer) override;
     void OnOutputBufferBinded(std::map<uint32_t, sptr<SurfaceBuffer>> &bufferMap) override;

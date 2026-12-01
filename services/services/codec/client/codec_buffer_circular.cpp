@@ -434,6 +434,35 @@ void CodecBufferCircular::OnOutputBufferUnbinded()
 }
 
 /******************************** Async mode ********************************/
+void CodecBufferCircular::OnFrameDropped(int64_t pts)
+{
+    // Sync mode has no output callback; the checker already removes the I-frame-only key there.
+    if (IsSyncMode()) {
+        return;
+    }
+    std::shared_ptr<MediaCodecCallback> mediaCb = nullptr;
+    std::shared_ptr<AVCodecCallback> callback = nullptr;
+    {
+        std::scoped_lock lock(inMutex_, outMutex_);
+        mediaCb = mediaCb_;
+        callback = callback_;
+    }
+    if (mediaCb != nullptr) {
+        auto buffer = AVBuffer::CreateAVBuffer();
+        CHECK_AND_RETURN_LOG_WITH_TAG(buffer != nullptr, "Create frame drop buffer failed");
+        buffer->pts_ = pts;
+        buffer->flag_ = AVCODEC_BUFFER_FLAG_FRAME_DROPPED;
+        mediaCb->OnOutputBufferAvailable(FRAME_DROPPED_INDEX, buffer);
+        return;
+    }
+    if (callback != nullptr) {
+        // Api9 callback carries no image memory for a dropped frame, same as an EOS buffer.
+        AVCodecBufferInfo info{};
+        info.presentationTimeUs = pts;
+        callback->OnOutputBufferAvailable(FRAME_DROPPED_INDEX, info, AVCODEC_BUFFER_FLAG_FRAME_DROPPED, nullptr);
+    }
+}
+
 void CodecBufferCircular::AsyncOnError(AVCodecErrorType errorType, int32_t errorCode)
 {
     if (errorType == AVCODEC_ERROR_FRAMEWORK_FAILED) {

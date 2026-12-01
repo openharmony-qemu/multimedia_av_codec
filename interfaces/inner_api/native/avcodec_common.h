@@ -15,6 +15,7 @@
 #ifndef MEDIA_AVCODEC_COMMOM_H
 #define MEDIA_AVCODEC_COMMOM_H
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -84,7 +85,16 @@ enum AVCodecBufferFlag : uint32_t {
 
     /** This indicated that the buffer contains mul frame for lpp */
     AVCODEC_BUFFER_FLAG_MUL_FRAME = 1 << 7,
+    /** This indicates that the frame was dropped by the decoder and no image is carried.
+     * @since 26
+     */
+    AVCODEC_BUFFER_FLAG_FRAME_DROPPED = 1 << 8,
 };
+
+/** Reserved index for frame-drop notifications, not a real output buffer.
+ * @since 26
+ */
+inline constexpr uint32_t FRAME_DROPPED_INDEX = UINT32_MAX;
 
 struct AVCodecBufferInfo {
     /* The presentation timestamp in microseconds for the buffer */
@@ -253,6 +263,22 @@ public:
     virtual void OnMemoryChanged(uint32_t dmaSize)
     {
         (void)dmaSize;
+    }
+
+    /**
+     * Reports that the decoder dropped an input frame.
+     *
+     * This is a framework-internal channel from the decoder to the codec server and is NOT
+     * invoked on the callback registered by the application. When the decoder is configured to
+     * decode I frames only (see {@link OH_MD_KEY_VIDEO_DECODER_ONLY_I_FRAME}), the application
+     * receives the notification through {@link OnOutputBufferAvailable} with
+     * {@link FRAME_DROPPED_INDEX} and {@link AVCODEC_BUFFER_FLAG_FRAME_DROPPED}.
+     * @param pts Presentation timestamp of the dropped frame in microseconds.
+     * @since 26
+     */
+    virtual void OnFrameDropped(int64_t pts)
+    {
+        (void)pts;
     }
 };
 

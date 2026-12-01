@@ -40,7 +40,12 @@ public:
     virtual void OnOutputBufferUnbinded() = 0;
 
     virtual void OnReclaim() {}
-    
+
+    virtual void OnFrameDropped(int64_t pts)
+    {
+        (void)pts;
+    }
+
     uint64_t UpdateGeneration()
     {
         return ++generation_;

@@ -846,6 +846,20 @@ int32_t OnlyIFrameChecker(CapabilityData &capData, Format &format, CodecScenario
         AVCS_ERR_INVALID_VAL, "Param invalid, codec type not support decoder only i frame");
 
     AVCODEC_LOGI("AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME checked successful");
+
+    int32_t syncMode = 0;
+    if (format.GetIntValue(Tag::AV_CODEC_ENABLE_SYNC_MODE, syncMode) && syncMode != 0) {
+        AVCODEC_LOGW("VIDEO_DECODER_ONLY_I_FRAME is ignored in sync mode, removing the key");
+        format.RemoveKey(Tag::VIDEO_DECODER_ONLY_I_FRAME);
+        return AVCS_ERR_OK;
+    }
+    for (const auto &key : {Tag::VIDEO_ENABLE_LOW_LATENCY, Tag::VIDEO_DECODER_OUTPUT_IN_DECODING_ORDER,
+                            Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, Tag::VIDEO_DECODER_FRAME_RETENTION_RATIO}) {
+        if (format.ContainKey(key)) {
+            AVCODEC_LOGW("VIDEO_DECODER_ONLY_I_FRAME conflicts with %{public}s, removing the key", key);
+            format.RemoveKey(key);
+        }
+    }
     return AVCS_ERR_OK;
 }
 
