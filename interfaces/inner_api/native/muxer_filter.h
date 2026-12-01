@@ -76,7 +76,12 @@ public:
 private:
     void HandleTransCoderComplete();
     void ConfigureTrackMeta(const std::shared_ptr<Meta> &meta, const std::string &mimeType);
-    Status AddPendingMetaTracks();
+    // caller must hold trackMetaMutex_. needReportError 置 true 时调用方须在释放
+    // trackMetaMutex_ 后以函数返回值补报 EVENT_ERROR（锁内上报 eventReceiver_ 有重入死锁风险）
+    Status AddPendingMetaTracks(bool &needReportError);
+    // 在 trackMetaMutex_ 内登记轨道并冲刷待处理 meta 轨道；事件上报在锁外完成
+    Status RegisterTrackAndFlushPending(const std::string &mimeType, int32_t trackIndex);
+    void ReportAddTrackError(Status ret);
     // Returns true if the buffer was consumed (discarded) and caller should return early.
     bool FilterPreClipBuffers(std::shared_ptr<AVBuffer> &inputBuffer, StreamType streamType,
         sptr<AVBufferQueueProducer> inputBufferQueue);
@@ -90,6 +95,8 @@ private:
     void UpdateTrackEosState(const std::shared_ptr<AVBuffer> &inputBuffer, StreamType streamType);
     void WriteTransCoderBuffer(std::shared_ptr<AVBuffer> &inputBuffer, StreamType streamType,
         sptr<AVBufferQueueProducer> inputBufferQueue);
+    // 判断是否为音频流（含编码音频与裸音频）。裸音频可能绕过编码器直达 muxer。
+    static bool IsAudioStream(StreamType streamType);
 
     std::string name_;
 
@@ -127,6 +134,7 @@ private:
     std::condition_variable stopCondition_;
     std::mutex eosMutex_;
     std::mutex bufferPtsMutex_;
+    std::mutex trackMetaMutex_; // 保护 trackIndexMap_ 与 pendingMetaTracks_ 的跨线程读写
 
     std::atomic<bool> isStarted{false};
 

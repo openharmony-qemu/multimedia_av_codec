@@ -359,7 +359,10 @@ Status SurfaceEncoderAdapter::SetOutputBufferQueue(const sptr<AVBufferQueueProdu
     FALSE_RETURN_V_MSG(bufferQueueProducer != nullptr, Status::ERROR_INVALID_PARAMETER,
         "bufferQueueProducer is nullptr");
     MEDIA_LOG_I("SetOutputBufferQueue");
-    outputBufferQueueProducer_ = bufferQueueProducer;
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        outputBufferQueueProducer_ = bufferQueueProducer;
+    }
     return Status::OK;
 }
 
@@ -413,6 +416,12 @@ void SurfaceEncoderAdapter::SetClipStartTime(int64_t clipStartRelativeUs)
     clipStartRelativeUs_ = clipStartRelativeUs;
 }
 
+void SurfaceEncoderAdapter::SetClipEndTime(int64_t clipEndRelativeUs)
+{
+    MEDIA_LOG_I("SetClipEndTime: " PUBLIC_LOG_D64, clipEndRelativeUs);
+    clipEndRelativeUs_ = clipEndRelativeUs;
+}
+
 Status SurfaceEncoderAdapter::SetWatermarkMode()
 {
     MEDIA_LOG_I("SetWatermarkMode");
@@ -451,7 +460,11 @@ Status SurfaceEncoderAdapter::Start()
     }
     ret = codecServer_->Start();
     if (ret == 0) {
-        isStartKeyFramePts_ = true;
+        {
+            // isStartKeyFramePts_ 与编码回调线程 AddStartPts(持 checkFramesMutex_ 读) 交叉
+            std::lock_guard<std::mutex> lock(checkFramesMutex_);
+            isStartKeyFramePts_ = true;
+        }
         curState_ = ProcessStateCode::RECORDING;
         return Status::OK;
     } else {
@@ -484,30 +497,23 @@ Status SurfaceEncoderAdapter::Stop()
     if (stopTime_ < 0) {
         GetCurrentTime(stopTime_);
     }
-    isSupportBoostFrameRate_ = IsSupportBoostFrameRate();
-    isStopKeyFramePts_ = true;
-    MEDIA_LOG_I("Stop time: " PUBLIC_LOG_D64 " recordVideoFrameCount_: " PUBLIC_LOG_D64,
-        stopTime_, recordVideoFrameCount_);
+    bool supportBoostFrameRate = IsSupportBoostFrameRate();
+    // isSupportBoostFrameRate_/isStopKeyFramePts_/stopTime_/recordVideoFrameCount_ 与编码回调线程
+    // (OnInputParameterWithAttrAvailable 持 checkFramesMutex_ 读) 并发交叉，须同锁保护
+    {
+        std::lock_guard<std::mutex> lock(checkFramesMutex_);
+        isSupportBoostFrameRate_ = supportBoostFrameRate;
+        isStopKeyFramePts_ = true;
+        MEDIA_LOG_I("Stop time: " PUBLIC_LOG_D64 " recordVideoFrameCount_: " PUBLIC_LOG_D64,
+            stopTime_, recordVideoFrameCount_);
+    }
     // operate stop when it is paused state.
     if (curState_ == ProcessStateCode::PAUSED && !isTransCoderMode) {
-        stopTime_ = pauseTime_;
-        // current frame is not the last frame before the pause time, wait for stop
-        int32_t frameRate = videoFrameRate_.load();
-        if (frameRate > 0 && enableStabilization_ &&
-            currentKeyFramePts_ <= pauseTime_ - (SEC_TO_NS / frameRate)) {
-            MEDIA_LOG_D("paused state -> stop, wait for stop.");
-            HandleWaitforStop();
-        }
-        // else stop directly
-        AddStopPts();
+        StopInPausedState();
     }
     // operate stop when it is recording state.
     if (curState_ == ProcessStateCode::RECORDING && !isTransCoderMode) {
-        if (enableStabilization_) {
-            MEDIA_LOG_D("recording state -> stop, wait for stop.");
-            HandleWaitforStop();
-        }
-        AddStopPts();
+        StopInRecordingState();
     }
 
     StopReleaseBufferTask();
@@ -524,6 +530,48 @@ Status SurfaceEncoderAdapter::Stop()
         curState_ = ProcessStateCode::ERROR;
         return Status::ERROR_VID_ENC_STOP_FAILED;
     }
+}
+
+void SurfaceEncoderAdapter::StopInPausedState()
+{
+    // current frame is not the last frame before the pause time, wait for stop
+    int32_t frameRate = videoFrameRate_.load();
+    bool needWaitForStop = false;
+    {
+        std::lock_guard<std::mutex> lock(checkFramesMutex_);
+        stopTime_ = pauseTime_;
+        needWaitForStop = frameRate > 0 && enableStabilization_ &&
+            currentKeyFramePts_ <= pauseTime_ - (SEC_TO_NS / frameRate);
+    }
+    if (needWaitForStop) {
+        MEDIA_LOG_D("paused state -> stop, wait for stop.");
+        HandleWaitforStop();
+    }
+    // else stop directly
+    std::string stopPts;
+    {
+        std::lock_guard<std::mutex> lock(checkFramesMutex_);
+        stopPts = AddStopPts();
+    }
+    // 回调必须在 checkFramesMutex_ 外执行：OnReportKeyFramePts 会取 mediaCodecMutex_，
+    // 而 filter 生命周期方法持 mediaCodecMutex_ 调 adapter(Start/Pause/Resume/Reset)，
+    // 锁内回调会形成 ABBA 锁序反转死锁。
+    ReportStopPts(stopPts);
+}
+
+void SurfaceEncoderAdapter::StopInRecordingState()
+{
+    if (enableStabilization_) {
+        MEDIA_LOG_D("recording state -> stop, wait for stop.");
+        HandleWaitforStop();
+    }
+    std::string stopPts;
+    {
+        std::lock_guard<std::mutex> lock(checkFramesMutex_);
+        stopPts = AddStopPts();
+    }
+    // 同上：回调移到 checkFramesMutex_ 锁外，避免与 mediaCodecMutex_ 形成 ABBA。
+    ReportStopPts(stopPts);
 }
 
 Status SurfaceEncoderAdapter::Pause()
@@ -644,6 +692,11 @@ Status SurfaceEncoderAdapter::NotifyEos(int64_t pts)
         SetFaultEvent("SurfaceEncoderAdapter::NotifyEos, CodecServer is null");
         return Status::ERROR_UNKNOWN;
     }
+    // 裁剪结束逻辑已发送 EOS，抑制重复的上游 EOS，避免向编码器发送第二次 EOS
+    if (clipEndEosSent_.load()) {
+        MEDIA_LOG_I("Clip-end EOS already sent, skip upstream NotifyEos");
+        return Status::OK;
+    }
     int32_t ret = 0;
     MEDIA_LOG_I("lastBuffer PTS: " PUBLIC_LOG_D64 " current PTS: " PUBLIC_LOG_D64, pts, currentPts_.load());
     eosPts_ = pts;
@@ -684,13 +737,19 @@ void SurfaceEncoderAdapter::TransCoderOnOutputBufferAvailable(uint32_t index, st
 {
     FALSE_RETURN_MSG(buffer != nullptr, "buffer is nullptr");
     FALSE_RETURN_MSG(buffer->memory_ != nullptr, "buffer->memory_ is nullptr");
+    sptr<AVBufferQueueProducer> producer;
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        producer = outputBufferQueueProducer_;
+    }
+    FALSE_RETURN_MSG(producer != nullptr, "outputBufferQueueProducer_ is nullptr");
     int32_t size = buffer->memory_->GetSize();
     std::shared_ptr<AVBuffer> emptyOutputBuffer;
     AVBufferConfig avBufferConfig;
     avBufferConfig.size = size;
     avBufferConfig.memoryType = MemoryType::SHARED_MEMORY;
     avBufferConfig.memoryFlag = MemoryFlag::MEMORY_READ_WRITE;
-    Status status = outputBufferQueueProducer_->RequestBuffer(emptyOutputBuffer, avBufferConfig, TIME_OUT_MS);
+    Status status = producer->RequestBuffer(emptyOutputBuffer, avBufferConfig, TIME_OUT_MS);
     if (status != Status::OK) {
         MEDIA_LOG_I("RequestBuffer failed.");
         return;
@@ -711,7 +770,7 @@ void SurfaceEncoderAdapter::TransCoderOnOutputBufferAvailable(uint32_t index, st
     bufferMem->SetSize(size);
     emptyOutputBuffer->pts_ = buffer->pts_;
     emptyOutputBuffer->flag_ = buffer->flag_;
-    outputBufferQueueProducer_->PushBuffer(emptyOutputBuffer, true);
+    producer->PushBuffer(emptyOutputBuffer, true);
     {
         std::lock_guard<std::mutex> lock(releaseBufferMutex_);
         indexs_.push_back(index);
@@ -732,13 +791,20 @@ void SurfaceEncoderAdapter::OnOutputBufferAvailable(uint32_t index, std::shared_
         return;
     }
     FALSE_RETURN_MSG(buffer->memory_ != nullptr, "buffer->memory_ is nullptr, OnOutputBufferAvailable failed");
+    sptr<AVBufferQueueProducer> producer;
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        producer = outputBufferQueueProducer_;
+    }
+    FALSE_RETURN_MSG(producer != nullptr,
+        "outputBufferQueueProducer_ is nullptr, OnOutputBufferAvailable fail");
     int32_t size = buffer->memory_->GetSize();
     std::shared_ptr<AVBuffer> outputBuffer;
     AVBufferConfig avBufferConfig;
     avBufferConfig.size = size;
     avBufferConfig.memoryType = MemoryType::SHARED_MEMORY;
     avBufferConfig.memoryFlag = MemoryFlag::MEMORY_READ_WRITE;
-    Status status = outputBufferQueueProducer_->RequestBuffer(outputBuffer, avBufferConfig, TIME_OUT_MS);
+    Status status = producer->RequestBuffer(outputBuffer, avBufferConfig, TIME_OUT_MS);
     FALSE_RETURN_MSG(status == Status::OK, "RequestBuffer failed.");
     FALSE_RETURN_MSG(outputBuffer != nullptr, "outputBuffer is nullptr.");
     std::shared_ptr<AVMemory> &bufferMem = outputBuffer->memory_;
@@ -749,7 +815,7 @@ void SurfaceEncoderAdapter::OnOutputBufferAvailable(uint32_t index, std::shared_
     }
     outputBuffer->pts_ = buffer->pts_ / NS_PER_US;
     outputBuffer->flag_ = buffer->flag_;
-    outputBufferQueueProducer_->PushBuffer(outputBuffer, true);
+    producer->PushBuffer(outputBuffer, true);
     {
         std::lock_guard<std::mutex> lock(releaseBufferMutex_);
         indexs_.push_back(index);
@@ -906,10 +972,13 @@ void SurfaceEncoderAdapter::OnInputParameterWithAttrAvailable(uint32_t index, st
 void SurfaceEncoderAdapter::HandlePtsMapping(int64_t currentPts, bool isDroppedFrames,
     std::shared_ptr<Format> &parameter)
 {
-    std::lock_guard<std::mutex> mappingLock(mappingPtsMutex_);
-    int64_t adjustPts = currentPts - totalPauseTimeQueue_[0] + checkFramesPauseTime_;
+    // caller must hold checkFramesMutex_: 本函数由 OnInputParameterWithAttrAvailable 在
+    // checkFramesMutex_ 临界区内调用，totalPauseTimeQueue_ 与 CheckFrames/Resume 共用该锁保护，
+    // 此处不可再加锁（同线程二次加锁会死锁）
+    int64_t totalPauseTimeFront = totalPauseTimeQueue_.empty() ? 0 : totalPauseTimeQueue_[0];
+    int64_t adjustPts = currentPts - totalPauseTimeFront + checkFramesPauseTime_;
     MEDIA_LOG_D("HandlePtsMapping adjustPts: " PUBLIC_LOG_D64
-        " totalPauseTimeQueue_[0]:" PUBLIC_LOG_D64, adjustPts, totalPauseTimeQueue_[0]);
+        " totalPauseTimeQueue_[0]:" PUBLIC_LOG_D64, adjustPts, totalPauseTimeFront);
     if (!isDroppedFrames) {
         if (startBufferTime_ == -1) {
             startBufferTime_ = currentPts;
@@ -927,7 +996,7 @@ void SurfaceEncoderAdapter::HandlePtsMapping(int64_t currentPts, bool isDroppedF
         if (mappingTime < 0) {
             MEDIA_LOG_W("mappingTime is invalid, mappingTime: " PUBLIC_LOG_D64 " currentPts: " PUBLIC_LOG_D64
                 " totalPauseTimeQueue_[0]: " PUBLIC_LOG_D64 " checkFramesPauseTime_: " PUBLIC_LOG_D64,
-                mappingTime, currentPts, totalPauseTimeQueue_[0], checkFramesPauseTime_);
+                mappingTime, currentPts, totalPauseTimeFront, checkFramesPauseTime_);
         }
         preKeyFramePts_ = currentKeyFramePts_;
         currentKeyFramePts_ = currentPts;
@@ -943,18 +1012,54 @@ void SurfaceEncoderAdapter::HandleTranscoderMode(uint32_t index, std::shared_ptr
 {
     MEDIA_LOG_D("isTransCoderMode");
     FALSE_RETURN_MSG(parameter != nullptr, "HandleTranscoderMode parameter is nullptr");
+    FALSE_RETURN_MSG(codecServer_ != nullptr, "codecServer_ is nullptr in HandleTranscoderMode");
+
+    // 裁剪结束 EOS 已发送：丢弃后续所有输入帧，编码器排空重排序输出后向下游发送 EOS
+    if (clipEndEosSent_.load()) {
+        parameter->PutIntValue(Tag::VIDEO_ENCODER_PER_FRAME_DISCARD, 1);
+        codecServer_->QueueInputParameter(index);
+        return;
+    }
+
     bool shouldDiscard = false;
-    // Non-clip mode (clipStartRelativeUs_ <= 0) or no attribute: keep shouldDiscard=false, no IDR request.
-    if (clipStartRelativeUs_ > 0 && attribute != nullptr) {
-        int64_t currentPts = 0;
+    int64_t currentPts = 0;
+    if (attribute != nullptr) {
         attribute->GetLongValue(Tag::MEDIA_TIME_STAMP, currentPts);
-        // clipStartRelativeUs_ is the clip start time in us, relative to transcoderStartPts_
-        // currentPts (after TranscoderUpdateOutputBufferPts) is also relative to transcoderStartPts_
+    }
+    // 非裁剪模式（clipStartRelativeUs_ <= 0）或无 attribute：保持 shouldDiscard=false，不请求 IDR
+    if (clipStartRelativeUs_ > 0 && attribute != nullptr) {
+        // clipStartRelativeUs_ 为相对 transcoderStartPts_ 的裁剪起始时间（us）
+        // currentPts（经 TranscoderUpdateOutputBufferPts 处理后）同样相对 transcoderStartPts_
         shouldDiscard = DecideFrameDiscardAndRequestIdr(currentPts, parameter);
     }
+
+    // 裁剪结束：帧 PTS 超过裁剪结束点时通知编码器 EOS
+    if (HandleClipEndAtEncoderInput(shouldDiscard, currentPts, index, parameter)) {
+        return;
+    }
+
     parameter->PutIntValue(Tag::VIDEO_ENCODER_PER_FRAME_DISCARD, shouldDiscard);
-    FALSE_RETURN_MSG(codecServer_ != nullptr, "codecServer_ is nullptr in HandleTranscoderMode");
     codecServer_->QueueInputParameter(index);
+}
+
+bool SurfaceEncoderAdapter::HandleClipEndAtEncoderInput(bool shouldDiscard, int64_t currentPts, uint32_t index,
+    const std::shared_ptr<Format> &parameter)
+{
+    if (clipEndRelativeUs_ <= 0 || shouldDiscard || currentPts <= clipEndRelativeUs_) {
+        return false;
+    }
+    MEDIA_LOG_I("Clip end time reached at encoder input, pts: " PUBLIC_LOG_D64
+        " clipEndTime: " PUBLIC_LOG_D64 ", sending EOS to encoder", currentPts, clipEndRelativeUs_);
+    parameter->PutIntValue(Tag::VIDEO_ENCODER_PER_FRAME_DISCARD, 1);
+    codecServer_->QueueInputParameter(index);
+    bool expected = false;
+    if (clipEndEosSent_.compare_exchange_strong(expected, true)) {
+        int32_t ret = codecServer_->NotifyEos();
+        if (ret != 0) {
+            MEDIA_LOG_E("HandleClipEndAtEncoderInput codecServer_->NotifyEos() failed, ret: " PUBLIC_LOG_D32, ret);
+        }
+    }
+    return true;
 }
 
 bool SurfaceEncoderAdapter::DecideFrameDiscardAndRequestIdr(int64_t currentPts,
@@ -1040,10 +1145,13 @@ void SurfaceEncoderAdapter::AddStartPts(int64_t currentPts)
     }
 }
 
-void SurfaceEncoderAdapter::AddStopPts()
+std::string SurfaceEncoderAdapter::AddStopPts()
 {
     // stop time
+    // caller must hold checkFramesMutex_: 本函数只做状态读写与 pts 拼接，不回调外部，
+    // 回调由调用方在锁外通过 ReportStopPts 触发，避免 ABBA 锁序反转。
     MEDIA_LOG_D("AddStopPts enter");
+    std::string stopPts;
     if (isStopKeyFramePts_) {
         if (currentKeyFramePts_ > stopTime_) {
             keyFramePts_ += std::to_string(preKeyFramePts_ / NS_PER_US);
@@ -1053,11 +1161,18 @@ void SurfaceEncoderAdapter::AddStopPts()
             MEDIA_LOG_I("AddStopPts currentKeyFramePts_ %{public}s end", keyFramePts_.c_str());
         }
         isStopKeyFramePts_ = false;
-        if (encoderAdapterKeyFramePtsCallback_) {
-            encoderAdapterKeyFramePtsCallback_->OnReportKeyFramePts(keyFramePts_);
-        }
+        stopPts = keyFramePts_;
         keyFramePts_.clear();
     }
+    return stopPts;
+}
+
+void SurfaceEncoderAdapter::ReportStopPts(const std::string &stopPts)
+{
+    if (stopPts.empty() || encoderAdapterKeyFramePtsCallback_ == nullptr) {
+        return;
+    }
+    encoderAdapterKeyFramePtsCallback_->OnReportKeyFramePts(stopPts);
 }
 
 bool SurfaceEncoderAdapter::AddPauseResumePts(int64_t currentPts)
@@ -1205,25 +1320,35 @@ Status SurfaceEncoderAdapter::GetMaxFrameRate(int32_t &maxFrameRate)
 void SurfaceEncoderAdapter::Clear()
 {
     MEDIA_LOG_I("SurfaceEncoderAdapter::Clear enter");
-    startBufferTime_ = -1;
-    lastWriteMappingTime_ = INT64_MIN;
-    stopTime_ = -1;
-    pauseTime_ = -1;
-    resumeTime_ = -1;
-    totalPauseTime_ = 0;
-    isStartKeyFramePts_ = false;
-    pauseResumeQueue_.clear();
-    pauseResumePts_.clear();
-    totalPauseTimeQueue_ = {0};
-    checkFramesPauseTime_ = 0;
+    // CheckFrames/Resume/OnInputParameterWithAttrAvailable 回调线程在 checkFramesMutex_ 域内读写
+    // 以下字段，Start/Reset 清理须与该锁互斥，避免数据撕裂/半更新状态
+    {
+        std::lock_guard<std::mutex> lock(checkFramesMutex_);
+        startBufferTime_ = -1;
+        lastWriteMappingTime_ = INT64_MIN;
+        stopTime_ = -1;
+        totalPauseTime_ = 0;
+        pauseTime_ = -1;
+        resumeTime_ = -1;
+        pauseResumeQueue_.clear();
+        pauseResumePts_.clear();
+        totalPauseTimeQueue_ = {0};
+        checkFramesPauseTime_ = 0;
+        currentKeyFramePts_ = -1;
+        preKeyFramePts_ = -1;
+        isStartKeyFramePts_ = false;
+        isStopKeyFramePts_ = false;
+        keyFramePts_.clear();
+        recordVideoFrameCount_ = 0;
+        // CheckAndAdjustFrameRate 在编码回调线程持 checkFramesMutex_ 读写以下 3 个字段
+        stoppedVideoFrameCount_ = 0;
+        hasBoostVideoFrameRate_ = false;
+        isSupportBoostFrameRate_ = false;
+    }
+    // currentPts_/firstNonDiscardFrameProcessed_/clipEndEosSent_ 为 atomic，无需该锁
     currentPts_ = -1;
-    currentKeyFramePts_ = -1;
-    preKeyFramePts_ = -1;
-    recordVideoFrameCount_ = 0;
-    stoppedVideoFrameCount_ = 0;
-    hasBoostVideoFrameRate_ = false;
-    isSupportBoostFrameRate_ = false;
     firstNonDiscardFrameProcessed_ = false;
+    clipEndEosSent_ = false;
 }
 
 bool SurfaceEncoderAdapter::GetIsTransCoderMode()

@@ -225,6 +225,7 @@ Status AudioCaptureModule::GetParameter(std::shared_ptr<Meta> &meta)
 
 Status AudioCaptureModule::SetParameter(const std::shared_ptr<Meta> &meta)
 {
+    FALSE_RETURN_V_MSG_E(meta != nullptr, Status::ERROR_NULL_POINTER, "meta is null");
     FALSE_LOG_MSG(meta->Get<Tag::APP_TOKEN_ID>(appTokenId_), "Unknown APP_TOKEN_ID");
     FALSE_LOG_MSG(meta->Get<Tag::APP_UID>(appUid_), "Unknown APP_UID");
     FALSE_LOG_MSG(meta->Get<Tag::APP_PID>(appPid_), "Unknown APP_PID");
@@ -458,12 +459,9 @@ Status AudioCaptureModule::GetCurrentCapturerChangeInfo(AudioStandard::AudioCapt
 
 int32_t AudioCaptureModule::GetMaxAmplitude()
 {
-    if (!isTrackMaxAmplitude) {
-        isTrackMaxAmplitude = true;
-    }
-    int16_t value = maxAmplitude_;
-    maxAmplitude_ = 0;
-    return value;
+    isTrackMaxAmplitude.store(true);
+    // exchange原子取走当前峰值并清零，消除读+清零两步间的更新丢失
+    return maxAmplitude_.exchange(0);
 }
 
 void AudioCaptureModule::SetAudioSource(AudioStandard::SourceType source)
@@ -474,12 +472,15 @@ void AudioCaptureModule::SetAudioSource(AudioStandard::SourceType source)
 void AudioCaptureModule::TrackMaxAmplitude(int16_t *data, int32_t size)
 {
     for (int32_t i = 0; i < size; i++) {
-        int16_t value = *data++;
-        if (value < 0) {
-            value = -value;
-        }
-        if (maxAmplitude_ < value) {
-            maxAmplitude_ = value;
+        // 用int32_t承接取负：-32768的int16取负溢出(UB)，int32下得到正确的32768
+        int32_t sample = *data++;
+        int32_t value = sample < 0 ? -sample : sample;
+        // CAS循环保证峰值只增不减，与GetMaxAmplitude的exchange并发时不丢失更大值
+        int32_t current = maxAmplitude_.load();
+        while (current < value) {
+            if (maxAmplitude_.compare_exchange_weak(current, value)) {
+                break;
+            }
         }
     }
 }

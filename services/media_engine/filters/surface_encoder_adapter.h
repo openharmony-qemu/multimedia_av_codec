@@ -90,6 +90,7 @@ public:
     Status SetInputSurface(sptr<Surface> surface);
     Status SetTransCoderMode();
     void SetClipStartTime(int64_t clipStartRelativeUs);
+    void SetClipEndTime(int64_t clipEndRelativeUs);
     Status SetWatermarkMode();
     Status SetStabilizationMode(bool enableStabilization);
     sptr<Surface> GetInputSurface();
@@ -129,7 +130,10 @@ private:
     void HandlePtsMapping(int64_t currentPts, bool isDroppedFrames, std::shared_ptr<Format> &parameter);
     void GetCurrentTime(int64_t &currentTime);
     void AddStartPts(int64_t currentPts);
-    void AddStopPts();
+    std::string AddStopPts();
+    void ReportStopPts(const std::string &stopPts);
+    void StopInPausedState();
+    void StopInRecordingState();
     bool AddPauseResumePts(int64_t currentPts);
     void HandleWaitforStop();
     Status BoostVideoFrameRate();
@@ -139,11 +143,18 @@ private:
     void HandleTranscoderMode(uint32_t index, std::shared_ptr<Format> &attribute,
         std::shared_ptr<Format> &parameter);
     bool DecideFrameDiscardAndRequestIdr(int64_t currentPts, std::shared_ptr<Format> &parameter);
+    // 转码裁剪结束时刻：当帧 PTS 超过裁剪结束点时通知编码器 EOS，
+    // 使其按显示顺序排空重排序缓冲（B 帧）后再向 muxer 输出 EOS。
+    // 必须在编码器输入侧处理而非 muxer 侧，因为含 B 帧时编码器输出到达 muxer 的顺序与显示 PTS 不一致。
+    // 返回 true 表示已处理（调用方应直接 return）。
+    bool HandleClipEndAtEncoderInput(bool shouldDiscard, int64_t currentPts, uint32_t index,
+        const std::shared_ptr<Format> &parameter);
     Status CheckTransCoderResolution();
     void Clear();
 
     std::shared_ptr<MediaAVCodec::AVCodecVideoEncoder> codecServer_;
     sptr<AVBufferQueueProducer> outputBufferQueueProducer_;
+    std::mutex producerMutex_; // 保护 outputBufferQueueProducer_ 的跨线程读写
 
     std::shared_ptr<Task> releaseBufferTask_{nullptr};
     std::mutex releaseBufferMutex_;
@@ -155,9 +166,10 @@ private:
     std::atomic<bool> isThreadExit_ = true;
     bool isTransCoderMode = false;
     int64_t clipStartRelativeUs_ = -1;
+    int64_t clipEndRelativeUs_ = -1;
     std::atomic<bool> firstNonDiscardFrameProcessed_ = false;
+    std::atomic<bool> clipEndEosSent_ = false;
 
-    std::mutex mappingPtsMutex_;
     std::mutex checkFramesMutex_;
     std::mutex stopMutex_;
     std::condition_variable stopCondition_;

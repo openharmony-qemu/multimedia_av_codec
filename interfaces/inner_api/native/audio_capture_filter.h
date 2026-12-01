@@ -15,6 +15,7 @@
 #ifndef FILTERS_AUDIO_CAPTURE_FILTER_H
 #define FILTERS_AUDIO_CAPTURE_FILTER_H
 
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include "filter/filter.h"
@@ -76,6 +77,7 @@ private:
     void CalculateAVTime();
     void FillLostFrame(int32_t lostCount);
     void RecordCachedData(int32_t recordFrameNum);
+    void HandlePauseWithVideo();
     void RecordAudioFrame();
     int32_t FillLostFrameNum();
     void RecordOneAudioFrame(uint64_t bufferSize);
@@ -94,13 +96,14 @@ private:
     uint64_t instanceId_{0};
     int32_t appUid_ {0};
     int32_t appPid_ {0};
-    bool withVideo_ {true};
-    bool hasCalculateAVTime_ {false};
-    int64_t startTime_ {0};
-    int64_t pauseTime_ {0};
-    int64_t stopTime_ {0};
-    int64_t currentTime_ {0};
-    int64_t recordAudioFrameCount_{0};
+    // 控制线程(DoStart/DoPause/DoResume/DoStop/SendEos)与ReadLoop任务线程并发访问，须为atomic
+    std::atomic<bool> withVideo_ {true};
+    std::atomic<bool> hasCalculateAVTime_ {false};
+    std::atomic<int64_t> startTime_ {0};
+    std::atomic<int64_t> pauseTime_ {0};
+    std::atomic<int64_t> stopTime_ {0};
+    std::atomic<int64_t> currentTime_ {0};
+    std::atomic<int64_t> recordAudioFrameCount_{0};
     std::atomic<int64_t> firstAudioFramePts_{-1};
     std::atomic<int64_t> firstVideoFramePts_{-1};
     std::deque<std::shared_ptr<uint8_t>> cachedAudioDataDeque_;

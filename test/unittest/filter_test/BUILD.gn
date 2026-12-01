@@ -92,6 +92,8 @@ ohos_unittest("filter_unit_test") {
       "$av_codec_root_dir/services/media_engine/filters/video_decoder_adapter.cpp",
       "$av_codec_root_dir/services/media_engine/filters/video_resize_filter.cpp",
       "$av_codec_root_dir/services/media_engine/modules/sink/subtitle_sink.cpp",
+      "$av_codec_root_dir/services/media_engine/filters/surface_encoder_filter.cpp",
+      "$av_codec_root_dir/services/media_engine/filters/metadata_filter.cpp",
       "./audio_capture_filter_unit_test.cpp",
       "./audio_data_source_filter_unit_test.cpp",
       "./audio_decoder_adapter_unit_test.cpp",
@@ -110,6 +112,8 @@ ohos_unittest("filter_unit_test") {
       "./video_resize_filter_unit_test.cpp",
       "./surface_decoder_adapter_mock_unit_test.cpp",
       "./decoder_surface_filter_unit_test.cpp",
+      "./surface_encoder_filter_unit_test.cpp",
+      "./metadata_filter_unit_test.cpp",
     ]
   }
 

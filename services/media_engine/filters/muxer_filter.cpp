@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 #include "muxer_filter.h"
 #include <algorithm>
 #include <cstdint>
@@ -162,9 +163,21 @@ Status MuxerFilter::DoStart()
 
     CHECK_AND_RETURN_RET_LOG(!isStarted.load(), Status::OK, "MuxerFilter has started");
     FALSE_RETURN_V_MSG(mediaMuxer_ != nullptr, Status::ERROR_FRAMEWORK_ERR, "MediaMuxer is nullptr.");
-    if (!pendingMetaTracks_.empty()) {
-        auto ret = AddPendingMetaTracks();
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "AddPendingMetaTracks failed in DoStart");
+    Status pendingRet = Status::OK;
+    bool needReportError = false;
+    {
+        std::lock_guard<std::mutex> lock(trackMetaMutex_);
+        if (!pendingMetaTracks_.empty()) {
+            pendingRet = AddPendingMetaTracks(needReportError);
+        }
+    }
+    // 事件上报必须在 trackMetaMutex_ 外执行，避免 OnEvent 同步重入造成死锁
+    if (pendingRet != Status::OK) {
+        MEDIA_LOG_E("AddPendingMetaTracks failed in DoStart, ret: %{public}d", static_cast<int32_t>(pendingRet));
+        if (needReportError && eventReceiver_ != nullptr) {
+            eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR, static_cast<int32_t>(pendingRet)});
+        }
+        return pendingRet;
     }
     Status ret = mediaMuxer_->Start();
     if (ret != Status::OK) {
@@ -292,8 +305,10 @@ void MuxerFilter::ConfigureTrackMeta(const std::shared_ptr<Meta> &meta, const st
     }
 }
 
-Status MuxerFilter::AddPendingMetaTracks()
+Status MuxerFilter::AddPendingMetaTracks(bool &needReportError)
 {
+    // caller must hold trackMetaMutex_
+    needReportError = false;
     std::vector<PendingMetaTrack> stillPending;
     for (auto &pending : pendingMetaTracks_) {
         std::string srcMimeType;
@@ -310,9 +325,10 @@ Status MuxerFilter::AddPendingMetaTracks()
         auto ret = mediaMuxer_->AddTrack(trackIndex, pending.meta);
         if (ret != Status::OK) {
             MEDIA_LOG_E("AddPendingMetaTracks AddTrack failed, ret: %{public}d", static_cast<int32_t>(ret));
-            if (eventReceiver_ != nullptr) {
-                eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR, static_cast<int32_t>(ret)});
-            }
+            // 事件上报由调用方在 trackMetaMutex_ 释放后执行：eventReceiver_->OnEvent 可能同步重入
+            // Pipeline::Start/Stop（如上层 OnError 回调内调 recorder 接口），若在锁内上报，
+            // 重入路径会阻塞在 trackMetaMutex_ 上形成死锁。
+            needReportError = true;
             SetFaultEvent("MuxerFilter::AddPendingMetaTracks error", (int32_t)ret);
             pendingMetaTracks_ = std::move(stillPending);
             return ret;
@@ -344,6 +360,42 @@ Status MuxerFilter::AddPendingMetaTracks()
     return Status::OK;
 }
 
+Status MuxerFilter::RegisterTrackAndFlushPending(const std::string &mimeType, int32_t trackIndex)
+{
+    bool needReportError = false;
+    Status ret = Status::OK;
+    {
+        std::lock_guard<std::mutex> lock(trackMetaMutex_);
+        trackIndexMap_.emplace(std::make_pair(mimeType, trackIndex));
+
+        // Process any pending meta tracks now that current track is registered in trackIndexMap_
+        if (mimeType.find("audio/") == 0 || mimeType.find("video/") == 0) {
+            ret = AddPendingMetaTracks(needReportError);
+        }
+    }
+    if (ret != Status::OK) {
+        // 事件上报必须在 trackMetaMutex_ 外执行，避免 OnEvent 同步重入造成死锁
+        MEDIA_LOG_E("AddPendingMetaTracks failed, ret: %{public}d", static_cast<int32_t>(ret));
+        if (needReportError && eventReceiver_ != nullptr) {
+            eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR, static_cast<int32_t>(ret)});
+        }
+    }
+    return ret;
+}
+
+void MuxerFilter::ReportAddTrackError(Status ret)
+{
+    if (eventReceiver_ != nullptr) {
+        if (isTransCoderMode.load()) {
+            eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR,
+                static_cast<int32_t>(MSERR_MUXER_FAILED)});
+        } else {
+            eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR, static_cast<int32_t>(ret)});
+        }
+    }
+    SetFaultEvent("MuxerFilter::OnLinked error", (int32_t)ret);
+}
+
 Status MuxerFilter::OnLinked(StreamType inType, const std::shared_ptr<Meta> &meta,
     const std::shared_ptr<FilterLinkCallback> &callback)
 {
@@ -361,6 +413,7 @@ Status MuxerFilter::OnLinked(StreamType inType, const std::shared_ptr<Meta> &met
     if (mimeType.find("meta/") == 0) {
         std::string srcMimeType;
         meta->Get<Tag::TIMED_METADATA_SRC_TRACK_MIME>(srcMimeType);
+        std::lock_guard<std::mutex> lock(trackMetaMutex_);
         if (trackIndexMap_.find(srcMimeType) == trackIndexMap_.end()) {
             MEDIA_LOG_I("Meta track source not ready, pending. srcMimeType: %{public}s", srcMimeType.c_str());
             pendingMetaTracks_.push_back({meta, callback, inType});
@@ -369,21 +422,13 @@ Status MuxerFilter::OnLinked(StreamType inType, const std::shared_ptr<Meta> &met
     }
 
     auto ret = mediaMuxer_->AddTrack(trackIndex, meta);
-    if (ret != Status::OK && eventReceiver_ != nullptr) {
-        if (isTransCoderMode.load()) {
-            eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR, static_cast<int32_t>(MSERR_MUXER_FAILED)});
-        } else {
-            eventReceiver_->OnEvent({"muxer_filter", EventType::EVENT_ERROR, static_cast<int32_t>(ret)});
-        }
-        SetFaultEvent("MuxerFilter::OnLinked error", (int32_t)ret);
+    if (ret != Status::OK) {
+        ReportAddTrackError(ret);
         return ret;
     }
-    trackIndexMap_.emplace(std::make_pair(mimeType, trackIndex));
-
-    // Process any pending meta tracks now that current track is registered in trackIndexMap_
-    if (mimeType.find("audio/") == 0 || mimeType.find("video/") == 0) {
-        ret = AddPendingMetaTracks();
-        FALSE_RETURN_V_MSG_E(ret == Status::OK, ret, "AddPendingMetaTracks failed");
+    ret = RegisterTrackAndFlushPending(mimeType, trackIndex);
+    if (ret != Status::OK) {
+        return ret;
     }
 
     sptr<AVBufferQueueProducer> inputBufferQueue = mediaMuxer_->GetInputBufferQueue(trackIndex);
@@ -440,9 +485,11 @@ void MuxerFilter::OnBufferFilled(std::shared_ptr<AVBuffer> &inputBuffer, int32_t
     }
     if (!isTransCoderMode.load()) {
         int64_t currentBufferPts = inputBuffer->pts_;
-        if (currentBufferPts / US_TO_MS > maxDuration_ * S_TO_MS && isReachMaxDuration_.load() == false) {
+        // 多 track 的 OnBufferFilled 可能在不同线程并发，CAS 保证只触发一次 EVENT_COMPLETE
+        bool expectedReachMax = false;
+        if (currentBufferPts / US_TO_MS > maxDuration_ * S_TO_MS &&
+            isReachMaxDuration_.compare_exchange_strong(expectedReachMax, true)) {
             MEDIA_LOG_I("MuxerFilter::OnBufferFilled currentBufferPts > maxDuration_ start to stop");
-            isReachMaxDuration_.store(true);
             std::shared_ptr<MuxerFilter> self = this->shared_from_this();
             std::thread asyncThread(std::bind(&MuxerFilter::EventCompleteStopAsync, self));
             asyncThread.detach();
@@ -482,11 +529,15 @@ void MuxerFilter::OnTransCoderBufferFilled(std::shared_ptr<AVBuffer> &inputBuffe
     FALSE_RETURN_MSG(inputBuffer != nullptr && inputBufferQueue != nullptr,
         "OnTransCoderBufferFilled invalid params, inputBuffer or inputBufferQueue is nullptr");
 
-    // Step 1: Discard frames whose PTS is before the clip start time.
-    FALSE_RETURN_NOLOG(!FilterPreClipBuffers(inputBuffer, streamType, inputBufferQueue));
+    // 视频裁剪起止过滤在编码器输入侧（SurfaceEncoderAdapter）完成；
+    // muxer 负责所有音频流的裁剪过滤，因为部分音频类型（如 audio/raw）绕过编码器直达 muxer。
+    if (IsAudioStream(streamType)) {
+        // Step 1: 丢弃 PTS 早于裁剪起始时刻的帧
+        FALSE_RETURN_NOLOG(!FilterPreClipBuffers(inputBuffer, streamType, inputBufferQueue));
 
-    // Step 2: If clip end time is set, truncate frames past the end and send EOS.
-    FALSE_RETURN_NOLOG(!HandleClipEnd(inputBuffer, streamType, inputBufferQueue));
+        // Step 2: 设置了裁剪结束时刻时，截断越界帧并发送 EOS
+        FALSE_RETURN_NOLOG(!HandleClipEnd(inputBuffer, streamType, inputBufferQueue));
+    }
 
     // Step 3: Adjust PTS so output starts from 0.
     AdjustPtsForClip(inputBuffer, streamType);
@@ -514,7 +565,7 @@ bool MuxerFilter::FilterPreClipBuffers(std::shared_ptr<AVBuffer> &inputBuffer, S
         LogFirstAudioAfterClip(inputBuffer, streamType);
         return false;
     }
-    if (streamType == StreamType::STREAMTYPE_ENCODED_AUDIO) {
+    if (IsAudioStream(streamType)) {
         audioClipFilteredCount_.fetch_add(1, std::memory_order_relaxed);
         MEDIA_LOG_D("Audio before clip start, discarding. pts: " PUBLIC_LOG_D64
             " clipStartTime: " PUBLIC_LOG_D64 " filteredCount: " PUBLIC_LOG_D32,
@@ -561,13 +612,13 @@ void MuxerFilter::AdjustPtsForClip(std::shared_ptr<AVBuffer> &inputBuffer, Strea
     // Audio frames may carry the CODEC_CONFIG flag but are regular data frames
     // with valid PTS that must be offset, not zeroed.
     bool isVideoCodecConfig = (inputBuffer->flag_ & BUFFER_IS_CODEC_CONFIG) != 0 &&
-        streamType != StreamType::STREAMTYPE_ENCODED_AUDIO;
+        !IsAudioStream(streamType);
     if (isVideoCodecConfig) {
         inputBuffer->pts_ = 0;
     } else {
         inputBuffer->pts_ = std::max(inputBuffer->pts_ - clipStartTimeUs_, static_cast<int64_t>(0));
     }
-    if (streamType == StreamType::STREAMTYPE_ENCODED_AUDIO &&
+    if (IsAudioStream(streamType) &&
         ((inputBuffer->flag_ & BUFFER_IS_EOS) != 0 || audioClipPassedCount_.load() <= 5)) {
         MEDIA_LOG_I("Audio PTS adjust: " PUBLIC_LOG_D64 " -> " PUBLIC_LOG_D64
             " clipStart=" PUBLIC_LOG_D64 " flag=0x%{public}08x passedCount=" PUBLIC_LOG_D32,
@@ -587,7 +638,7 @@ void MuxerFilter::HandleTransCoderEos(std::shared_ptr<AVBuffer> &inputBuffer, St
 
 void MuxerFilter::LogFirstAudioAfterClip(const std::shared_ptr<AVBuffer> &inputBuffer, StreamType streamType)
 {
-    FALSE_RETURN_NOLOG(streamType == StreamType::STREAMTYPE_ENCODED_AUDIO);
+    FALSE_RETURN_NOLOG(IsAudioStream(streamType));
     int32_t passed = audioClipPassedCount_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (passed == 1) {
         MEDIA_LOG_I("First audio frame after clip filter, pts: " PUBLIC_LOG_D64
@@ -595,12 +646,18 @@ void MuxerFilter::LogFirstAudioAfterClip(const std::shared_ptr<AVBuffer> &inputB
     }
 }
 
+bool MuxerFilter::IsAudioStream(StreamType streamType)
+{
+    return streamType == StreamType::STREAMTYPE_ENCODED_AUDIO ||
+        streamType == StreamType::STREAMTYPE_RAW_AUDIO;
+}
+
 bool MuxerFilter::IsTrackEos(StreamType streamType)
 {
     if (streamType == StreamType::STREAMTYPE_ENCODED_VIDEO) {
         return videoIsEos.load();
     }
-    if (streamType == StreamType::STREAMTYPE_ENCODED_AUDIO) {
+    if (IsAudioStream(streamType)) {
         return audioIsEos.load();
     }
     return false;
@@ -613,7 +670,7 @@ void MuxerFilter::UpdateTrackEosState(const std::shared_ptr<AVBuffer> &inputBuff
         videoIsEos.store(true);
         return;
     }
-    if (streamType == StreamType::STREAMTYPE_ENCODED_AUDIO) {
+    if (IsAudioStream(streamType)) {
         MEDIA_LOG_I("audio is eos, passedCount: " PUBLIC_LOG_D32
             " filteredCount: " PUBLIC_LOG_D32
             " lastAudioPts: " PUBLIC_LOG_D64,
@@ -625,7 +682,7 @@ void MuxerFilter::UpdateTrackEosState(const std::shared_ptr<AVBuffer> &inputBuff
 void MuxerFilter::WriteTransCoderBuffer(std::shared_ptr<AVBuffer> &inputBuffer, StreamType streamType,
     sptr<AVBufferQueueProducer> inputBufferQueue)
 {
-    if (streamType == StreamType::STREAMTYPE_ENCODED_AUDIO) {
+    if (IsAudioStream(streamType)) {
         lastAudioPts_.store(inputBuffer->pts_);
         if (videoCodecMimeType_.empty()) {
             inputBufferQueue->ReturnBuffer(inputBuffer, true);

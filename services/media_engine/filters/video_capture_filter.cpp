@@ -135,9 +135,12 @@ Status VideoCaptureFilter::SetInputSurface(sptr<Surface> surface)
         MEDIA_LOG_E("surface is nullptr");
         return Status::ERROR_UNKNOWN;
     }
-    inputSurface_ = surface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        inputSurface_ = surface;
+    }
     sptr<IBufferConsumerListener> listener = new ConsumerSurfaceBufferListener(shared_from_this());
-    inputSurface_->RegisterConsumerListener(listener);
+    surface->RegisterConsumerListener(listener);
     return Status::OK;
 }
 
@@ -152,7 +155,7 @@ sptr<Surface> VideoCaptureFilter::GetInputSurface()
     }
     GSError err = consumerSurface->SetDefaultUsage(ENCODE_USAGE);
     if (err == GSERROR_OK) {
-        MEDIA_LOG_E("set consumer usage 0x%{public}x succ", ENCODE_USAGE);
+        MEDIA_LOG_I("set consumer usage 0x%{public}x succ", ENCODE_USAGE);
     } else {
         MEDIA_LOG_E("set consumer usage 0x%{public}x fail", ENCODE_USAGE);
     }
@@ -166,9 +169,12 @@ sptr<Surface> VideoCaptureFilter::GetInputSurface()
         MEDIA_LOG_E("CreateSurfaceAsProducer fail");
         return nullptr;
     }
-    inputSurface_ = consumerSurface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        inputSurface_ = consumerSurface;
+    }
     sptr<IBufferConsumerListener> listener = new ConsumerSurfaceBufferListener(shared_from_this());
-    inputSurface_->RegisterConsumerListener(listener);
+    consumerSurface->RegisterConsumerListener(listener);
     return producerSurface;
 }
 
@@ -195,7 +201,10 @@ Status VideoCaptureFilter::DoPause()
     MEDIA_LOG_I("Pause");
     MediaAVCodec::AVCodecTrace trace("VideoCaptureFilter::Pause");
     isStop_ = true;
-    latestPausedTime_ = latestBufferTime_;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        latestPausedTime_ = latestBufferTime_;
+    }
     return Status::OK;
 }
 
@@ -204,7 +213,10 @@ Status VideoCaptureFilter::DoResume()
     MEDIA_LOG_I("Resume");
     MediaAVCodec::AVCodecTrace trace("VideoCaptureFilter::Resume");
     isStop_ = false;
-    refreshTotalPauseTime_ = true;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        refreshTotalPauseTime_ = true;
+    }
     return Status::OK;
 }
 
@@ -213,10 +225,13 @@ Status VideoCaptureFilter::DoStop()
     MEDIA_LOG_I("Stop");
     MediaAVCodec::AVCodecTrace trace("VideoCaptureFilter::Stop");
     isStop_ = true;
-    latestBufferTime_ = TIME_NONE;
-    latestPausedTime_ = TIME_NONE;
-    totalPausedTime_ = 0;
-    refreshTotalPauseTime_ = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        latestBufferTime_ = TIME_NONE;
+        latestPausedTime_ = TIME_NONE;
+        totalPausedTime_ = 0;
+        refreshTotalPauseTime_ = false;
+    }
     return Status::OK;
 }
 
@@ -230,6 +245,21 @@ Status VideoCaptureFilter::DoRelease()
 {
     MEDIA_LOG_I("Release");
     MediaAVCodec::AVCodecTrace trace("VideoCaptureFilter::Release");
+    isStop_ = true;
+    sptr<Surface> surface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        surface = inputSurface_;
+        inputSurface_ = nullptr;
+    }
+    // BufferQueue::UnregisterConsumerListener 仅在 listenerMutex_ 下置空 listener 立即返回，不会阻塞
+    if (surface != nullptr) {
+        surface->UnregisterConsumerListener();
+    }
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        outputBufferQueueProducer_ = nullptr;
+    }
     return Status::OK;
 }
 
@@ -253,6 +283,7 @@ void VideoCaptureFilter::GetParameter(std::shared_ptr<Meta> &parameter)
 
 Status VideoCaptureFilter::LinkNext(const std::shared_ptr<Filter> &nextFilter, StreamType outType)
 {
+    FALSE_RETURN_V_MSG_E(nextFilter != nullptr, Status::ERROR_INVALID_OPERATION, "nextFilter is nullptr");
     MEDIA_LOG_I("LinkNext");
     MediaAVCodec::AVCodecTrace trace("VideoCaptureFilter::LinkNext");
     nextFilter_ = nextFilter;
@@ -306,7 +337,10 @@ void VideoCaptureFilter::OnLinkedResult(const sptr<AVBufferQueueProducer> &outpu
 {
     MEDIA_LOG_I("OnLinkedResult");
     MediaAVCodec::AVCodecTrace trace("VideoCaptureFilter::OnLinkedResult");
-    outputBufferQueueProducer_ = outputBufferQueue;
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        outputBufferQueueProducer_ = outputBufferQueue;
+    }
 }
 
 void VideoCaptureFilter::OnUpdatedResult(std::shared_ptr<Meta> &meta)
@@ -322,13 +356,20 @@ void VideoCaptureFilter::OnUnlinkedResult(std::shared_ptr<Meta> &meta)
 void VideoCaptureFilter::OnBufferAvailable()
 {
     MEDIA_LOG_I("OnBufferAvailable");
+    sptr<Surface> surface;
+    {
+        std::lock_guard<std::mutex> lock(surfaceMutex_);
+        surface = inputSurface_;
+    }
+    FALSE_RETURN_MSG(surface != nullptr, "inputSurface_ is nullptr");
+
     sptr<SurfaceBuffer> inputBuffer;
     int64_t timestamp;
     int32_t bufferSize = 0;
     int32_t isKeyFrame = 0;
 
     // Get and validate the input buffer
-    if (!AcquireInputBuffer(inputBuffer, timestamp, bufferSize, isKeyFrame)) {
+    if (!AcquireInputBuffer(surface, inputBuffer, timestamp, bufferSize, isKeyFrame)) {
         MEDIA_LOG_E("AcquireInputBuffer fail");
         return;
     }
@@ -339,24 +380,30 @@ void VideoCaptureFilter::OnBufferAvailable()
     }
 
     // Release the buffer
-    inputSurface_->ReleaseBuffer(inputBuffer, -1);
+    surface->ReleaseBuffer(inputBuffer, -1);
 }
 
-bool VideoCaptureFilter::AcquireInputBuffer(sptr<SurfaceBuffer>& buffer, int64_t& timestamp,
-    int32_t& bufferSize, int32_t& isKeyFrame)
+bool VideoCaptureFilter::AcquireInputBuffer(const sptr<Surface> &surface, sptr<SurfaceBuffer>& buffer,
+    int64_t& timestamp, int32_t& bufferSize, int32_t& isKeyFrame)
 {
-    FALSE_RETURN_V_MSG(inputSurface_ != nullptr, false, "inputSurface_ is nullptr");
+    // surface 由调用方快照传入，保证 Acquire/Release 作用于同一 Surface 实例
+    FALSE_RETURN_V_MSG(surface != nullptr, false, "inputSurface_ is nullptr");
 
     sptr<SyncFence> fence;
     OHOS::Rect damage;
-    GSError ret = inputSurface_->AcquireBuffer(buffer, fence, timestamp, damage);
-    FALSE_RETURN_V_MSG(ret == GSERROR_OK && buffer != nullptr && fence != nullptr, false, "AcquireBuffer fail");
+    GSError ret = surface->AcquireBuffer(buffer, fence, timestamp, damage);
+    if (ret != GSERROR_OK || buffer == nullptr) {
+        MEDIA_LOG_E("AcquireBuffer fail");
+        return false;
+    }
 
     constexpr uint32_t waitForEver = -1;
-    (void)fence->Wait(waitForEver);
+    if (fence != nullptr) {
+        (void)fence->Wait(waitForEver);
+    }
 
     if (isStop_) {
-        inputSurface_->ReleaseBuffer(buffer, -1);
+        surface->ReleaseBuffer(buffer, -1);
         return false;
     }
 
@@ -369,7 +416,7 @@ bool VideoCaptureFilter::AcquireInputBuffer(sptr<SurfaceBuffer>& buffer, int64_t
 
     if (bufferSize <= 0 || static_cast<uint32_t>(bufferSize) > buffer->GetSize()) {
         MEDIA_LOG_E("dataSize %{public}d invalid, buffer real size %{public}u", bufferSize, buffer->GetSize());
-        inputSurface_->ReleaseBuffer(buffer, -1);
+        surface->ReleaseBuffer(buffer, -1);
         return false;
     }
 
@@ -385,8 +432,13 @@ bool VideoCaptureFilter::ProcessAndPushOutputBuffer(sptr<SurfaceBuffer>& buffer,
     avBufferConfig.memoryType = MemoryType::SHARED_MEMORY;
     avBufferConfig.memoryFlag = MemoryFlag::MEMORY_READ_WRITE;
     int32_t timeOutMs = 100;
-    FALSE_RETURN_V_MSG(outputBufferQueueProducer_ != nullptr, false, "outputBufferQueueProducer_ is nullptr.");
-    Status status = outputBufferQueueProducer_->RequestBuffer(emptyOutputBuffer, avBufferConfig, timeOutMs);
+    sptr<AVBufferQueueProducer> producer;
+    {
+        std::lock_guard<std::mutex> lock(producerMutex_);
+        producer = outputBufferQueueProducer_;
+    }
+    FALSE_RETURN_V_MSG(producer != nullptr, false, "outputBufferQueueProducer_ is nullptr.");
+    Status status = producer->RequestBuffer(emptyOutputBuffer, avBufferConfig, timeOutMs);
 
     FALSE_RETURN_V_MSG(status == Status::OK && emptyOutputBuffer != nullptr, false, "RequestBuffer fail.");
 
@@ -397,13 +449,14 @@ bool VideoCaptureFilter::ProcessAndPushOutputBuffer(sptr<SurfaceBuffer>& buffer,
     bufferMem->Write((const uint8_t *)buffer->GetVirAddr(), bufferSize, 0);
     UpdateBufferConfig(emptyOutputBuffer, timestamp);
 
-    status = outputBufferQueueProducer_->PushBuffer(emptyOutputBuffer, true);
+    status = producer->PushBuffer(emptyOutputBuffer, true);
     FALSE_RETURN_V_MSG(status == Status::OK, false, "PushBuffer fail");
     return true;
 }
 
 void VideoCaptureFilter::AccumulatePausedTime()
 {
+    // caller must hold stateMutex_
     if (latestPausedTime_ == TIME_NONE || latestBufferTime_ <= latestPausedTime_) {
         return;
     }
@@ -421,6 +474,7 @@ void VideoCaptureFilter::AccumulatePausedTime()
 
 void VideoCaptureFilter::UpdateBufferConfig(std::shared_ptr<AVBuffer> buffer, int64_t timestamp)
 {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     if (startBufferTime_ == TIME_NONE) {
         startBufferTime_ = timestamp;
         buffer->flag_ =

@@ -602,4 +602,55 @@ HWTEST_F(AudioCaptureModuleUnitTest, AudioGetMaxAmplitude_0200, TestSize.Level0)
     audioCaptureModule_->isTrackMaxAmplitude = true;
     EXPECT_EQ(audioCaptureModule_->GetMaxAmplitude(), 0);
 }
+
+/**
+ * @tc.name: AudioCaptureGetMaxAmplitude_ExchangeAndReset_0100
+ * @tc.desc: GetMaxAmplitude use exchange(0) to fetch-and-clear peak value;
+ *           first call returns tracked peak, second call returns 0 (reset semantics)
+ * @tc.type: FUNC
+ */
+HWTEST_F(AudioCaptureModuleUnitTest, AudioCaptureGetMaxAmplitude_ExchangeAndReset_0100, TestSize.Level0)
+{
+    // Prepare peak value via TrackMaxAmplitude (CAS monotonic increase path)
+    int16_t data[4] = {100, -200, 300, -250};
+    audioCaptureModule_->TrackMaxAmplitude(data, 4);
+    ASSERT_EQ(audioCaptureModule_->maxAmplitude_.load(), 300); // |−250| < 300, CAS keeps 300
+
+    // GetMaxAmplitude enables tracking and atomically fetches-and-clears the peak
+    audioCaptureModule_->maxAmplitude_.store(0);
+    audioCaptureModule_->TrackMaxAmplitude(data, 4);
+    int32_t first = audioCaptureModule_->GetMaxAmplitude();
+    EXPECT_EQ(first, 300); // peak taken away by exchange(0)
+
+    // Second call must return the reset value, not the stale peak
+    int32_t second = audioCaptureModule_->GetMaxAmplitude();
+    EXPECT_EQ(second, 0);
+
+    // Tracking flag was enabled by GetMaxAmplitude
+    EXPECT_TRUE(audioCaptureModule_->isTrackMaxAmplitude.load());
+}
+
+/**
+ * @tc.name: AudioTrackMaxAmplitude_MonotonicIncrease_0300
+ * @tc.desc: TrackMaxAmplitude CAS loop only increases maxAmplitude_;
+ *           smaller peak samples never lower the tracked maximum
+ * @tc.type: FUNC
+ */
+HWTEST_F(AudioCaptureModuleUnitTest, AudioTrackMaxAmplitude_MonotonicIncrease_0300, TestSize.Level0)
+{
+    int16_t high[3] = {500, -400, 300};
+    audioCaptureModule_->TrackMaxAmplitude(high, 3);
+    ASSERT_EQ(audioCaptureModule_->maxAmplitude_.load(), 500);
+
+    // Smaller samples (positive and negative) must not reduce the maximum
+    int16_t lower[3] = {10, -20, 30};
+    audioCaptureModule_->TrackMaxAmplitude(lower, 3);
+    EXPECT_EQ(audioCaptureModule_->maxAmplitude_.load(), 500);
+
+    // Reset then track ascending samples to verify step-wise CAS increase
+    audioCaptureModule_->maxAmplitude_.store(0);
+    int16_t ascending[3] = {7, 8, 9};
+    audioCaptureModule_->TrackMaxAmplitude(ascending, 3);
+    EXPECT_EQ(audioCaptureModule_->maxAmplitude_.load(), 9);
+}
 } // namespace OHOS

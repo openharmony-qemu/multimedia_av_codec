@@ -193,18 +193,162 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_SetUserMeta_0100, TestSize.Level1)
 
 /**
  * @tc.name: MuxerFilter_OnLinked_0100
- * @tc.desc: OnLinked
+ * @tc.desc: OnLinked current video/avc track AddTrack fails with ERROR_UNKNOWN:
+ *           OnLinked returns exactly that error code, ReportAddTrackError fires EVENT_ERROR once
+ *           (non-transcoder mode reports the raw ret), and no track is linked (preFilterCount_ stays 0).
  * @tc.type: FUNC
  */
 HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnLinked_0100, TestSize.Level1)
 {
-    muxerFilter_->mediaMuxer_ = std::make_shared<MediaMuxer>(0, 0);
+    std::shared_ptr<MockMediaMuxer> mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    auto receiver = std::make_shared<RecordingEventReceiver>();
+    muxerFilter_->eventReceiver_ = receiver;
+    muxerFilter_->isTransCoderMode.store(false);
+    muxerFilter_->preFilterCount_.store(0);
+    muxerFilter_->trackIndexMap_.clear();
+    muxerFilter_->pendingMetaTracks_.clear();
+
     std::shared_ptr<Meta> meta = std::make_shared<Meta>();
-    std::shared_ptr<FilterLinkCallback> callback = std::make_shared<MyFilterLinkCallback>();
+    meta->Set<Tag::MIME_TYPE>(std::string("video/avc"));
+    std::shared_ptr<FilterLinkCallback> callback = std::make_shared<MuxerFilterLinkCallback>();
+
+    // Current track AddTrack fails: OnLinked must propagate the concrete error and report it once.
+    EXPECT_CALL(*mockMediaMuxer, AddTrack(testing::_, testing::_))
+        .Times(1)
+        .WillOnce(testing::Return(Status::ERROR_UNKNOWN));
+
+    Status ret = muxerFilter_->OnLinked(StreamType::STREAMTYPE_ENCODED_VIDEO, meta, callback);
+    EXPECT_EQ(ret, Status::ERROR_UNKNOWN);
+    EXPECT_EQ(receiver->eventCount_, 1);
+    EXPECT_EQ(receiver->lastEventType_, EventType::EVENT_ERROR);
+    EXPECT_EQ(muxerFilter_->preFilterCount_.load(), 0); // no track linked on failure
+}
+
+/**
+ * @tc.name: MuxerFilter_OnLinked_PendingMetaTrack_0100
+ * @tc.desc: meta-prefixed track whose source track is not yet registered in trackIndexMap_
+ *           must be held in pendingMetaTracks_ and return OK (deferred AddTrack), instead of
+ *           registering immediately with an unresolved source.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnLinked_PendingMetaTrack_0100, TestSize.Level0)
+{
+    auto mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
     muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
-    StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
-    muxerFilter_->OnLinked(streamType, meta, callback);
-    EXPECT_NE(muxerFilter_->OnLinked(streamType, meta, callback), Status::OK);
+
+    auto meta = std::make_shared<Meta>();
+    meta->Set<Tag::MIME_TYPE>("meta/unknown_source");
+    meta->Set<Tag::TIMED_METADATA_SRC_TRACK_MIME>("audio/mp4a-latm");
+    auto callback = std::make_shared<MuxerFilterLinkCallback>();
+
+    // Source track not registered: no AddTrack may happen, request is parked
+    EXPECT_CALL(*mockMediaMuxer, AddTrack(testing::_, testing::_)).Times(0);
+    EXPECT_EQ(muxerFilter_->OnLinked(StreamType::STREAMTYPE_PACKED, meta, callback), Status::OK);
+    EXPECT_EQ(muxerFilter_->pendingMetaTracks_.size(), 1); // pended
+}
+
+/**
+ * @tc.name: MuxerFilter_OnLinked_PendingMetaTrack_0200
+ * @tc.desc: audio track registration must flush the previously pending meta track:
+ *           AddTrack is called for both tracks, pendingMetaTracks_ becomes empty and
+ *           trackIndexMap_ records both mimes.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnLinked_PendingMetaTrack_0200, TestSize.Level0)
+{
+    auto mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    uint32_t nextTrackIndex = 0;
+    auto queueProducer = sptr<AVBufferQueueProducer>(new OHOS::Media::Pipeline::MyAVBufferQueueProducer());
+    EXPECT_CALL(*mockMediaMuxer, AddTrack(testing::_, testing::_))
+        .Times(2)
+        .WillRepeatedly(testing::DoAll(
+            testing::Invoke([&nextTrackIndex](int32_t &trackIndex, const std::shared_ptr<Meta> &) {
+                trackIndex = static_cast<int32_t>(++nextTrackIndex);
+            }),
+            testing::Return(Status::OK)));
+    EXPECT_CALL(*mockMediaMuxer, GetInputBufferQueue(testing::_))
+        .Times(2)
+        .WillRepeatedly(testing::Return(queueProducer));
+
+    // 1) meta track with unregistered source is pended
+    auto metaMeta = std::make_shared<Meta>();
+    metaMeta->Set<Tag::MIME_TYPE>("meta/trackA");
+    metaMeta->Set<Tag::TIMED_METADATA_SRC_TRACK_MIME>("audio/mp4a-latm");
+    auto metaCallback = std::make_shared<MuxerFilterLinkCallback>();
+    EXPECT_EQ(muxerFilter_->OnLinked(StreamType::STREAMTYPE_PACKED, metaMeta, metaCallback), Status::OK);
+    ASSERT_EQ(muxerFilter_->pendingMetaTracks_.size(), 1);
+
+    // 2) audio track registration flushes the pending meta track
+    auto audioMeta = std::make_shared<Meta>();
+    audioMeta->Set<Tag::MIME_TYPE>("audio/mp4a-latm");
+    EXPECT_EQ(muxerFilter_->OnLinked(StreamType::STREAMTYPE_ENCODED_AUDIO, audioMeta,
+        std::make_shared<MuxerFilterLinkCallback>()), Status::OK);
+
+    EXPECT_TRUE(muxerFilter_->pendingMetaTracks_.empty()); // flushed
+    EXPECT_NE(muxerFilter_->trackIndexMap_.find("audio/mp4a-latm"), muxerFilter_->trackIndexMap_.end());
+    EXPECT_NE(muxerFilter_->trackIndexMap_.find("meta/trackA"), muxerFilter_->trackIndexMap_.end());
+    EXPECT_EQ(muxerFilter_->preFilterCount_.load(), 2); // both tracks linked
+    // pending meta 的源轨道索引必须注入为 audio 轨的索引，且下游链接回调被通知一次
+    int32_t srcTrack = -1;
+    EXPECT_TRUE(metaMeta->Get<Tag::TIMED_METADATA_SRC_TRACK>(srcTrack));
+    EXPECT_EQ(srcTrack, muxerFilter_->trackIndexMap_["audio/mp4a-latm"]);
+    EXPECT_EQ(metaCallback->linkedCount_, 1);
+}
+
+/**
+ * @tc.name: MuxerFilter_DoStart_FlushPendingMetaTrack_0100
+ * @tc.desc: DoStart must flush pending meta tracks under trackMetaMutex_ before Start():
+ *           pendingMetaTracks_ empty, trackIndexMap_ contains the meta mime, source set.
+ * @tc.type: FUNC
+ */
+HWTEST_F(MuxerFilterUnitTest, MuxerFilter_DoStart_FlushPendingMetaTrack_0100, TestSize.Level0)
+{
+    auto mockMediaMuxer = std::make_shared<MockMediaMuxer>(0, 0);
+    muxerFilter_->mediaMuxer_ = std::static_pointer_cast<MediaMuxer>(mockMediaMuxer);
+    muxerFilter_->eventReceiver_ = std::make_shared<MyEventReceiver>();
+    auto queueProducer = sptr<AVBufferQueueProducer>(new OHOS::Media::Pipeline::MyAVBufferQueueProducer());
+    uint32_t nextTrackIndex = 0;
+    EXPECT_CALL(*mockMediaMuxer, AddTrack(testing::_, testing::_))
+        .Times(2)
+        .WillRepeatedly(testing::DoAll(
+            testing::Invoke([&nextTrackIndex](int32_t &trackIndex, const std::shared_ptr<Meta> &) {
+                trackIndex = static_cast<int32_t>(++nextTrackIndex);
+            }),
+            testing::Return(Status::OK)));
+    EXPECT_CALL(*mockMediaMuxer, GetInputBufferQueue(testing::_))
+        .WillRepeatedly(testing::Return(queueProducer));
+    EXPECT_CALL(*mockMediaMuxer, Start()).WillOnce(testing::Return(Status::OK));
+
+    // Register source track first (trackIndexMap_ gains "audio/mp4a-latm")
+    auto audioMeta = std::make_shared<Meta>();
+    audioMeta->Set<Tag::MIME_TYPE>("audio/mp4a-latm");
+    EXPECT_EQ(muxerFilter_->OnLinked(StreamType::STREAMTYPE_ENCODED_AUDIO, audioMeta,
+        std::make_shared<MuxerFilterLinkCallback>()), Status::OK);
+
+    // Manually park a pending meta track whose source is now registered
+    auto metaMeta = std::make_shared<Meta>();
+    metaMeta->Set<Tag::MIME_TYPE>("meta/trackB");
+    metaMeta->Set<Tag::TIMED_METADATA_SRC_TRACK_MIME>("audio/mp4a-latm");
+    {
+        std::lock_guard<std::mutex> lock(muxerFilter_->trackMetaMutex_);
+        muxerFilter_->pendingMetaTracks_.push_back({metaMeta, std::make_shared<MuxerFilterLinkCallback>(),
+            StreamType::STREAMTYPE_PACKED});
+    }
+
+    EXPECT_EQ(muxerFilter_->DoStart(), Status::OK);
+    EXPECT_TRUE(muxerFilter_->pendingMetaTracks_.empty()); // flushed by DoStart
+    EXPECT_NE(muxerFilter_->trackIndexMap_.find("meta/trackB"), muxerFilter_->trackIndexMap_.end());
+    // source track index was injected into the meta before AddTrack
+    int32_t srcTrack = -1;
+    EXPECT_TRUE(metaMeta->Get<Tag::TIMED_METADATA_SRC_TRACK>(srcTrack));
+    EXPECT_EQ(srcTrack, 1); // audio track got index 1
+    EXPECT_EQ(muxerFilter_->trackIndexMap_["audio/mp4a-latm"], 1);
+    EXPECT_EQ(muxerFilter_->trackIndexMap_["meta/trackB"], 2); // meta has its own distinct index
+    EXPECT_EQ(muxerFilter_->isStarted.load(), true);
 }
 
 /**
@@ -339,7 +483,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnTransCoderBufferFilled_0400, TestSiz
 
 HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnUnLinked_0400, TestSize.Level1)
 {
-    std::shared_ptr<MyFilterLinkCallback> callback = std::make_shared<MyFilterLinkCallback>();
+    std::shared_ptr<MuxerFilterLinkCallback> callback = std::make_shared<MuxerFilterLinkCallback>();
     StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
     Status status = muxerFilter_->OnUnLinked(streamType, callback);
     EXPECT_EQ(status, Status::OK);
@@ -347,7 +491,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnUnLinked_0400, TestSize.Level1)
 
 HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnUpdated_0400, TestSize.Level1)
 {
-    std::shared_ptr<MyFilterLinkCallback> callback = std::make_shared<MyFilterLinkCallback>();
+    std::shared_ptr<MuxerFilterLinkCallback> callback = std::make_shared<MuxerFilterLinkCallback>();
     StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
     std::shared_ptr<Meta> userMeta = std::make_shared<Meta>();
     Status status = muxerFilter_->OnUpdated(streamType, userMeta, callback);
@@ -484,7 +628,13 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_ConfigureTrackMeta_0300, TestSize.Leve
 
 /**
  * @tc.name: MuxerFilter_OnBufferFilled_MinOtherPts_0100
- * @tc.desc: OnBufferFilled with multiple tracks, should use min pts of other tracks for comparison
+ * @tc.desc: OnBufferFilled non-transcoder multi-track path (L432-456): L449 updates only
+ *           bufferPtsMap_[trackIndex] with currentBufferPts; other tracks' pts untouched.
+ *           Pre-set two other tracks with distinct pts, call with trackIndex=1, then verify:
+ *           (1) bufferPtsMap_[1] == inputBuffer->pts_ (L449 wrote current track);
+ *           (2) bufferPtsMap_[0] and bufferPtsMap_[2] unchanged (L449 does not touch other tracks).
+ *           L451 comparison uses last-iterated other-track pts (map ordered: track 2), so set
+ *           track 2 pts far from current to exercise the >= WAIT_TIME_OUT_NS log branch.
  * @tc.type: FUNC
  */
 HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_MinOtherPts_0100, TestSize.Level1)
@@ -499,14 +649,14 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnBufferFilled_MinOtherPts_0100, TestS
     muxerFilter_->preFilterCount_.store(2);
     muxerFilter_->isReachMaxDuration_.store(false);
     muxerFilter_->maxDuration_ = INT32_MAX;
-    // Set up bufferPtsMap_ with two other tracks: one with small pts, one with large pts
+    constexpr int64_t track0Pts = 1000000;      // 1ms
+    constexpr int64_t track2Pts = 9000000000;    // 9s, far from current 1s -> diff 8s >= 3s threshold
     {
         std::lock_guard<std::mutex> lock(muxerFilter_->bufferPtsMutex_);
-        muxerFilter_->bufferPtsMap_[0] = 1000000;   // small pts (1ms)
-        muxerFilter_->bufferPtsMap_[2] = 5000000000; // large pts (5s)
+        muxerFilter_->bufferPtsMap_[0] = track0Pts;
+        muxerFilter_->bufferPtsMap_[2] = track2Pts;
     }
-    // Current buffer has pts between them - should compare against min (1000000)
-    inputBuffer->pts_ = 4000000000; // 4s, diff from min = ~4s > 3s threshold
+    inputBuffer->pts_ = 1000000000; // 1s
     muxerFilter_->OnBufferFilled(inputBuffer, trackIndex, streamType, inputBufferQueue);
     int64_t capturedPts = 0;
     {
@@ -806,8 +956,8 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_IsTrackEos_0100, TestSize.Level1)
     muxerFilter_->audioIsEos.store(true);
     EXPECT_TRUE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_ENCODED_AUDIO));
 
-    // Unknown stream type never reports EOS
-    EXPECT_FALSE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_RAW_AUDIO));
+    // Unknown stream type (neither audio nor video) never reports EOS
+    EXPECT_FALSE(muxerFilter_->IsTrackEos(StreamType::STREAMTYPE_PACKED));
 }
 
 /**
@@ -886,8 +1036,8 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0200, TestSize.L
     std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
     sptr<AVBufferQueueProducer> inputBufferQueue = new OHOS::Media::Pipeline::MyAVBufferQueueProducer();
     inputBuffer->pts_ = 1000000;
-    // STREAMTYPE_RAW_AUDIO is neither ENCODED_AUDIO nor ENCODED_VIDEO
-    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_RAW_AUDIO, inputBufferQueue);
+    // STREAMTYPE_PACKED is neither ENCODED_AUDIO nor ENCODED_VIDEO
+    muxerFilter_->WriteTransCoderBuffer(inputBuffer, StreamType::STREAMTYPE_PACKED, inputBufferQueue);
     // Neither lastAudioPts_ nor lastVideoPts_ should be updated for unknown stream type
     EXPECT_EQ(muxerFilter_->lastAudioPts_.load(), 0);
     EXPECT_EQ(muxerFilter_->lastVideoPts_.load(), 0);
@@ -995,23 +1145,27 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_WriteTransCoderBuffer_0600, TestSize.L
 
 /**
  * @tc.name: MuxerFilter_HandleTransCoderEos_0300
- * @tc.desc: HandleTransCoderEos returns early when EOS flag is not set
+ * @tc.desc: HandleTransCoderEos returns early when EOS flag is not set (L571 FALSE_RETURN_NOLOG).
+ *           Pre-set non-default observable states that main path (L573-575) would mutate:
+ *           eosCount_=5 (L573 would ++ to 6), isCompleted=true (L575 would recompute to false
+ *           since eosCount_+1 != preFilterCount_ and tracks not both eos).
+ *           Guard hit leaves both unchanged; guard miss would change them.
  * @tc.type: FUNC
  */
 HWTEST_F(MuxerFilterUnitTest, MuxerFilter_HandleTransCoderEos_0300, TestSize.Level1)
 {
     muxerFilter_->preFilterCount_.store(2);
-    muxerFilter_->eosCount_ = 0;
+    muxerFilter_->eosCount_.store(5);
     muxerFilter_->videoIsEos.store(false);
     muxerFilter_->audioIsEos.store(false);
     std::shared_ptr<AVBuffer> inputBuffer = AVBuffer::CreateAVBuffer();
     inputBuffer->flag_ = 0; // No EOS flag — should return early
-    bool isCompleted = false;
+    bool isCompleted = true;
     muxerFilter_->HandleTransCoderEos(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO, isCompleted);
-    // isCompleted unchanged (FALSE_RETURN_NOLOG does not modify it), eosCount unchanged
-    EXPECT_FALSE(isCompleted);
-    EXPECT_EQ(muxerFilter_->eosCount_.load(), 0);
-    EXPECT_FALSE(muxerFilter_->audioIsEos.load());
+    // Guard early return: eosCount_ unchanged (main path L573 would ++ to 6)
+    EXPECT_EQ(muxerFilter_->eosCount_.load(), 5);
+    // isCompleted unchanged (main path L575 would recompute to false)
+    EXPECT_TRUE(isCompleted);
 }
 
 /**
@@ -1137,10 +1291,12 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_UpdateTrackEosState_0100, TestSize.Lev
     EXPECT_FALSE(muxerFilter_->audioIsEos.load());
     muxerFilter_->UpdateTrackEosState(inputBuffer, StreamType::STREAMTYPE_ENCODED_AUDIO);
     EXPECT_TRUE(muxerFilter_->audioIsEos.load());
-    // Unknown stream type — no state change, no crash
+    // Unknown stream type (neither audio nor video) — no state change, no crash
     muxerFilter_->videoIsEos.store(false);
-    muxerFilter_->UpdateTrackEosState(inputBuffer, StreamType::STREAMTYPE_RAW_AUDIO);
+    muxerFilter_->audioIsEos.store(false);
+    muxerFilter_->UpdateTrackEosState(inputBuffer, StreamType::STREAMTYPE_PACKED);
     EXPECT_FALSE(muxerFilter_->videoIsEos.load());
+    EXPECT_FALSE(muxerFilter_->audioIsEos.load());
 }
 
 /**
@@ -1732,7 +1888,7 @@ HWTEST_F(MuxerFilterUnitTest, MuxerFilter_OnLinked_NullInputBufferQueue_0100, Te
     std::shared_ptr<Meta> meta = std::make_shared<Meta>();
     meta->Set<Tag::MIME_TYPE>(std::string("video/avc"));
     StreamType streamType = StreamType::STREAMTYPE_ENCODED_VIDEO;
-    std::shared_ptr<FilterLinkCallback> callback = std::make_shared<MyFilterLinkCallback>();
+    std::shared_ptr<FilterLinkCallback> callback = std::make_shared<MuxerFilterLinkCallback>();
     EXPECT_CALL(*mockMediaMuxer, AddTrack(testing::_, testing::_))
         .WillOnce(testing::DoAll(testing::SetArgReferee<0>(0), testing::Return(Status::OK)));
     EXPECT_CALL(*mockMediaMuxer, GetInputBufferQueue(testing::_))

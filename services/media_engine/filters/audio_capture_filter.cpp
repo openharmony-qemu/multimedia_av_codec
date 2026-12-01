@@ -190,8 +190,10 @@ Status AudioCaptureFilter::DoStart()
     firstAudioFramePts_.store(-1);
     firstVideoFramePts_.store(-1);
     hasCalculateAVTime_ = false;
-    GetCurrentTime(startTime_);
-    MEDIA_LOG_I("[audio] startTime_: " PUBLIC_LOG_D64, startTime_);
+    int64_t startTime = 0;
+    GetCurrentTime(startTime);
+    startTime_.store(startTime);
+    MEDIA_LOG_I("[audio] startTime_: " PUBLIC_LOG_D64, startTime);
     auto res = Status::ERROR_INVALID_OPERATION;
     // start audioCaptureModule firstly
     if (audioCaptureModule_) {
@@ -221,42 +223,51 @@ Status AudioCaptureFilter::DoPause()
         ret = Status::ERROR_AUD_STOP_FAILED;
     }
 
-    GetCurrentTime(pauseTime_);
-    MEDIA_LOG_I("[audio] pauseTime: " PUBLIC_LOG_D64, pauseTime_);
+    int64_t pauseTime = 0;
+    GetCurrentTime(pauseTime);
+    pauseTime_.store(pauseTime);
+    MEDIA_LOG_I("[audio] pauseTime: " PUBLIC_LOG_D64, pauseTime);
     if (withVideo_) {
-        int64_t lostCount = 0;
-        if (currentTime_ != 0 && currentTime_ < pauseTime_) {
-            lostCount = ((pauseTime_ - currentTime_) + AUDIO_CAPTURE_READ_FRAME_TIME_HALF)
-                / AUDIO_CAPTURE_READ_FRAME_TIME;
-        } else if (currentTime_ == 0) {
-            int32_t cachedSize = 0;
-            {
-                std::lock_guard<std::mutex> lock(cachedAudioDataMutex_);
-                cachedSize = static_cast<int32_t>(cachedAudioDataDeque_.size());
-            }
-            lostCount = ((pauseTime_ - startTime_ + AUDIO_CAPTURE_READ_FRAME_TIME_HALF)
-                / AUDIO_CAPTURE_READ_FRAME_TIME) - cachedSize;
-            MEDIA_LOG_I("[audio] no video frame return, fill audio frame by startTime");
-        }
-        if (lostCount > AUDIO_CAPTURE_MAX_CACHED_FRAMES) {
-            // time diff is abnormal, do not fill data frame.
-            MEDIA_LOG_W("[audio] abnormal time diff, please check");
-        } else if (lostCount > 0) {
-            FillLostFrame(static_cast<int32_t>(lostCount));
-        }
-        int32_t cachedSizeForRecord = 0;
+        HandlePauseWithVideo();
+    }
+    MEDIA_LOG_I("Pause recordAudioFrameCount_: " PUBLIC_LOG_D64, recordAudioFrameCount_.load());
+    return ret;
+}
+
+void AudioCaptureFilter::HandlePauseWithVideo()
+{
+    int64_t lostCount = 0;
+    int64_t currentTime = currentTime_.load();
+    int64_t pauseTime = pauseTime_.load();
+    if (currentTime != 0 && currentTime < pauseTime) {
+        lostCount = ((pauseTime - currentTime) + AUDIO_CAPTURE_READ_FRAME_TIME_HALF)
+            / AUDIO_CAPTURE_READ_FRAME_TIME;
+    } else if (currentTime == 0) {
+        int32_t cachedSize = 0;
         {
             std::lock_guard<std::mutex> lock(cachedAudioDataMutex_);
-            if (!cachedAudioDataDeque_.empty()) {
-                cachedSizeForRecord = static_cast<int32_t>(cachedAudioDataDeque_.size());
-            }
+            cachedSize = static_cast<int32_t>(cachedAudioDataDeque_.size());
         }
-        if (cachedSizeForRecord > 0) {
-            RecordCachedData(cachedSizeForRecord);
+        lostCount = ((pauseTime - startTime_.load() + AUDIO_CAPTURE_READ_FRAME_TIME_HALF)
+            / AUDIO_CAPTURE_READ_FRAME_TIME) - cachedSize;
+        MEDIA_LOG_I("[audio] no video frame return, fill audio frame by startTime");
+    }
+    if (lostCount > AUDIO_CAPTURE_MAX_CACHED_FRAMES) {
+        // time diff is abnormal, do not fill data frame.
+        MEDIA_LOG_W("[audio] abnormal time diff, please check");
+    } else if (lostCount > 0) {
+        FillLostFrame(static_cast<int32_t>(lostCount));
+    }
+    int32_t cachedSizeForRecord = 0;
+    {
+        std::lock_guard<std::mutex> lock(cachedAudioDataMutex_);
+        if (!cachedAudioDataDeque_.empty()) {
+            cachedSizeForRecord = static_cast<int32_t>(cachedAudioDataDeque_.size());
         }
     }
-    MEDIA_LOG_I("Pause recordAudioFrameCount_: " PUBLIC_LOG_D64, recordAudioFrameCount_);
-    return ret;
+    if (cachedSizeForRecord > 0) {
+        RecordCachedData(cachedSizeForRecord);
+    }
 }
 
 Status AudioCaptureFilter::DoResume()
@@ -267,8 +278,10 @@ Status AudioCaptureFilter::DoResume()
     firstAudioFramePts_.store(-1);
     firstVideoFramePts_.store(-1);
     hasCalculateAVTime_ = false;
-    GetCurrentTime(startTime_);
-    MEDIA_LOG_I("[audio] resumeTime: " PUBLIC_LOG_D64, startTime_);
+    int64_t resumeTime = 0;
+    GetCurrentTime(resumeTime);
+    startTime_.store(resumeTime);
+    MEDIA_LOG_I("[audio] resumeTime: " PUBLIC_LOG_D64, resumeTime);
     Status ret = Status::ERROR_INVALID_OPERATION;
     if (audioCaptureModule_) {
         ret = audioCaptureModule_->Start();
@@ -313,7 +326,7 @@ Status AudioCaptureFilter::DoStop()
     if (cachedSizeForRecord > 0) {
         RecordCachedData(cachedSizeForRecord);
     }
-    MEDIA_LOG_I("Stop recordAudioFrameCount_: " PUBLIC_LOG_D64, recordAudioFrameCount_);
+    MEDIA_LOG_I("Stop recordAudioFrameCount_: " PUBLIC_LOG_D64, recordAudioFrameCount_.load());
     return ret;
 }
 
@@ -356,6 +369,7 @@ void AudioCaptureFilter::GetParameter(std::shared_ptr<Meta> &meta)
 
 Status AudioCaptureFilter::LinkNext(const std::shared_ptr<Filter> &nextFilter, StreamType outType)
 {
+    FALSE_RETURN_V_MSG_E(nextFilter != nullptr, Status::ERROR_INVALID_OPERATION, "nextFilter is nullptr");
     MEDIA_LOG_I("LinkNext");
     MediaAVCodec::AVCodecTrace trace("AudioCaptureFilter::LinkNext");
     auto meta = std::make_shared<Meta>();
@@ -388,8 +402,10 @@ Status AudioCaptureFilter::SendEos()
     MEDIA_LOG_I("SendEos");
     Status ret = Status::OK;
     eos_ = true;
-    GetCurrentTime(stopTime_);
-    MEDIA_LOG_I("[audio] stopTime: " PUBLIC_LOG_D64, stopTime_);
+    int64_t stopTime = 0;
+    GetCurrentTime(stopTime);
+    stopTime_.store(stopTime);
+    MEDIA_LOG_I("[audio] stopTime: " PUBLIC_LOG_D64, stopTime);
     if (outputBufferQueue_) {
         int32_t cachedSizeForRecord = 0;
         {
@@ -654,7 +670,7 @@ void AudioCaptureFilter::RecordOneAudioFrame(uint64_t bufferSize)
     }
     currentTime_ += AUDIO_CAPTURE_READ_FRAME_TIME;
     recordAudioFrameCount_++;
-    MEDIA_LOG_D("[audio] currentTime_: " PUBLIC_LOG_D64, currentTime_);
+    MEDIA_LOG_D("[audio] currentTime_: " PUBLIC_LOG_D64, currentTime_.load());
 }
 
 void AudioCaptureFilter::RecordCachedData(int32_t recordFrameNum)
@@ -700,7 +716,7 @@ void AudioCaptureFilter::RecordCachedData(int32_t recordFrameNum)
         currentTime_ += AUDIO_CAPTURE_READ_FRAME_TIME;
         recordFrameNum--;
         recordAudioFrameCount_++;
-        MEDIA_LOG_D("[audio] currentTime_: " PUBLIC_LOG_D64, currentTime_);
+        MEDIA_LOG_D("[audio] currentTime_: " PUBLIC_LOG_D64, currentTime_.load());
     }
 }
 
@@ -723,7 +739,7 @@ void AudioCaptureFilter::SetVideoFirstFramePts(int64_t firstFramePts)
 void AudioCaptureFilter::SetWithVideo(bool withVideo)
 {
     withVideo_ = withVideo;
-    MEDIA_LOG_I("set withVideo: " PUBLIC_LOG_D32, withVideo_);
+    MEDIA_LOG_I("set withVideo: " PUBLIC_LOG_D32, withVideo_.load());
 }
 
 Status AudioCaptureFilter::GetCurrentCapturerChangeInfo(AudioStandard::AudioCapturerChangeInfo &changeInfo)
