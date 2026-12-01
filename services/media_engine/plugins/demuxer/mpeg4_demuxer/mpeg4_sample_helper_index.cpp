@@ -1838,6 +1838,24 @@ Status MPEG4SampleHelper::EnsureDenseIndex()
     return BuildSampleIndexEntries();
 }
 
+Status MPEG4SampleHelper::AppendTrailingAacSample(SampleIndexBuildContext& buildCtx, uint64_t expectedSampleCount)
+{
+    // AAC can carry one final zero-byte stsz entry without a matching stts entry. FFmpeg exposes it as an
+    // untimed packet at the end of the decode timeline; keep the source tables unchanged and add only its view.
+    if (mimeType_ != MimeType::AUDIO_AAC || hasDefaultStszSize_ ||
+        sampleSizes_.size() != expectedSampleCount + 1 || sampleSizes_[expectedSampleCount] != 0) {
+        return Status::OK;
+    }
+    SampleIndexEntry trailingSample;
+    trailingSample.pos = buildCtx.currentOffset;
+    trailingSample.dts = buildCtx.currentDts;
+    FALSE_RETURN_V_NOLOG(trailingSample.SetPts(trailingSample.dts) && trailingSample.SetSize(0) &&
+        AddDurationOverride(static_cast<uint32_t>(sampleIndexEntry_.size()), 0) == Status::OK,
+        Status::ERROR_INVALID_DATA);
+    sampleIndexEntry_.emplace_back(std::move(trailingSample));
+    return Status::OK;
+}
+
 Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
 {
     denseFallbackReason_ = DenseFallbackReason::INDEX_BUILD_FAILED;
@@ -1885,18 +1903,8 @@ Status MPEG4SampleHelper::BuildDenseSampleIndexEntries()
             buildCtx.previousDuration) == Status::OK, Status::ERROR_INVALID_DATA);
     }
 
-    // AAC can carry one final zero-byte stsz entry without a matching stts entry. FFmpeg exposes it as an
-    // untimed packet at the end of the decode timeline; keep the source tables unchanged and add only its view.
-    if (mimeType_ == MimeType::AUDIO_AAC && !hasDefaultStszSize_ &&
-        sampleSizes_.size() == expectedSampleCount + 1 && sampleSizes_[expectedSampleCount] == 0) {
-        SampleIndexEntry trailingSample;
-        trailingSample.pos = buildCtx.currentOffset;
-        trailingSample.dts = buildCtx.currentDts;
-        FALSE_RETURN_V_NOLOG(trailingSample.SetPts(trailingSample.dts) && trailingSample.SetSize(0) &&
-            AddDurationOverride(static_cast<uint32_t>(sampleIndexEntry_.size()), 0) == Status::OK,
-            Status::ERROR_INVALID_DATA);
-        sampleIndexEntry_.emplace_back(std::move(trailingSample));
-    }
+    FALSE_RETURN_V_NOLOG(AppendTrailingAacSample(buildCtx, expectedSampleCount) == Status::OK,
+        Status::ERROR_INVALID_DATA);
 
     UpdateRawSampleStats();
     denseFallbackReason_ = DenseFallbackReason::EDIT_LIST_INVALID;

@@ -489,6 +489,7 @@ private:
 
     Status EnsureSparseIndex() const;
     Status BuildDenseSampleIndexEntries();
+    Status AppendTrailingAacSample(SampleIndexBuildContext& buildCtx, uint64_t expectedSampleCount);
     bool UseSparseIndex() const;
     // Leaf for callers that already hold indexMutex_; identical to GetSampleCount() without locking.
     size_t GetSampleCountLocked() const;
