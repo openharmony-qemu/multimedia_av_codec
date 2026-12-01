@@ -140,9 +140,9 @@ private:
     void GetColorAspectsInfo(std::vector<uint8_t> &vec, bool isFmtChanged);
 #endif // DISABLE_DMABUFF
     int32_t DecodedFrameProcess(uint32_t index);
-    void HandleReceiveEOF(const std::shared_ptr<FBuffer> &frameBuffer);
+    void HandleReceiveEOF();
     void HandleReceiveEAGAIN();
-    void HandleReceiveError(int ret);
+    void HandleReceiveError();
     void FramePostProcess(std::shared_ptr<FBuffer> &frameBuffer, uint32_t index, int32_t status, int ret);
     
     // Get video frame rate from AVCodecContext. Returns 0.0 if not available.

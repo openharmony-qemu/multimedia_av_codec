@@ -345,6 +345,13 @@ void FCodec::ConfigureThread(const Format &format)
     int32_t onlyIFrame = 0;
     format.GetIntValue(FMTKey::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame);
     if (codecName_ == AVCodecCodecName::VIDEO_DECODER_AVC_NAME && onlyIFrame != 0) {
+        /* Only-I skip feedback relies on the synchronous decode_simple_receive_frame()
+         * path, taken only when active_thread_type excludes FF_THREAD_FRAME. Keep
+         * slice threading for intra-frame parallelism but drop frame threading,
+         * whose async pipeline and cross-thread context sync break one-in-one-out
+         * feedback. Setting thread_count alone is NOT enough: thread_type defaults
+         * to FF_THREAD_SLICE|FF_THREAD_FRAME, so FRAME must be removed explicitly. */
+        avCodecContext_->thread_type = FF_THREAD_SLICE;
         avCodecContext_->skip_frame = AVDISCARD_NONINTRA;
         CHECK_AND_RETURN_LOG(av_opt_set(avCodecContext_.get(), "output_decode_order", "1", AV_OPT_SEARCH_CHILDREN) == 0,
                              "H264 output decode order enable failed");
@@ -1604,8 +1611,10 @@ int32_t FCodec::DecodedFrameProcess(uint32_t index)
     return AVCS_ERR_OK;
 }
 
-void FCodec::HandleReceiveEOF(const std::shared_ptr<FBuffer> &frameBuffer)
+void FCodec::HandleReceiveEOF()
 {
+    index = codecAvailQue_->Front();
+    std::shared_ptr<FBuffer> frameBuffer = buffers_[INDEX_OUTPUT][index];
     frameBuffer->avBuffer_->flag_ = AVCODEC_BUFFER_FLAG_EOS;
     frameBuffer->avBuffer_->memory_->SetSize(0);
     state_ = State::EOS;
@@ -1623,7 +1632,7 @@ void FCodec::HandleReceiveEAGAIN()
     recvCv_.wait_for(recvLock, std::chrono::milliseconds(DEFAULT_DECODE_WAIT_TIME));
 }
 
-void FCodec::HandleReceiveError(int ret)
+void FCodec::HandleReceiveError()
 {
     callback_->OnError(AVCodecErrorType::AVCODEC_ERROR_INTERNAL, AVCodecServiceErrCode::AVCS_ERR_UNKNOWN);
     state_ = State::ERROR;
@@ -1639,11 +1648,18 @@ void FCodec::ReceiveFrame()
     std::unique_lock<std::mutex> sLock(syncMutex_);
     int ret = avcodec_receive_frame(avCodecContext_.get(), cachedFrame_.get());
     sLock.unlock();
-    int32_t status = AVCS_ERR_OK;
-    auto index = codecAvailQue_->Front();
-    std::shared_ptr<FBuffer> frameBuffer = buffers_[INDEX_OUTPUT][index];
     CHECK_AND_RETURN_LOG(ret != AVERROR_INVALIDDATA, "ffmpeg ret = %{public}s", AVStrError(ret).c_str());
-    if (ret >= 0) {
+    int32_t status = AVCS_ERR_OK;
+    uint32_t index = 0u;
+    if (ret == 0) {
+        if (cachedFrame_->flags & AV_FRAME_FLAG_SKIPPED) {
+            AVCODEC_LOGD("frame skipped by decoder: pts=%{public}" PRId64 ", pict_type=%{public}d",
+                cachedFrame_->pts, static_cast<int32_t>(cachedFrame_->pict_type));
+            callback_->OnFrameDropped(cachedFrame_->pts);
+            return;
+        }
+        index = codecAvailQue_->Front();
+        std::shared_ptr<FBuffer> frameBuffer = buffers_[INDEX_OUTPUT][index];
         if (DecodedFrameProcess(index) == AVCS_ERR_OK) {
             CHECK_AND_RETURN_LOG(state_ == State::RUNNING, "Not in running state");
             frameBuffer = buffers_[INDEX_OUTPUT][index];
@@ -1657,13 +1673,13 @@ void FCodec::ReceiveFrame()
         frameBuffer->avBuffer_->flag_ = AVCODEC_BUFFER_FLAG_NONE;
     } else if (ret == AVERROR_EOF) {
         AVCODEC_LOGI("Receive eos");
-        HandleReceiveEOF(frameBuffer);
+        HandleReceiveEOF();
     } else if (ret == AVERROR(EAGAIN)) {
         HandleReceiveEAGAIN();
         return;
     } else {
         AVCODEC_LOGE("Cannot recv frame from codec: ffmpeg ret = %{public}s", AVStrError(ret).c_str());
-        HandleReceiveError(ret);
+        HandleReceiveError();
         return;
     }
     FramePostProcess(frameBuffer, index, status, ret);

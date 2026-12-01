@@ -80,7 +80,6 @@ ohos_unittest("smart_fluency_decoding_unit_test") {
     "$sfd_root_dir/strategies/fixed_ratio_retention_strategy.cpp",
     "$sfd_root_dir/strategies/adaptive_retention_strategy.cpp",
     "$sfd_root_dir/strategies/full_retention_strategy.cpp",
-    "$sfd_root_dir/strategies/iframe_only_strategy.cpp",
     "$sfd_root_dir/analyzers/mv_analyzer_so_loader.cpp",
     "$sfd_root_dir/analyzers/nalu_analyzer_so_loader.cpp",
     "$av_codec_root_dir/services/dfx/avcodec_dfx_component.cpp",

@@ -296,6 +296,11 @@ int32_t CodecServer::CheckOnlyIFrameConfig(const Format &config)
     if (!config.GetIntValue(Media::Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) || onlyIFrame == 0) {
         return AVCS_ERR_OK;
     }
+    CHECK_AND_RETURN_RET_LOG_WITH_TAG(
+        codecMime_ == CodecMimeType::VIDEO_AVC ||
+            codecMime_ == CodecMimeType::VIDEO_HEVC ||
+            codecMime_ == CodecMimeType::VIDEO_VVC,
+        AVCS_ERR_INVALID_VAL, "Param invalid, codec type does not support only-i-frame");
     std::string tmpName = codecName_;
     transform(tmpName.begin(), tmpName.end(), tmpName.begin(), ::tolower);
     bool isSecure = tmpName.find(".secure") != std::string::npos;

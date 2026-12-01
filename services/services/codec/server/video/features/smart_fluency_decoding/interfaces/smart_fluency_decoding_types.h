@@ -76,9 +76,7 @@ enum class RetentionStrategyType : int32_t {
     FULL = 0,
     ADAPTIVE = 1,
     FIXED_RATIO = 2,
-    AUTO_RATIO = 3,
-    // Internal only: never produced by ParseRetentionConfig nor by the strategy factory.
-    IFRAME_ONLY = 4
+    AUTO_RATIO = 3
 };
 
 // Sub-feature selector inside the SFD engine.

@@ -29,6 +29,7 @@
 #include "iconsumer_surface.h"
 #include "media_description.h"
 #include "native_avcodec_base.h"
+#include "native_avcapability.h"
 #include "native_avcodec_videodecoder.h"
 #include "native_avformat.h"
 #include "securec.h"
@@ -1192,6 +1193,12 @@ HWTEST_F(VideoCodeCapiDecoderUnitTest, videoDecoder_getOutputBuffer_01, TestSize
  */
 HWTEST_F(VideoCodeCapiDecoderUnitTest, videoDecoder_iframeOnly_01, TestSize.Level1)
 {
+    OH_AVCapability *capability = OH_AVCodec_GetCapabilityByCategory("video/avc", false, OH_AVCodecCategory::SOFTWARE);
+    if (capability == nullptr ||
+        !OH_AVCapability_IsFeatureSupported(capability, OH_AVCapabilityFeature::VIDEO_DECODER_ONLY_I_FRAME)) {
+        GTEST_SKIP() << "H264 software decoder does not support I-frame-only";
+    }
+
     ProceFunc();
     OH_AVFormat_SetIntValue(format_, OH_MD_KEY_WIDTH, DEFAULT_WIDTH);
     OH_AVFormat_SetIntValue(format_, OH_MD_KEY_HEIGHT, DEFAULT_HEIGHT);

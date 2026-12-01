@@ -105,17 +105,17 @@ std::unique_ptr<SmartFluencyDecoding> SmartFluencyDecodingBuilder::Build()
     if (!ValidateParams()) {
         return nullptr;
     }
-    if (config_.subFeature != SfdSubFeature::IFRAME_ONLY &&
-        config_.initMode == RetentionStrategyType::INVALID) {
+    if (config_.subFeature == SfdSubFeature::IFRAME_ONLY) {
+        // I-frame-only is handled by the fcodec skip_frame path; no SFD instance is created.
+        AVCODEC_LOGI("I-frame-only handled by fcodec; SFD instance not created");
+        return nullptr;
+    }
+    if (config_.initMode == RetentionStrategyType::INVALID) {
         return nullptr;
     }
     auto instance = std::make_unique<SmartFluencyDecoding>();
     CHECK_AND_RETURN_RET_LOG(instance != nullptr, nullptr, "Failed to create SmartFluencyDecoding instance");
     int32_t ret = instance->Initialize(config_);
-    if (ret == AVCS_ERR_UNSUPPORT) {
-        AVCODEC_LOGW("I-frame-only unavailable and no SFD config configured, SFD is not created");
-        return nullptr;
-    }
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, nullptr, "Failed to initialize SmartFluencyDecoding"
         ",ret=%{public}d", ret);
     if (playbackSpeed_.has_value()) {

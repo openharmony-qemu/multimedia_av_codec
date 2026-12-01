@@ -62,6 +62,7 @@ private:
 
     std::string codecMime_;
     AVCodecType codecType_;
+    SfdSubFeature subFeature_ = SfdSubFeature::RATIO;
     // Acquire before csdMutex_/surfaceBufMutex_; keep held through calls into sfd_.
     mutable std::shared_mutex sfdMutex_;
     std::unique_ptr<SmartFluencyDecodingBuilder> builder_{nullptr};
