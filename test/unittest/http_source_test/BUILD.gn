@@ -111,8 +111,12 @@ ohos_unittest("http_source_plugin_unit_test") {
   ]
   sources = hls_test_sources + [
     "http_source_plugin_unit_test.cpp",
+    "http_source_dash_read_contract_test.cpp",
+    "http_source_hls_read_contract_test.cpp",
+    "http_source_http_read_contract_test.cpp",
     "http_source_probe_unit_test.cpp",
     "http_source_failure_unit_test.cpp",
+    "http_source_read_contract_test.cpp",
   ]
   deps = http_source_ut_deps
 
