@@ -164,7 +164,7 @@ void HCodec::BaseState::OnForceShutDown(const MsgInfo &info)
 
 void HCodec::BaseState::OnSuspend(const MsgInfo &info)
 {
-    SLOGI("begin to Suspend this codec");
+    SLOGD("begin to Suspend this codec");
     int32_t errCode = codec_->DecreaseFreq();
     if (errCode != AVCS_ERR_OK) {
         SLOGE("Decrease Freq fail!");
@@ -174,7 +174,7 @@ void HCodec::BaseState::OnSuspend(const MsgInfo &info)
 
 void HCodec::BaseState::OnResume(const MsgInfo &info)
 {
-    SLOGI("begin to Resume this codec");
+    SLOGD("begin to Resume this codec");
     int32_t errCode = codec_->RecoverFreq();
     if (errCode != AVCS_ERR_OK) {
         SLOGE("Recover Freq Fail!");

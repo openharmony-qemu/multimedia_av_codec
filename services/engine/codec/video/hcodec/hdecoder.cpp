@@ -539,7 +539,7 @@ int32_t HDecoder::SetDecModeI(const Format &format)
         return AVCS_ERR_UNKNOWN;
     }
     isDecModeI_ = isDecModeI;
-    HLOGI("set I dec mode succ");
+    HLOGD("set I dec mode succ");
     return AVCS_ERR_OK;
 }
 
@@ -562,7 +562,7 @@ void HDecoder::SetIsMvUpload(const Format &format)
         HLOGW("SetIsMvUpload SetParameter failed, ignore");
         return;
     }
-    HLOGI("SetIsMvUpload SetParameter success");
+    HLOGD("SetIsMvUpload SetParameter success");
 }
 
 // LCOV_EXCL_START

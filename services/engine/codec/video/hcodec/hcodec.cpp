@@ -47,7 +47,7 @@ void HCodec::SetCallerToBuffer(int fd, uint32_t w, uint32_t h)
     const char* type = isEncoder_ ? "hw-video-encoder" : "hw-video-decoder";
     ioctl(fd, DMA_BUF_SET_LEAK_TYPE, type);
  
-    string pid = to_string(caller_.playerCaller.pid);
+    string pid = to_string(caller_.app.pid);
     ioctl(fd, DMA_BUF_SET_NAME_A, pid.c_str());
     
     string bufName = caller_.app.processName + '-' + to_string(w) + 'x' + to_string(h)
@@ -297,7 +297,13 @@ int32_t HCodec::NotifyEos()
 
 int32_t HCodec::SetParameter(const Format &format)
 {
-    HLOGI("%s", format.Stringify().c_str());
+    if (format.ContainKey(OHOS::Media::Tag::VIDEO_OPERATING_RATE) ||
+        format.ContainKey(MediaDescriptionKey::MD_KEY_FRAME_RATE)) {
+        HLOGD("%s", format.Stringify().c_str());
+    } else {
+        HLOGI("%s", format.Stringify().c_str());
+    }
+
     std::function<void(ParamSP)> proc = [&](ParamSP msg) {
         msg->SetValue("params", format);
     };
@@ -579,7 +585,7 @@ int32_t HCodec::SetLowLatency(const Format &format)
         HLOGW("set low latency failed");
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("set low latency %s", enableLowLatency ? "enable" : "disable");
+    HLOGD("set low latency %s", enableLowLatency ? "enable" : "disable");
     return AVCS_ERR_OK;
 }
 
@@ -1677,7 +1683,7 @@ int32_t HCodec::SetColorAspects(const Format &format)
         HLOGE("failed to set CodecVideoColorSpace");
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("set color aspects (isFullRange %d, primary %u, transfer %u, matrix %u) succ",
+    HLOGD("set color aspects (isFullRange %d, primary %u, transfer %u, matrix %u) succ",
           param.aspects.range, param.aspects.primaries,
           param.aspects.transfer, param.aspects.matrixCoeffs);
     return AVCS_ERR_OK;

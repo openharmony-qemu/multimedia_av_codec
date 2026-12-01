@@ -223,7 +223,7 @@ int32_t HDecoder::FreezeBuffers()
     if (SwapOutBufferByPortIndex(OMX_DirOutput) != AVCS_ERR_OK) {
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("freeze buffers success");
+    HLOGD("freeze buffers success");
     return AVCS_ERR_OK;
 }
 
@@ -236,7 +236,7 @@ int32_t HDecoder::DecreaseFreq()
         HLOGE("failed to set decoder to background to decrease freq");
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("Decrease Freq success");
+    HLOGD("Decrease Freq success");
     return AVCS_ERR_OK;
 }
 
@@ -271,7 +271,7 @@ int32_t HDecoder::RecoverFreq()
         HLOGE("failed to set OMX_IndexParamFreqUpdate");
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("Recover Freq success");
+    HLOGD("Recover Freq success");
     return AVCS_ERR_OK;
 }
 
@@ -326,7 +326,7 @@ void HCodec::RunningState::OnBufferRecycle(const MsgInfo &info)
         ReplyErrorCode(info.id, AVCS_ERR_OK);
         return;
     }
-    SLOGI("begin to buffer recycle");
+    SLOGD("begin to buffer recycle");
     int32_t errCode = codec_->FreezeBuffers();
     if (errCode == AVCS_ERR_OK) {
         codec_->ChangeStateTo(codec_->frozenState_);
@@ -413,7 +413,7 @@ void HCodec::FrozenState::OnMsgReceived(const MsgInfo &info)
 
 void HCodec::FrozenState::OnBufferWriteback(const MsgInfo &info)
 {
-    SLOGI("begin to write back buffers");
+    SLOGD("begin to write back buffers");
     int32_t errCode = codec_->ActiveBuffers();
     if (errCode == AVCS_ERR_OK) {
         codec_->SubmitBuffersToNextOwner();
