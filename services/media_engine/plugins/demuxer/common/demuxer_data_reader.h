@@ -23,9 +23,16 @@
 namespace OHOS {
 namespace Media {
 namespace Plugins {
+// Milliseconds of the monotonic clock (steady_clock) used by the init/seek read timeout. Unit tests replace
+// the hook to script the time.
+using DataReaderClock = int64_t (*)();
+DataReaderClock& DataReaderClockHook();
+
 class DemuxerDataReader {
 public:
     Status SetDataReader(const std::shared_ptr<DataSource>& source);
+    // timeoutMs: 0 means no timeout, i.e. wait until the source returns data or an error; a negative value is
+    // rejected. While no timeout is configured, every read is bounded by a fixed number of retries.
     Status SetReadTimeoutForInitSeek(int64_t timeoutMs);
     Status ReadUintData(int64_t offset, uint8_t* buffer, size_t size);
     Status ReadFully(int64_t offset, uint8_t* buffer, size_t size);
