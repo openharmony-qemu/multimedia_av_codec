@@ -16,6 +16,7 @@
 #include <limits>
 #include <vector>
 #include "audio_sink_unit_test.h"
+#include "audio_sampleformat.h"
 #include "plugin/plugin_manager_v2.h"
 
 using namespace testing;
@@ -783,6 +784,64 @@ HWTEST(TestAudioSink, WriteDataToRender_CalcMaxAmplitude_003, TestSize.Level1)
     audioSink->calMaxAmplitudeCbStatus_ = true;
     audioSink->WriteDataToRender(avBuffer);
     EXPECT_TRUE(audioSink->calMaxAmplitudeCbStatus_);
+}
+
+/*
+ * @tc.name Test AudioSampleFormatToBitDepth API
+ * @tc.number AudioSampleFormatToBitDepth_001
+ * @tc.desc test all valid sample formats return correct bit depth
+ */
+HWTEST(TestAudioSink, AudioSampleFormatToBitDepth_001, TestSize.Level1)
+{
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U8), 8);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S16LE), 16);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S24LE), 24);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S32LE), 32);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_F32LE), 32);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U8P), 8);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S16P), 16);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S24P), 24);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S32P), 32);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_F32P), 32);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::INVALID_WIDTH), -1);
+}
+
+/*
+ * @tc.name Test AudioSampleFormatToBitDepth API
+ * @tc.number AudioSampleFormatToBitDepth_002
+ * @tc.desc test extended sample formats return correct bit depth
+ */
+HWTEST(TestAudioSink, AudioSampleFormatToBitDepth_002, TestSize.Level1)
+{
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S8), 8);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U16), 16);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U24), 24);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U32), 32);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S64), 64);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U64), 64);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_F64), 64);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S8P), 8);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U16P), 16);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U24P), 24);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U32P), 32);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_S64P), 64);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_U64P), 64);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(Plugins::SAMPLE_F64P), 64);
+}
+
+/*
+ * @tc.name Test AudioSampleFormatToBitDepth API
+ * @tc.number AudioSampleFormatToBitDepth_003
+ * @tc.desc test invalid/unknown sample format returns -1
+ */
+HWTEST(TestAudioSink, AudioSampleFormatToBitDepth_003, TestSize.Level1)
+{
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(
+        static_cast<Plugins::AudioSampleFormat>(100)), -1);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(
+        static_cast<Plugins::AudioSampleFormat>(-2)), -1);
+    EXPECT_EQ(Pipeline::AudioSampleFormatToBitDepth(
+        static_cast<Plugins::AudioSampleFormat>(9999)), -1);
 }
 
 } // namespace Test

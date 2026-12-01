@@ -241,5 +241,63 @@ HWTEST_F(InterstitialStrategiesUnitTest, LiveShouldHandle_001, TestSize.Level1)
     EXPECT_FALSE(liveStrategy_->ShouldHandleSeek());
 }
 
+/**
+ * @tc.name  : Test LiveScheduleStrategy GetResumeSeekMs with mock demuxer
+ * @tc.number: LiveGetResume_002
+ * @tc.desc  : GetResumeSeekMs returns 0 when demuxer GetDuration fails (source_ is null)
+ */
+HWTEST_F(InterstitialStrategiesUnitTest, LiveGetResume_002, TestSize.Level1)
+{
+    int64_t result = liveStrategy_->GetResumeSeekMs(5000, mockDemuxer_);
+    EXPECT_EQ(result, 0);
+}
+
+/**
+ * @tc.name  : Test LiveScheduleStrategy TrimExpiredEvents empty
+ * @tc.number: LiveTrim_003
+ * @tc.desc  : TrimExpiredEvents with empty events list does not crash
+ */
+HWTEST_F(InterstitialStrategiesUnitTest, LiveTrim_003, TestSize.Level1)
+{
+    std::vector<TimedEventEntry> events;
+    liveStrategy_->TrimExpiredEvents(events, 5000);
+    EXPECT_EQ(events.size(), 0u);
+}
+
+/**
+ * @tc.name  : Test LiveScheduleStrategy TrimExpiredEvents keeps non-notified expired
+ * @tc.number: LiveTrim_004
+ * @tc.desc  : TrimExpiredEvents keeps notified=false even if start < currentPos
+ */
+HWTEST_F(InterstitialStrategiesUnitTest, LiveTrim_004, TestSize.Level1)
+{
+    std::vector<TimedEventEntry> events;
+    auto meta1 = std::make_shared<MediaAVCodec::AVTimedMetaData>();
+    meta1->id = "event_1";
+    meta1->start = 1000;
+    events.push_back({meta1, false});
+
+    auto meta2 = std::make_shared<MediaAVCodec::AVTimedMetaData>();
+    meta2->id = "event_2";
+    meta2->start = 2000;
+    events.push_back({meta2, true});
+
+    liveStrategy_->TrimExpiredEvents(events, 5000);
+    EXPECT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].metadata->id, "event_1");
+}
+
+/**
+ * @tc.name  : Test LiveScheduleStrategy OnSeek with empty events
+ * @tc.number: LiveOnSeek_002
+ * @tc.desc  : OnSeek with empty events is a no-op
+ */
+HWTEST_F(InterstitialStrategiesUnitTest, LiveOnSeek_002, TestSize.Level1)
+{
+    std::vector<TimedEventEntry> events;
+    liveStrategy_->OnSeek(events, 5000);
+    EXPECT_EQ(events.size(), 0u);
+}
+
 } // namespace Media
 } // namespace OHOS
