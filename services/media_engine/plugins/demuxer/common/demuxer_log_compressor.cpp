@@ -110,7 +110,7 @@ static std::unordered_map<TagType, std::string> g_formatToIndex = {
     {Tag::VIDEO_STATIC_METADATA_SMPT2086,  "smpt2086"},
 };
 
-static const std::vector<TagType> g_privateMetaTags = {
+std::vector<TagType> g_supportSourceFormat = {
     Tag::MEDIA_TITLE,
     Tag::MEDIA_ARTIST,
     Tag::MEDIA_ALBUM,
@@ -125,16 +125,7 @@ static const std::vector<TagType> g_privateMetaTags = {
     Tag::MEDIA_AUTHOR,
     Tag::MEDIA_COMPOSER,
     Tag::MEDIA_CREATION_TIME,
-    Tag::MEDIA_AIGC,
-    Tag::MEDIA_CONTAINER_START_TIME,
-    Tag::MEDIA_START_TIME,
-    Tag::MEDIA_LATITUDE,
-    Tag::MEDIA_LONGITUDE,
-    Tag::MEDIA_ALTITUDE,
-    Tag::TIMED_METADATA_KEY,
-    Tag::TRACK_DESCRIPTION,
-    Tag::REFERENCE_TRACK_IDS,
-    Tag::TIMED_METADATA_SRC_TRACK
+    Tag::MEDIA_AIGC
 };
 
 namespace DemuxerLog {
@@ -210,10 +201,37 @@ std::string DemuxerLogCompressor::FormatTagSerialize(Format& format)
 void DemuxerLogCompressor::StringifyMeta(Meta meta, int32_t trackIndex)
 {
     OHOS::Media::Format format;
-    for (const auto& key : g_privateMetaTags) {
-        if (meta.Find(key) != meta.end()) {
-            meta.SetData(key, "*");
+    for (TagType key: g_supportSourceFormat) {
+        if (meta.Find(std::string(key)) != meta.end()) {
+            meta.SetData(std::string(key), "*");
         }
+    }
+    if (meta.Find(std::string(Tag::MEDIA_CONTAINER_START_TIME)) != meta.end()) {
+        meta.SetData(std::string(Tag::MEDIA_CONTAINER_START_TIME), "*");
+    }
+    if (meta.Find(std::string(Tag::MEDIA_START_TIME)) != meta.end()) {
+        meta.SetData(std::string(Tag::MEDIA_START_TIME), "*");
+    }
+    if (meta.Find(std::string(Tag::MEDIA_LATITUDE)) != meta.end()) {
+        meta.SetData(std::string(Tag::MEDIA_LATITUDE), "*");
+    }
+    if (meta.Find(std::string(Tag::MEDIA_LONGITUDE)) != meta.end()) {
+        meta.SetData(std::string(Tag::MEDIA_LONGITUDE), "*");
+    }
+    if (meta.Find(std::string(Tag::MEDIA_ALTITUDE)) != meta.end()) {
+        meta.SetData(std::string(Tag::MEDIA_ALTITUDE), "*");
+    }
+    if (meta.Find(std::string(Tag::TIMED_METADATA_KEY)) != meta.end()) {
+        meta.SetData(std::string(Tag::TIMED_METADATA_KEY), "*");
+    }
+    if (meta.Find(std::string(Tag::TRACK_DESCRIPTION)) != meta.end()) {
+        meta.SetData(std::string(Tag::TRACK_DESCRIPTION), "*");
+    }
+    if (meta.Find(std::string(Tag::REFERENCE_TRACK_IDS)) != meta.end()) {
+        meta.SetData(std::string(Tag::REFERENCE_TRACK_IDS), "*");
+    }
+    if (meta.Find(std::string(Tag::TIMED_METADATA_SRC_TRACK)) != meta.end()) {
+        meta.SetData(std::string(Tag::TIMED_METADATA_SRC_TRACK), "*");
     }
     format.SetMeta(std::make_shared<Meta>(meta));
     if (trackIndex < 0) {

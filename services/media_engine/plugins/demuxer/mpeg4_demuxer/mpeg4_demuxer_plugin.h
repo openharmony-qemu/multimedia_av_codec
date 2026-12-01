@@ -475,7 +475,7 @@ private:
     void LogReadFailureSummary(detail::FailureLogState& state);
     void LogConvertFailureSummary(uint32_t trackId, bool async, bool force);
     void ResetConvertFailureLogStatesLocked();
-    void LogReadBoundaryResult(const char* api, uint32_t trackId, int64_t timeoutMs, Status ret);
+    Status LogReadBoundaryResult(const char* api, uint32_t trackId, int64_t timeoutMs, Status ret);
     void RecordConvertFailure(const char* api, uint32_t trackId,
         const std::shared_ptr<MPEG4Sample>& mpeg4Sample);
     Status LogSeekBoundaryResult(int64_t seekTime, SeekMode mode, Status ret);

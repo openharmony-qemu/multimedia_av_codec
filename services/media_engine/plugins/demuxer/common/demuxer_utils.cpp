@@ -138,7 +138,7 @@ static bool ConvertHexStrToBuffer(const std::string hexStr, std::vector<uint8_t>
         int8_t high = HexCharToValue(hexStr[i * VALUE_2]);
         int8_t low = HexCharToValue(hexStr[i * VALUE_2 + POS_1]);
         FALSE_RETURN_V_MSG_D(high >= 0 && low >= 0, false,
-            "Convert hex string failed: position=" PUBLIC_LOG_ZU, i * VALUE_2);
+            "invalid hexChar" PUBLIC_LOG_U8 " " PUBLIC_LOG_U8, hexStr[i * VALUE_2], hexStr[i * VALUE_2 + POS_1]);
         buffer[i] = (static_cast<uint8_t>(high) << VALUE_4) | static_cast<uint8_t>(low);
     }
     return true;

@@ -5955,10 +5955,6 @@ Status MPEG4DemuxerPlugin::ReadSample(uint32_t trackId, std::shared_ptr<AVBuffer
 {
     std::shared_lock<std::shared_mutex> lock(sharedMutex_);
     MediaAVCodec::AVCodecTrace trace(std::string("ReadSample_") + std::to_string(trackId));
-    const auto finish = [this, trackId](Status result) {
-        LogReadBoundaryResult("ReadSample", trackId, -1, result);
-        return result;
-    };
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Not initialized");
     FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track selected");
     FALSE_RETURN_V_MSG_E(TrackIsSelected(trackId), Status::ERROR_INVALID_PARAMETER,
@@ -5979,10 +5975,11 @@ Status MPEG4DemuxerPlugin::ReadSample(uint32_t trackId, std::shared_ptr<AVBuffer
     if (!useCache && seekable_ == Seekable::SEEKABLE && !NeedReadPostProcessing(track->sampleHelper->mimeType_) &&
         (!isMpegAudio || MpegAudioPacketParser::CanDirectRead(*this, trackId)) &&
         !track->drmInfo.isEncrypted && outBuffer->memory_->GetCapacity() > 0) {
-        return finish(GetSeekableSampleDirectly(trackId, outBuffer));
+        return LogReadBoundaryResult("ReadSample", trackId, -1, GetSeekableSampleDirectly(trackId, outBuffer));
     }
     std::shared_ptr<MPEG4Sample> mpeg4Sample = useCache ? FrontTrackCache(trackId) : std::make_shared<MPEG4Sample>();
-    FALSE_RETURN_V_NOLOG(mpeg4Sample != nullptr, finish(Status::ERROR_NO_MEMORY));
+    FALSE_RETURN_V_NOLOG(mpeg4Sample != nullptr,
+        LogReadBoundaryResult("ReadSample", trackId, -1, Status::ERROR_NO_MEMORY));
     mpeg4Sample->trackId = trackId;
     Status ret = Status::OK;
     if (!useCache) {
@@ -5992,14 +5989,15 @@ Status MPEG4DemuxerPlugin::ReadSample(uint32_t trackId, std::shared_ptr<AVBuffer
             ret = GetSampleBySeekableStatus(trackId, mpeg4Sample, outBuffer);
         }
         if (ret != Status::OK) {
-            return finish(ret);
+            return LogReadBoundaryResult("ReadSample", trackId, -1, ret);
         }
     }
     if (IsValidMpeg4Sample(mpeg4Sample)) {
         ret = WriteBuffer(trackId, outBuffer, mpeg4Sample);
     }
     bool isEos = (outBuffer->flag_ & static_cast<uint32_t>(AVBufferFlag::EOS)) != 0;
-    return finish(FinalizeReadSample({trackId, track, mpeg4Sample, useCache || isMpegAudio, isEos, ret}));
+    return LogReadBoundaryResult("ReadSample", trackId, -1,
+        FinalizeReadSample({trackId, track, mpeg4Sample, useCache || isMpegAudio, isEos, ret}));
 }
 
 Status MPEG4DemuxerPlugin::FinalizeReadSample(const ReadSampleFinalizeContext& context)
@@ -6037,10 +6035,6 @@ Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSi
 {
     std::shared_lock<std::shared_mutex> lock(sharedMutex_);
     MediaAVCodec::AVCodecTrace trace(std::string("GetNextSampleSize_") + std::to_string(trackId));
-    const auto finish = [this, trackId](Status result) {
-        LogReadBoundaryResult("GetNextSampleSize", trackId, -1, result);
-        return result;
-    };
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_UNKNOWN, "Not initialized");
     FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track selected");
     FALSE_RETURN_V_MSG_E(TrackIsSelected(trackId), Status::ERROR_INVALID_PARAMETER,
@@ -6055,20 +6049,21 @@ Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSi
 
     auto track = FindTrackById(static_cast<int32_t>(trackId));
     if (MpegAudioPacketParser::IsTrack(track)) {
-        return finish(MpegAudioPacketParser::GetNextSize(*this, trackId, sampleSize));
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, -1,
+            MpegAudioPacketParser::GetNextSize(*this, trackId, sampleSize));
     }
 
     auto sample = std::make_shared<Sample>();
     if (sample == nullptr) {
-        return finish(Status::ERROR_NO_MEMORY);
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, -1, Status::ERROR_NO_MEMORY);
     }
     uint32_t sampleTrackId = trackId;
     const Status ret = HasTrackCache(trackId) ? GetCachedNextSample(trackId, sample) :
         GetDirectNextSample(trackId, sample, sampleTrackId);
-    FALSE_RETURN_V_NOLOG(ret == Status::OK, finish(ret));
+    FALSE_RETURN_V_NOLOG(ret == Status::OK, LogReadBoundaryResult("GetNextSampleSize", trackId, -1, ret));
 
     sampleSize = GetSampleSizeWithCodecConfig(sample, sampleTrackId);
-    return finish(Status::OK);
+    return LogReadBoundaryResult("GetNextSampleSize", trackId, -1, Status::OK);
 }
 
 Status MPEG4DemuxerPlugin::GetCachedNextSample(uint32_t trackId, std::shared_ptr<Sample>& sample)

@@ -4844,9 +4844,7 @@ bool MPEG4AtomParser::ParseJpegDimensions(const uint8_t* data, uint64_t size, in
 Status MPEG4AtomParser::ParseCover(MPEG4Atom currentAtom, uint32_t dataType, uint64_t stringSize, ParseContext* ctx)
 {
     std::string mimeType = GetCoverMimeType(dataType);
-    if (mimeType.empty()) {
-        return Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT;
-    }
+    FALSE_RETURN_V_NOLOG(!mimeType.empty(), Status::ERROR_MPEG4_DEMUXER_UNSUPPORTED_FORMAT);
     FALSE_RETURN_V_MSG_D(CheckBoxDataAllocSize(stringSize, "covr"), Status::ERROR_INVALID_DATA,
         "Invalid cover data size");
     auto coverData = std::make_unique<uint8_t[]>(stringSize);

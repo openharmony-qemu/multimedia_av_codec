@@ -53,16 +53,12 @@ bool ReferenceParserManager::Init()
     createFunc_ = nullptr;
     destroyFunc_ = nullptr;
     void *handler = LoadPluginFile(REFERENCE_LIB_PATH);
-    FALSE_RETURN_V_MSG_D(handler != nullptr, false,
-        "Init failed: component=REFERENCE_PARSER_MANAGER, ret=" PUBLIC_LOG_D32 ", reason=LIBRARY_MISSING",
-        static_cast<int32_t>(Status::ERROR_UNKNOWN));
-    const bool symbolReady = CheckSymbol(handler);
-    if (!symbolReady) {
+    FALSE_RETURN_V_MSG_E(handler != nullptr, false, "Load plugin failed");
+    if (!CheckSymbol(handler)) {
+        MEDIA_LOG_E("Load reference parser failed");
         ::dlclose(handler);
+        return false;
     }
-    FALSE_RETURN_V_MSG_D(symbolReady, false,
-        "Init failed: component=REFERENCE_PARSER_MANAGER, ret=" PUBLIC_LOG_D32 ", reason=SYMBOL_MISSING",
-        static_cast<int32_t>(Status::ERROR_UNKNOWN));
     handler_ = handler;
     return true;
 }
@@ -75,54 +71,55 @@ std::shared_ptr<ReferenceParserManager> ReferenceParserManager::Create(CodecType
         return nullptr;
     }
     loader->referenceParser_ = loader->createFunc_(codecType, IFramePos);
-    FALSE_RETURN_V_MSG_D(loader->referenceParser_ != nullptr, nullptr,
-        "Init failed: component=REFERENCE_PARSER_MANAGER, ret=" PUBLIC_LOG_D32 ", reason=CREATE_FAILED",
-        static_cast<int32_t>(Status::ERROR_UNKNOWN));
+    if (!loader->referenceParser_) {
+        MEDIA_LOG_E("CreateFunc_ fail");
+        return nullptr;
+    }
     return loader;
 }
 
 Status ReferenceParserManager::ParserNalUnits(uint8_t *nalData, int32_t nalDataSize, uint32_t frameId, int64_t dts)
 {
-    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
+    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
     return referenceParser_->ParserNalUnits(nalData, nalDataSize, frameId, dts);
 }
 
 Status ReferenceParserManager::ParserExtraData(uint8_t *extraData, int32_t extraDataSize)
 {
-    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
+    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
     return referenceParser_->ParserExtraData(extraData, extraDataSize);
 }
 
 Status ReferenceParserManager::ParserSdtpData(uint8_t *sdtpData, int32_t sdtpDataSize)
 {
-    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
+    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
     return referenceParser_->ParserSdtpData(sdtpData, sdtpDataSize);
 }
 
 Status ReferenceParserManager::GetFrameLayerInfo(uint32_t frameId, FrameLayerInfo &frameLayerInfo)
 {
-    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
+    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
     return referenceParser_->GetFrameLayerInfo(frameId, frameLayerInfo);
 }
 
 Status ReferenceParserManager::GetFrameLayerInfo(int64_t dts, FrameLayerInfo &frameLayerInfo)
 {
-    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
+    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
     return referenceParser_->GetFrameLayerInfo(dts, frameLayerInfo);
 }
 
 Status ReferenceParserManager::GetGopLayerInfo(uint32_t gopId, GopLayerInfo &gopLayerInfo)
 {
-    FALSE_RETURN_V_MSG_D(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
+    FALSE_RETURN_V_MSG_E(referenceParser_ != nullptr, Status::ERROR_NULL_POINTER, "Reference parser is nullptr");
     return referenceParser_->GetGopLayerInfo(gopId, gopLayerInfo);
 }
 
 void *ReferenceParserManager::LoadPluginFile(const std::string &path)
 {
-    FALSE_RETURN_V_MSG_D(path.length() > 0, nullptr, "Plugin path is invalid");
+    FALSE_RETURN_V_MSG_E(path.length() > 0, nullptr, "Path is invalid");
     auto ptr = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (ptr == nullptr) {
-        MEDIA_LOG_D("Dlopen failed: reason=UNAVAILABLE");
+        MEDIA_LOG_E("Dlopen failed due to %{public}s", ::dlerror());
     }
     return ptr;
 }

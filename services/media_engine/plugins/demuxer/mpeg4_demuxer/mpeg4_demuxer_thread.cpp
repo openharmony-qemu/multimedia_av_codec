@@ -151,9 +151,6 @@ Status MPEG4DemuxerPlugin::SeekToFrameByDts(int32_t trackId, int64_t seekTime,
 {
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
     MediaAVCodec::AVCodecTrace trace("SeekToFrameByDts");
-    const auto finish = [this, seekTime, mode](Status result) {
-        return LogSeekBoundaryResult(seekTime, mode, result);
-    };
     auto start = std::chrono::steady_clock::now();
     auto isTimeout = [timeoutMs, start]() {
         return timeoutMs > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -164,31 +161,31 @@ Status MPEG4DemuxerPlugin::SeekToFrameByDts(int32_t trackId, int64_t seekTime,
     FALSE_RETURN_V_NOLOG(ret == Status::OK, ret);
     ret = EnsureSelectedTracksDense();
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogSeekBoundaryResult(seekTime, mode, ret);
     }
     int64_t startMs = NowMs();
     ResetCacheForSeek();
     SeekToFrameByDtsContext context;
     ret = PrepareSeekToFrameByDts(trackId, seekTime, context);
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogSeekBoundaryResult(seekTime, mode, ret);
     }
     if (isTimeout()) {
-        return finish(Status::ERROR_WAIT_TIMEOUT);
+        return LogSeekBoundaryResult(seekTime, mode, Status::ERROR_WAIT_TIMEOUT);
     }
     ret = PrefetchSeekSampleWithTimeout(context.track, context.sampleIndex, startMs, timeoutMs);
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogSeekBoundaryResult(seekTime, mode, ret);
     }
     if (ConvertTimeScale(context.actualDts, NS_PER_MS * 1000LL, context.trackTimeScale,
         &realSeekTime) != Status::OK) {
-        return finish(Status::ERROR_INVALID_PARAMETER);
+        return LogSeekBoundaryResult(seekTime, mode, Status::ERROR_INVALID_PARAMETER);
     }
     ret = SetReadCursorFromSeek(static_cast<uint32_t>(trackId), context.sampleIndex, mode, false);
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogSeekBoundaryResult(seekTime, mode, ret);
     }
-    return finish(isTimeout() ? Status::ERROR_WAIT_TIMEOUT : Status::OK);
+    return LogSeekBoundaryResult(seekTime, mode, isTimeout() ? Status::ERROR_WAIT_TIMEOUT : Status::OK);
 }
 
 Status MPEG4DemuxerPlugin::SeekToStartInternal()
@@ -734,10 +731,6 @@ Status MPEG4DemuxerPlugin::ReadSample(uint32_t trackId, std::shared_ptr<AVBuffer
 {
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
     MediaAVCodec::AVCodecTrace trace(std::string("ReadSample_timeout_") + std::to_string(trackId));
-    const auto finish = [this, trackId, timeout](Status result) {
-        LogReadBoundaryResult("ReadSample", trackId, timeout, result);
-        return result;
-    };
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
     FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
     FALSE_RETURN_V_MSG_E(TrackIsSelected(trackId), Status::ERROR_INVALID_PARAMETER, "Track has not been selected");
@@ -753,48 +746,45 @@ Status MPEG4DemuxerPlugin::ReadSample(uint32_t trackId, std::shared_ptr<AVBuffer
     isPauseReadPacket_.store(false, std::memory_order_release);
     trackId_.store(trackId, std::memory_order_release);
     if (!HasTrackCache(trackId) && timeout == 0) {
-        return finish(Status::ERROR_WAIT_TIMEOUT);
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, Status::ERROR_WAIT_TIMEOUT);
     }
 
     Status ret = EnsureReadLoopStarted();
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, ret);
     }
     ret = WaitForLoop(trackId, timeout);
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, ret);
     }
 
     std::lock_guard<std::mutex> lockTrack(*trackMtx_[trackId].get());
     auto mpeg4Sample = FrontTrackCache(trackId);
     if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr) {
-        return finish(Status::ERROR_NULL_POINTER);
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, Status::ERROR_NULL_POINTER);
     }
 
     if ((mpeg4Sample->sample->flag & Sample::SampleFlag::EOS) != 0) {
-        return finish(HandleReadSampleEos(trackId, outBuffer, false));
+        return LogReadBoundaryResult("ReadSample", trackId, timeout,
+            HandleReadSampleEos(trackId, outBuffer, false));
     }
 
     ret = WriteBuffer(trackId, outBuffer, mpeg4Sample);
     if (ret == Status::ERROR_NOT_ENOUGH_DATA) {
-        return finish(Status::OK);
+        return LogReadBoundaryResult("ReadSample", trackId, timeout, Status::OK);
     } else if (ret == Status::OK) {
         ConsumeFrontCachedSample(trackId);
     }
     if (ret == Status::ERROR_PACKET_CONVERT_FAILED) {
         ret = SkipPacketAfterPacketConvertError("ReadSample_async", trackId, mpeg4Sample, true, false);
     }
-    return finish(ret);
+    return LogReadBoundaryResult("ReadSample", trackId, timeout, ret);
 }
 
 Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSize, uint32_t timeout)
 {
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
     MediaAVCodec::AVCodecTrace trace(std::string("GetNextSampleSize_timeout_") + std::to_string(trackId));
-    const auto finish = [this, trackId, timeout](Status result) {
-        LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, result);
-        return result;
-    };
     MEDIA_LOG_D("In, track " PUBLIC_LOG_D32, trackId);
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_UNKNOWN, "Plugin has not been initialized");
     FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
@@ -810,28 +800,28 @@ Status MPEG4DemuxerPlugin::GetNextSampleSize(uint32_t trackId, int32_t &sampleSi
     isPauseReadPacket_.store(false, std::memory_order_release);
     trackId_.store(trackId, std::memory_order_release);
     if (!HasTrackCache(trackId) && timeout == 0) {
-        return finish(Status::ERROR_WAIT_TIMEOUT);
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::ERROR_WAIT_TIMEOUT);
     }
 
     Status ret = EnsureReadLoopStarted();
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, ret);
     }
     ret = WaitForLoop(trackId, timeout);
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, ret);
     }
 
     std::lock_guard<std::mutex> lockTrack(*trackMtx_[trackId].get());
     auto mpeg4Sample = FrontTrackCache(trackId);
     if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr) {
-        return finish(Status::ERROR_NULL_POINTER);
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::ERROR_NULL_POINTER);
     }
     if ((mpeg4Sample->sample->flag & Sample::SampleFlag::EOS) != 0) {
-        return finish(Status::END_OF_STREAM);
+        return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::END_OF_STREAM);
     }
     sampleSize = GetSampleSizeWithCodecConfig(mpeg4Sample->sample, trackId);
-    return finish(Status::OK);
+    return LogReadBoundaryResult("GetNextSampleSize", trackId, timeout, Status::OK);
 }
 
 Status MPEG4DemuxerPlugin::Pause()
@@ -1566,10 +1556,10 @@ void MPEG4DemuxerPlugin::LogConvertFailureSummary(uint32_t trackId, bool async, 
     }
 }
 
-void MPEG4DemuxerPlugin::LogReadBoundaryResult(const char* api, uint32_t trackId, int64_t timeoutMs, Status ret)
+Status MPEG4DemuxerPlugin::LogReadBoundaryResult(const char* api, uint32_t trackId, int64_t timeoutMs, Status ret)
 {
     if (ret == Status::ERROR_PACKET_CONVERT_FAILED) {
-        return;
+        return ret;
     }
     if (ret == Status::OK || ret == Status::END_OF_STREAM || ret == Status::ERROR_WRONG_STATE) {
         detail::FailureLogState& state = GetReadFailureLogState(api);
@@ -1579,17 +1569,17 @@ void MPEG4DemuxerPlugin::LogReadBoundaryResult(const char* api, uint32_t trackId
         if (IsReadSampleApi(api)) {
             LogConvertFailureSummary(trackId, IsAsyncReadApi(api), ret != Status::OK);
         }
-        return;
+        return ret;
     }
     if (ret == Status::ERROR_AGAIN || ret == Status::ERROR_NOT_ENOUGH_DATA) {
         detail::FailureLogState& state = GetReadFailureLogState(api);
         if (state.summaryPending.load(std::memory_order_acquire)) {
             LogReadFailureSummary(state);
         }
-        return;
+        return ret;
     }
     if (ret == Status::ERROR_WAIT_TIMEOUT && timeoutMs == 0) {
-        return;
+        return ret;
     }
 
     detail::FailureLogState& state = GetReadFailureLogState(api);
@@ -1598,19 +1588,20 @@ void MPEG4DemuxerPlugin::LogReadBoundaryResult(const char* api, uint32_t trackId
     state.lastRet = ret;
     state.summaryPending.store(true, std::memory_order_release);
     if (!DemuxerLog::ShouldEmitRateLimited(state.rateLimit, DemuxerLog::CurrentTimeMs())) {
-        return;
+        return ret;
     }
     if (ret == Status::ERROR_WAIT_TIMEOUT) {
         MEDIA_LOG_E("Read timeout: trackId=" PUBLIC_LOG_U32 ", timeoutMs=" PUBLIC_LOG_D64
             ", ret=" PUBLIC_LOG_D32 ", count=" PUBLIC_LOG_U32 ", windowMs=" PUBLIC_LOG_D64,
             trackId, timeoutMs, static_cast<int32_t>(ret), state.rateLimit.total,
             DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS);
-        return;
+        return ret;
     }
     MEDIA_LOG_E("Read failed: trackId=" PUBLIC_LOG_U32 ", timeoutMs=" PUBLIC_LOG_D64
         ", ret=" PUBLIC_LOG_D32 ", count=" PUBLIC_LOG_U32 ", windowMs=" PUBLIC_LOG_D64,
         trackId, timeoutMs, static_cast<int32_t>(ret), state.rateLimit.total,
         DemuxerLog::DEFAULT_RATE_LIMIT_WINDOW_MS);
+    return ret;
 }
 
 void MPEG4DemuxerPlugin::RecordConvertFailure(const char* api, uint32_t trackId,
@@ -1657,10 +1648,6 @@ Status MPEG4DemuxerPlugin::ReadSampleZeroCopy(uint32_t trackId, std::shared_ptr<
 {
     std::lock_guard<std::shared_mutex> lock(sharedMutex_);
     MediaAVCodec::AVCodecTrace trace(std::string("ReadSampleZeroCopy_timeout_") + std::to_string(trackId));
-    const auto finish = [this, trackId, timeout](Status result) {
-        LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, result);
-        return result;
-    };
     FALSE_RETURN_V_MSG_E(inited_, Status::ERROR_NULL_POINTER, "Plugin has not been initialized");
     FALSE_RETURN_V_MSG_E(!selectedTrackIds_.empty(), Status::ERROR_INVALID_OPERATION, "No track has been selected");
     FALSE_RETURN_V_MSG_E(TrackIsSelected(trackId), Status::ERROR_INVALID_PARAMETER, "Track has not been selected");
@@ -1676,26 +1663,27 @@ Status MPEG4DemuxerPlugin::ReadSampleZeroCopy(uint32_t trackId, std::shared_ptr<
     isPauseReadPacket_.store(false, std::memory_order_release);
     trackId_.store(trackId, std::memory_order_release);
     if (!HasTrackCache(trackId) && timeout == 0) {
-        return finish(Status::ERROR_WAIT_TIMEOUT);
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, Status::ERROR_WAIT_TIMEOUT);
     }
 
     Status ret = EnsureReadLoopStarted();
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, ret);
     }
     ret = WaitForLoop(trackId, timeout);
     if (ret != Status::OK) {
-        return finish(ret);
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, ret);
     }
 
     std::lock_guard<std::mutex> lockTrack(*trackMtx_[trackId].get());
     auto mpeg4Sample = FrontTrackCache(trackId);
     if (mpeg4Sample == nullptr || mpeg4Sample->sample == nullptr) {
-        return finish(Status::ERROR_NULL_POINTER);
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, Status::ERROR_NULL_POINTER);
     }
 
     if ((mpeg4Sample->sample->flag & Sample::SampleFlag::EOS) != 0) {
-        return finish(HandleReadSampleEos(trackId, outBuffer, true));
+        return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout,
+            HandleReadSampleEos(trackId, outBuffer, true));
     }
 
     ret = WriteSampleMemory(trackId, outBuffer, mpeg4Sample);
@@ -1705,7 +1693,7 @@ Status MPEG4DemuxerPlugin::ReadSampleZeroCopy(uint32_t trackId, std::shared_ptr<
     if (ret == Status::ERROR_PACKET_CONVERT_FAILED) {
         ret = SkipPacketAfterPacketConvertError("ReadSampleZeroCopy", trackId, mpeg4Sample, true, true);
     }
-    return finish(ret);
+    return LogReadBoundaryResult("ReadSampleZeroCopy", trackId, timeout, ret);
 }
 
 void MPEG4DemuxerPlugin::ConsumeFrontCachedSample(uint32_t trackId)
