@@ -151,6 +151,9 @@ Status DemuxerDataReader::FillReadCache(int64_t offset)
         ++count;
         std::this_thread::sleep_for(std::chrono::microseconds(READ_RETRY_SLEEP_TIME_US));
     }
+    MEDIA_LOG_D("FillReadCache retries: count=%{public}u ret=%{public}d offset=%{public}" PRId64
+        " hasProgress=%{public}d", count, static_cast<int32_t>(ret), offset,
+        static_cast<int32_t>(hasProgress));
     ret = hasProgress ? Status::OK : ret;
     FALSE_RETURN_V_MSG_D(ret == Status::OK, ret,
         "Read data failed: offsetBytes=" PUBLIC_LOG_D64 ", sizeBytes=" PUBLIC_LOG_ZU ", ret=" PUBLIC_LOG_D32,
