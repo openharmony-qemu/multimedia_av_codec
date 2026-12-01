@@ -90,7 +90,7 @@ private:
                 subtitle = stream.streamId;
             }
         }
-        if (video != -1) {
+        if (video != -1 || audio != -1) {
             plugin->SetDefaultStreamId(video, audio, subtitle);
             videoId_.store(video);
             selected_.store(true);

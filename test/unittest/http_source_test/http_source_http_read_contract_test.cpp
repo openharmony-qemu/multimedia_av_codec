@@ -42,7 +42,29 @@ constexpr size_t HANDOFF_RESOURCE_SIZE = 64 * KIB;
 constexpr char MP4_FIXTURE[] = "segment_base/media-video-1.mp4";
 constexpr char FORMAL_MP4_FIXTURE[] = "segment_base/media-video-2.mp4";
 constexpr char FLV_FIXTURE[] = "h264.flv";
+constexpr char TAIL_MOOV_FIXTURE[] = "dewu.mp4";
+constexpr char NON_INTERLEAVED_FIXTURE[] = "ROTATE_NONE_ut.mp4";
 constexpr char MEDIA_PATH[] = "media";
+
+struct Mp4Region {
+    size_t offset;
+    size_t size;
+};
+
+// Top-level MP4 box offsets and packet positions measured from the complete deployed files.
+constexpr size_t TAIL_MOOV_FILE_SIZE = 67817172;
+constexpr Mp4Region TAIL_MOOV {67794184, 22988};
+constexpr Mp4Region INTERLEAVED_FIRST_AUDIO {48, 448};
+constexpr Mp4Region INTERLEAVED_FIRST_VIDEO {120680, 404410};
+constexpr Mp4Region INTERLEAVED_NEXT_AUDIO {24488, 610};
+constexpr Mp4Region INTERLEAVED_NEXT_VIDEO {525090, 268207};
+constexpr size_t NON_INTERLEAVED_FILE_SIZE = 2867847;
+constexpr Mp4Region FRONT_MOOV {24, 1960};
+constexpr Mp4Region NON_INTERLEAVED_FIRST_VIDEO {3232, 139371};
+constexpr Mp4Region NON_INTERLEAVED_FIRST_AUDIO {2859462, 185};
+constexpr Mp4Region NON_INTERLEAVED_NEXT_VIDEO {142603, 164286};
+constexpr size_t BOX_TYPE_OFFSET = 4;
+constexpr std::string_view MOOV_BOX_TYPE = "moov";
 } // namespace
 
 class HttpReadContractTest : public ReadContractTest {
@@ -78,6 +100,14 @@ protected:
     {
         ASSERT_EQ(plugin_->SeekTo(offset, manualSeek), Status::OK);
         ASSERT_NO_FATAL_FAILURE(ExpectBytes(STREAM_ID, offset, bytes.substr(offset, NEXT_READ)));
+    }
+
+    void SeekAndReadMp4Region(std::string_view bytes, const Mp4Region& region)
+    {
+        SCOPED_TRACE(region.offset);
+        ASSERT_LE(region.offset + region.size, bytes.size());
+        ASSERT_EQ(plugin_->SeekTo(region.offset, false), Status::OK);
+        ASSERT_NO_FATAL_FAILURE(ExpectBytes(STREAM_ID, region.offset, bytes.substr(region.offset, region.size)));
     }
 
     void ExpectShortTailAndEos(const std::string& bytes)
@@ -200,7 +230,7 @@ HWTEST_P(HttpReadContractTest, SnifferHandoffReadsOnlyFormalResponse, TestSize.L
 
 HWTEST_P(HttpReadContractTest, BackwardSeekAndManualResetReadCorrectRegions, TestSize.Level1)
 {
-    const auto bytes = LoadFixture("dewu.mp4").substr(0, LONG_RESOURCE_SIZE);
+    const auto bytes = LoadFixture(TAIL_MOOV_FIXTURE).substr(0, LONG_RESOURCE_SIZE);
     ASSERT_EQ(bytes.size(), LONG_RESOURCE_SIZE);
     ASSERT_NO_FATAL_FAILURE(OpenResource(bytes));
 
@@ -224,6 +254,45 @@ HWTEST_P(HttpReadContractTest, BackwardSeekAndManualResetReadCorrectRegions, Tes
     // The manual target is already cached by the auxiliary link, but a manual seek resets dual mode.
     ASSERT_NO_FATAL_FAILURE(SeekAndRead(bytes, MANUAL_SEEK_OFFSET, true));
     EXPECT_TRUE(WasRequestedAt(MANUAL_SEEK_OFFSET));
+}
+
+HWTEST_P(HttpReadContractTest, TailMoovInterleavedMp4ReadsActualBoxAndSampleOffsets, TestSize.Level1)
+{
+    const auto bytes = LoadFixture(TAIL_MOOV_FIXTURE);
+    ASSERT_EQ(bytes.size(), TAIL_MOOV_FILE_SIZE);
+    ASSERT_EQ(std::string_view(bytes).substr(TAIL_MOOV.offset + BOX_TYPE_OFFSET, MOOV_BOX_TYPE.size()), MOOV_BOX_TYPE);
+    ASSERT_NO_FATAL_FAILURE(OpenResource(bytes));
+
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, TAIL_MOOV));
+    EXPECT_TRUE(WasRequestedAt(TAIL_MOOV.offset));
+
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, INTERLEAVED_FIRST_AUDIO));
+    EXPECT_TRUE(WasRequestedAt(INTERLEAVED_FIRST_AUDIO.offset));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, INTERLEAVED_FIRST_VIDEO));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, INTERLEAVED_NEXT_AUDIO));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, INTERLEAVED_NEXT_VIDEO));
+}
+
+HWTEST_P(HttpReadContractTest, FrontMoovNonInterleavedMp4ReusesCachedTrackOffsets, TestSize.Level1)
+{
+    const auto bytes = LoadFixture(NON_INTERLEAVED_FIXTURE);
+    ASSERT_EQ(bytes.size(), NON_INTERLEAVED_FILE_SIZE);
+    ASSERT_EQ(std::string_view(bytes).substr(FRONT_MOOV.offset + BOX_TYPE_OFFSET, MOOV_BOX_TYPE.size()), MOOV_BOX_TYPE);
+    ASSERT_NO_FATAL_FAILURE(OpenResource(bytes));
+
+    // Wait for the entire small file to be cached so both backends take the same warm seek path.
+    ASSERT_TRUE(SnifferTest::WaitFor([this] {
+        PlaybackInfo info {};
+        return plugin_->GetPlaybackInfo(info) == Status::OK && !info.isDownloading;
+    }));
+    const auto offsetsBeforeSeek = RequestOffsets(MEDIA_PATH);
+    ASSERT_FALSE(offsetsBeforeSeek.empty());
+
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, FRONT_MOOV));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, NON_INTERLEAVED_FIRST_VIDEO));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, NON_INTERLEAVED_FIRST_AUDIO));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, NON_INTERLEAVED_NEXT_VIDEO));
+    EXPECT_EQ(RequestOffsets(MEDIA_PATH), offsetsBeforeSeek);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, HttpReadContractTest, testing::Values(Transport::CURL, Transport::LOADER),

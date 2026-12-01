@@ -343,7 +343,8 @@ void ReadContractTest::ExpectBytes(int32_t streamId, uint64_t offset, std::strin
     size_t verified = 0;
     while (verified < expected.size()) {
         SCOPED_TRACE(offset + verified);
-        const auto result = ReadAvailable(streamId, offset + verified, std::min(IO_CHUNK_SIZE, expected.size() - verified));
+        const auto requestSize = std::min(IO_CHUNK_SIZE, expected.size() - verified);
+        const auto result = ReadAvailable(streamId, offset + verified, requestSize);
         ASSERT_EQ(result.status, Status::OK);
         ASSERT_EQ(result.streamId, streamId);
         ASSERT_FALSE(result.bytes.empty());
