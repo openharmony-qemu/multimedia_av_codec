@@ -51,8 +51,8 @@ protected:
         auto key = LoadFixture("test_hls/enc.key");
         ASSERT_FALSE(manifest.empty());
         ASSERT_EQ(key.size(), AES_BLOCK_SIZE);
-        first_ = LoadAesFixture("seg-1.ts");
-        second_ = LoadAesFixture("seg-2.ts");
+        first_ = LoadAesFixture("seg-1.mpegts");
+        second_ = LoadAesFixture("seg-2.mpegts");
         padding_ = LoadAesFixture("pkcs7-padding.bin");
         ASSERT_EQ(first_.size() + padding_.size(), static_cast<size_t>(FIRST_RANGE_LENGTH));
         ASSERT_EQ(second_.size() + padding_.size(), static_cast<size_t>(SECOND_RANGE_LENGTH));
@@ -147,7 +147,7 @@ HWTEST_P(HlsAesReadContractTest, ExplicitIvReturnsDecryptedTransportStream, Test
 HWTEST_P(HlsAesReadContractTest, SequenceIvDecryptsBothSegmentsAndAfterSeek, TestSize.Level1)
 {
     ASSERT_NO_FATAL_FAILURE(Prepare("aes-implicit.m3u8"));
-    ASSERT_NO_FATAL_FAILURE(RegisterCipherSegments(LoadAesFixture("implicit-1.ts"), LoadAesFixture("implicit-2.ts")));
+    ASSERT_NO_FATAL_FAILURE(RegisterCipherSegments(LoadAesFixture("implicit-1.bin"), LoadAesFixture("implicit-2.bin")));
     ASSERT_NO_FATAL_FAILURE(OpenTs());
     const auto id = SelectedVideoId();
     ASSERT_NO_FATAL_FAILURE(ReadOrdinarySegments(id));
@@ -180,7 +180,7 @@ HWTEST_P(HlsAesReadContractTest, MethodNoneReturnsUnencryptedNextSegment, TestSi
 HWTEST_P(HlsAesReadContractTest, EncryptedByteRangesRemoveSegmentPadding, TestSize.Level1)
 {
     ASSERT_NO_FATAL_FAILURE(Prepare("aes-byterange.m3u8"));
-    auto cipher = LoadAesFixture("aes-combined.ts");
+    auto cipher = LoadAesFixture("aes-combined.bin");
     ASSERT_EQ(cipher.size(), static_cast<size_t>(FIRST_RANGE_LENGTH + SECOND_RANGE_LENGTH));
     Register(RANGED_MEDIA_PATH, std::move(cipher));
     ASSERT_NO_FATAL_FAILURE(OpenTs());

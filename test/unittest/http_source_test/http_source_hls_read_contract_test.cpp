@@ -602,8 +602,8 @@ HWTEST_P(HlsReadContractTest, SeparatedTsReadsDistinctAudioAndVideo, TestSize.Le
     ASSERT_NO_FATAL_FAILURE(RegisterManifest(VIDEO_PLAYLIST, "separated-ts-media.m3u8"));
     ASSERT_NO_FATAL_FAILURE(RegisterManifest(AUDIO_PLAYLIST, "separated-ts-media.m3u8"));
     const std::string fixtureDir = HLS_MANIFEST_FIXTURES;
-    first_ = LoadFixture(fixtureDir + "separated-ts-video.ts");
-    const auto audio = LoadFixture(fixtureDir + "separated-ts-audio.ts");
+    first_ = LoadFixture(fixtureDir + "separated-ts-video.mpegts");
+    const auto audio = LoadFixture(fixtureDir + "separated-ts-audio.mpegts");
     ASSERT_GT(first_.size(), PROBE_BYTES);
     ASSERT_GT(audio.size(), PROBE_BYTES);
     ASSERT_NE(Prefix(first_), Prefix(audio));

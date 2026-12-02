@@ -2013,18 +2013,18 @@
             <option name="push" value="video_res/http_source_read/hls/ranged-ts.m3u8 -> /data/test/media/http_source_read/hls" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/separated-ts-master.m3u8 -> /data/test/media/http_source_read/hls" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/separated-ts-media.m3u8 -> /data/test/media/http_source_read/hls" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/separated-ts-video.ts -> /data/test/media/http_source_read/hls" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/separated-ts-audio.ts -> /data/test/media/http_source_read/hls" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/separated-ts-video.mpegts -> /data/test/media/http_source_read/hls" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/separated-ts-audio.mpegts -> /data/test/media/http_source_read/hls" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/aes/aes.m3u8 -> /data/test/media/http_source_read/hls/aes" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/aes/aes-implicit.m3u8 -> /data/test/media/http_source_read/hls/aes" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/aes/aes-clear.m3u8 -> /data/test/media/http_source_read/hls/aes" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/aes/aes-byterange.m3u8 -> /data/test/media/http_source_read/hls/aes" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/aes/seg-1.ts -> /data/test/media/http_source_read/hls/aes" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/aes/seg-2.ts -> /data/test/media/http_source_read/hls/aes" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/aes/implicit-1.ts -> /data/test/media/http_source_read/hls/aes" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/aes/implicit-2.ts -> /data/test/media/http_source_read/hls/aes" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/aes/seg-1.mpegts -> /data/test/media/http_source_read/hls/aes" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/aes/seg-2.mpegts -> /data/test/media/http_source_read/hls/aes" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/aes/implicit-1.bin -> /data/test/media/http_source_read/hls/aes" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/aes/implicit-2.bin -> /data/test/media/http_source_read/hls/aes" src="res"/>
             <option name="push" value="video_res/http_source_read/hls/aes/pkcs7-padding.bin -> /data/test/media/http_source_read/hls/aes" src="res"/>
-            <option name="push" value="video_res/http_source_read/hls/aes/aes-combined.ts -> /data/test/media/http_source_read/hls/aes" src="res"/>
+            <option name="push" value="video_res/http_source_read/hls/aes/aes-combined.bin -> /data/test/media/http_source_read/hls/aes" src="res"/>
             <option name="push" value="video_res/http_source_read/dash/audio-only.mpd -> /data/test/media/http_source_read/dash" src="res"/>
             <option name="push" value="video_res/http_source_read/dash/base-url-without-init.mpd -> /data/test/media/http_source_read/dash" src="res"/>
             <option name="push" value="video_res/http_source_read/dash/segment-list-timeline.mpd -> /data/test/media/http_source_read/dash" src="res"/>
