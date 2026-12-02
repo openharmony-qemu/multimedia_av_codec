@@ -34,6 +34,7 @@ namespace SFD {
 
 class MockNaluAnalyzer : public INaluAnalyzer {
 public:
+    explicit MockNaluAnalyzer(SFDCodecType codecType) : codecType_(codecType) {}
     void SetAuxInfoCallback(OnStreamAuxInfoParsed callback) override { callback_ = callback; }
     bool IsNonReferenceFrame(const std::shared_ptr<AVBuffer>& inputBuffer) override
     {
@@ -55,7 +56,6 @@ public:
         uint8_t nalRefIdc = (naluHeader >> 5) & 0x03;
         return nalRefIdc == 0;
     }
-
     // Test hook: directly invoke the stored callback to simulate SO library trigger.
     void InvokeAuxInfoCallback(const StreamAuxInfo& info)
     {
