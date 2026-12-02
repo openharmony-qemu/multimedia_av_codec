@@ -237,7 +237,7 @@ int32_t HEncoder::EnableEncoderParamsFeedback(const Format &format)
         HLOGE("configure encoder params feedback[%d] failed", enableParamsFeedback);
         return AVCS_ERR_INVALID_VAL;
     }
-    HLOGI("configure encoder params feedback[%d] success", enableParamsFeedback);
+    HLOGD("configure encoder params feedback[%d] success", enableParamsFeedback);
     return AVCS_ERR_OK;
 }
 
@@ -261,7 +261,7 @@ int32_t HEncoder::EnableFrameQPMap(const Format &format)
         HLOGE("enable encoder frame qp map[%d] failed", enableQPMap);
         return AVCS_ERR_INVALID_VAL;
     }
-    HLOGI("enable encoder frame qp map[%d] success", enableQPMap);
+    HLOGD("enable encoder frame qp map[%d] success", enableQPMap);
     enableQPMap_ = true;
     return AVCS_ERR_OK;
 }
@@ -346,7 +346,7 @@ int32_t HEncoder::SetQpRange(const Format &format, bool isCfg)
         HLOGE("set qp range (%d~%d) failed", minQp, maxQp);
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("set qp range (%d~%d) succ", minQp, maxQp);
+    HLOGD("set qp range (%d~%d) succ", minQp, maxQp);
     return AVCS_ERR_OK;
 }
 
@@ -392,7 +392,7 @@ int32_t HEncoder::SetTemperalLayer(const Format &format)
         HLOGE("set temporal layer param failed");
         return AVCS_ERR_UNKNOWN;
     }
-    HLOGI("set temporal layer param %d succ", temperalLayerParam.layerCnt);
+    HLOGD("set temporal layer param %d succ", temperalLayerParam.layerCnt);
     enableTSVC_ = true;
     return AVCS_ERR_OK;
 }
@@ -473,7 +473,7 @@ int HEncoder::SetCodecScenario(const Format &format)
     if (!SetParameter(OMX_IndexParamCodecScenario, config)) {
         HLOGW("failed to set OMX_IndexParamOperatingRate");
     }
-    HLOGI("set codec Scenario %d succ", scenario) ;
+    HLOGD("set codec Scenario %d succ", scenario) ;
     return AVCS_ERR_OK;
 }
 
