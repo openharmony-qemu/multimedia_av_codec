@@ -225,6 +225,13 @@ void SurfaceEncoderAdapter::ConfigureEnableFormat(MediaAVCodec::Format &format, 
             format.PutIntValue(Tag::VIDEO_ENCODER_ENABLE_WATERMARK, enableWatermark);
         }
     }
+    if (meta->Find(Tag::VIDEO_ENCODER_IGNORE_ROI_PARAMS) != meta->end()) {
+        bool ignoreRoiParams = false;
+        if (meta->Get<Tag::VIDEO_ENCODER_IGNORE_ROI_PARAMS>(ignoreRoiParams)) {
+            MEDIA_LOG_I("ConfigureEnableFormat set ignoreRoiParams(%{public}d)", ignoreRoiParams);
+            format.PutIntValue(Tag::VIDEO_ENCODER_IGNORE_ROI_PARAMS, ignoreRoiParams);
+        }
+    }
 }
 
 Status SurfaceEncoderAdapter::Configure(const std::shared_ptr<Meta> &meta)
