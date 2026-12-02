@@ -160,6 +160,8 @@ Status AudioG711aDecoderPlugin::QueueOutputBuffer(std::shared_ptr<AVBuffer> &out
     std::lock_guard<std::mutex> lock(avMutex_);
     if (outputBuffer->flag_ == MediaAVCodec::AVCODEC_BUFFER_FLAG_EOS) {
         SetOutputBasicInfo(outputBuffer);
+        decodeBytes_ = 0;
+        decodeInput_.clear();
         return Status::END_OF_STREAM;
     }
     if (decodeBytes_ > 0) {
@@ -187,6 +189,8 @@ Status AudioG711aDecoderPlugin::Reset()
 {
     std::lock_guard<std::mutex> lock(avMutex_);
     audioParameter_.Clear();
+    decodeBytes_ = 0;
+    decodeInput_.clear();
     return Status::OK;
 }
 
@@ -199,6 +203,9 @@ Status AudioG711aDecoderPlugin::Release()
 Status AudioG711aDecoderPlugin::Flush()
 {
     std::lock_guard<std::mutex> lock(avMutex_);
+    decodeBytes_ = 0;
+    decodeInput_.clear();
+    pts_ = 0;
     return Status::OK;
 }
 

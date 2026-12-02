@@ -93,7 +93,8 @@ public:
                 return;
             }
 
-            OH_AVMemory *data = GetInputData(codec_, index, buffer);
+            OHOS::sptr<OH_AVMemory> keepAlive;
+            OH_AVMemory *data = GetInputData(codec_, index, buffer, keepAlive);
             callback_.onNeedInputData(codec_, index, data, userData_);
         }
     }
@@ -112,7 +113,8 @@ public:
             struct OH_AVCodecBufferAttr bufferAttr { info.presentationTimeUs, info.size, info.offset, flag };
             bufferAttr.flags = flag;
             // The bufferInfo lifecycle is controlled by the current function stack
-            OH_AVMemory *data = GetOutputData(codec_, index, buffer);
+            OHOS::sptr<OH_AVMemory> keepAlive;
+            OH_AVMemory *data = GetOutputData(codec_, index, buffer, keepAlive);
             callback_.onNeedOutputData(codec_, index, data, &bufferAttr, userData_);
         }
     }
@@ -124,7 +126,8 @@ public:
     }
 
 private:
-    OH_AVMemory *GetInputData(struct OH_AVCodec *codec, uint32_t index, std::shared_ptr<AVSharedMemory> memory)
+    OH_AVMemory *GetInputData(struct OH_AVCodec *codec, uint32_t index, std::shared_ptr<AVSharedMemory> memory,
+        OHOS::sptr<OH_AVMemory> &keepAlive)
     {
         CHECK_AND_RETURN_RET_LOG(codec != nullptr, nullptr, "input codec is nullptr!");
         CHECK_AND_RETURN_RET_LOG(codec->magic_ == AVMagic::AVCODEC_MAGIC_AUDIO_ENCODER, nullptr, "magic error!");
@@ -136,6 +139,7 @@ private:
         std::unique_lock<std::shared_mutex> lock(audioEncObj->memoryObjListMutex_);
         for (auto &memoryObj : audioEncObj->memoryObjList_) {
             if (memoryObj->IsEqualMemory(memory)) {
+                keepAlive = memoryObj;
                 return reinterpret_cast<OH_AVMemory *>(memoryObj.GetRefPtr());
             }
         }
@@ -144,10 +148,12 @@ private:
         CHECK_AND_RETURN_RET_LOG(object != nullptr, nullptr, "failed to new OH_AVMemory");
 
         audioEncObj->memoryObjList_.push_back(object);
+        keepAlive = object;
         return reinterpret_cast<OH_AVMemory *>(object.GetRefPtr());
     }
 
-    OH_AVMemory *GetOutputData(struct OH_AVCodec *codec, uint32_t index, std::shared_ptr<AVSharedMemory> memory)
+    OH_AVMemory *GetOutputData(struct OH_AVCodec *codec, uint32_t index, std::shared_ptr<AVSharedMemory> memory,
+        OHOS::sptr<OH_AVMemory> &keepAlive)
     {
         CHECK_AND_RETURN_RET_LOG(codec != nullptr, nullptr, "input codec is nullptr!");
         CHECK_AND_RETURN_RET_LOG(codec->magic_ == AVMagic::AVCODEC_MAGIC_AUDIO_ENCODER, nullptr, "magic error!");
@@ -159,6 +165,7 @@ private:
         std::unique_lock<std::shared_mutex> lock(audioEncObj->memoryObjListMutex_);
         for (auto &memoryObj : audioEncObj->memoryObjList_) {
             if (memoryObj->IsEqualMemory(memory)) {
+                keepAlive = memoryObj;
                 return reinterpret_cast<OH_AVMemory *>(memoryObj.GetRefPtr());
             }
         }
@@ -167,6 +174,7 @@ private:
         CHECK_AND_RETURN_RET_LOG(object != nullptr, nullptr, "failed to new OH_AVMemory");
 
         audioEncObj->memoryObjList_.push_back(object);
+        keepAlive = object;
         return reinterpret_cast<OH_AVMemory *>(object.GetRefPtr());
     }
 

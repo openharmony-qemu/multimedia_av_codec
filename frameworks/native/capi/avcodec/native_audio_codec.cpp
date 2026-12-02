@@ -55,7 +55,13 @@ struct AudioCodecObject : public OH_AVCodec {
     std::atomic<bool> isStop_ = false;
     std::atomic<bool> isEOS_ = false;
     std::shared_mutex memoryObjListMutex_;
+    std::shared_mutex callbackMutex_;
 };
+
+namespace {
+// Serialize Destroy calls so that two concurrent Destroy on the same handle cannot both pass magic check.
+std::mutex g_audioCodecDestroyMutex;
+} // namespace
 
 OH_AVBuffer *GetTransData(struct OH_AVCodec *codec, uint32_t index, std::shared_ptr<AVBuffer> buffer)
 {
@@ -213,14 +219,22 @@ struct OH_AVCodec *OH_AudioCodec_CreateByName(const char *name)
 OH_AVErrCode OH_AudioCodec_Destroy(struct OH_AVCodec *codec)
 {
     CHECK_AND_RETURN_RET_LOG(codec != nullptr, AV_ERR_INVALID_VAL, "input codec is nullptr!");
+    std::lock_guard<std::mutex> destroyLock(g_audioCodecDestroyMutex);
     CHECK_AND_RETURN_RET_LOG(codec->magic_ == AVMagic::AVCODEC_MAGIC_AUDIO_CODEC, AV_ERR_INVALID_VAL, "magic error!");
     ApiMetricsReporter apiTimeReporter("AVCodecKit.OH_AudioCodec_Destroy.Time", TIMES);
 
     struct AudioCodecObject *audioCodecObj = reinterpret_cast<AudioCodecObject *>(codec);
     AVCODEC_LOGI("OH_AudioCodec_Destroy enter");
+    // Invalidate the handle before delete so a repeated Destroy fails the magic check instead of double-free.
+    codec->magic_ = AVMagic::AVCODEC_MAGIC_INVALID_ENTITY;
     if (audioCodecObj != nullptr && audioCodecObj->audioCodec_ != nullptr) {
-        if (audioCodecObj->callback_ != nullptr) {
-            audioCodecObj->callback_->StopCallback();
+        std::shared_ptr<NativeAudioCodec> callback;
+        {
+            std::shared_lock<std::shared_mutex> lock(audioCodecObj->callbackMutex_);
+            callback = audioCodecObj->callback_;
+        }
+        if (callback != nullptr) {
+            callback->StopCallback();
         }
         {
             std::lock_guard<std::shared_mutex> lock(audioCodecObj->memoryObjListMutex_);
@@ -461,9 +475,13 @@ OH_AVErrCode OH_AudioCodec_RegisterCallback(OH_AVCodec *codec, OH_AVCodecCallbac
     struct AudioCodecObject *audioCodecObj = reinterpret_cast<AudioCodecObject *>(codec);
     CHECK_AND_RETURN_RET_LOG(audioCodecObj->audioCodec_ != nullptr, AV_ERR_INVALID_VAL, "audioCodec_ is nullptr!");
 
-    audioCodecObj->callback_ = std::make_shared<NativeAudioCodec>(codec, callback, userData);
+    auto newCallback = std::make_shared<NativeAudioCodec>(codec, callback, userData);
+    {
+        std::unique_lock<std::shared_mutex> lock(audioCodecObj->callbackMutex_);
+        audioCodecObj->callback_ = newCallback;
+    }
 
-    int32_t ret = audioCodecObj->audioCodec_->SetCallback(audioCodecObj->callback_);
+    int32_t ret = audioCodecObj->audioCodec_->SetCallback(newCallback);
     CHECK_AND_RETURN_RET_LOG(ret == AVCS_ERR_OK, AVCSErrorToOHAVErrCode(static_cast<AVCodecServiceErrCode>(ret)),
                              "audioCodec SetCallback failed!");
 

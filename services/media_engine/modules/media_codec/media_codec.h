@@ -223,6 +223,7 @@ private:
     std::vector<std::shared_ptr<AVBuffer>> outputBufferVector_;
     Mutex stateMutex_;
     Mutex codecPluginMutex_;
+    Mutex cachedOutputBufferMutex_;
     std::shared_ptr<std::ofstream> dumpDataOutputFs_;
     std::shared_ptr<std::ofstream> dumpDataInputFs_;
 

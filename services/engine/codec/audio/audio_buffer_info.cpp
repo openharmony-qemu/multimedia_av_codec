@@ -45,8 +45,11 @@ AudioBufferInfo::AudioBufferInfo(const uint32_t bufferSize, const std::string_vi
         int32_t ret = metadata_->Init();
         if (ret != AVCodecServiceErrCode::AVCS_ERR_OK) {
             AVCODEC_LOGE("Create metadata avsharedmemory failed, ret = %{public}d", ret);
+            metadata_.reset();
+            metadata_ = nullptr;
+        } else {
+            isHasMeta_ = true;
         }
-        isHasMeta_ = true;
     }
 
     buffer_ =
@@ -54,6 +57,9 @@ AudioBufferInfo::AudioBufferInfo(const uint32_t bufferSize, const std::string_vi
     int32_t ret = buffer_->Init();
     if (ret != AVCodecServiceErrCode::AVCS_ERR_OK) {
         AVCODEC_LOGE("Create buffer avsharedmemory failed, ret = %{public}d", ret);
+        buffer_.reset();
+        buffer_ = nullptr;
+        bufferSize_ = 0;
     }
     AVCODEC_LOGD_LIMIT(LOGD_FREQUENCY, "AudioBufferInfo constructor %{public}s buffer.", name_.data());
 }
