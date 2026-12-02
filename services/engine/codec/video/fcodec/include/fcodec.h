@@ -140,7 +140,7 @@ private:
     void GetColorAspectsInfo(std::vector<uint8_t> &vec, bool isFmtChanged);
 #endif // DISABLE_DMABUFF
     int32_t DecodedFrameProcess(uint32_t index);
-    void HandleReceiveEOF();
+    void HandleReceiveEOF(std::shared_ptr<FBuffer> &frameBuffer, uint32_t &index);
     void HandleReceiveEAGAIN();
     void HandleReceiveError();
     void FramePostProcess(std::shared_ptr<FBuffer> &frameBuffer, uint32_t index, int32_t status, int ret);
