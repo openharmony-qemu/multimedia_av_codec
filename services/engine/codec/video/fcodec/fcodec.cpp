@@ -48,6 +48,7 @@ constexpr int32_t DEFAULT_OUT_BUFFER_CNT = 3;
 constexpr int32_t DEFAULT_MIN_BUFFER_CNT = 2;
 constexpr int32_t DEFAULT_MAX_BUFFER_CNT = 10;
 constexpr uint32_t VIDEO_PIX_DEPTH_YUV = 3;
+constexpr int32_t MAX_PIXEL_PLANES = 4;
 constexpr int32_t VIDEO_MIN_BUFFER_SIZE = 1474560;
 constexpr int32_t VIDEO_MIN_SIZE = 2;
 constexpr int32_t VIDEO_MAX_WIDTH_SIZE = 5120;
@@ -152,12 +153,12 @@ void FCodec::DumpOutputBuffer()
     if (desc == nullptr) {
         return;
     }
-    int lineSizes[4] = {0};
+    int lineSizes[MAX_PIXEL_PLANES] = {0};
     if (av_image_fill_linesizes(lineSizes, pixFmt, cachedFrame_->width) < 0) {
         return;
     }
     const int32_t planeCount = av_pix_fmt_count_planes(pixFmt);
-    for (int32_t plane = 0; plane < planeCount && plane < 4; plane++) {
+    for (int32_t plane = 0; plane < planeCount && plane < MAX_PIXEL_PLANES; plane++) {
         if (cachedFrame_->data[plane] == nullptr || cachedFrame_->linesize[plane] <= 0 ||
             lineSizes[plane] <= 0) {
             continue;
