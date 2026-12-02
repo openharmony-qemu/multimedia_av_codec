@@ -44,6 +44,7 @@ constexpr char FORMAL_MP4_FIXTURE[] = "segment_base/media-video-2.mp4";
 constexpr char FLV_FIXTURE[] = "h264.flv";
 constexpr char TAIL_MOOV_FIXTURE[] = "dewu.mp4";
 constexpr char NON_INTERLEAVED_FIXTURE[] = "ROTATE_NONE_ut.mp4";
+constexpr char FRONT_MOOV_INTERLEAVED_FIXTURE[] = "delay_v1s.mp4";
 constexpr char MEDIA_PATH[] = "media";
 
 struct Mp4Region {
@@ -63,6 +64,11 @@ constexpr Mp4Region FRONT_MOOV {24, 1960};
 constexpr Mp4Region NON_INTERLEAVED_FIRST_VIDEO {3232, 139371};
 constexpr Mp4Region NON_INTERLEAVED_FIRST_AUDIO {2859462, 185};
 constexpr Mp4Region NON_INTERLEAVED_NEXT_VIDEO {142603, 164286};
+constexpr size_t FRONT_MOOV_INTERLEAVED_FILE_SIZE = 1122151;
+constexpr Mp4Region INTERLEAVED_FRONT_MOOV {20, 5997};
+constexpr Mp4Region VIDEO_BEFORE_AUDIO_CHUNK {135090, 501};
+constexpr Mp4Region FIRST_AUDIO_IN_INTERLEAVED_CHUNK {135591, 249};
+constexpr Mp4Region VIDEO_AFTER_AUDIO_CHUNK {142237, 481};
 constexpr size_t BOX_TYPE_OFFSET = 4;
 constexpr std::string_view MOOV_BOX_TYPE = "moov";
 } // namespace
@@ -292,6 +298,29 @@ HWTEST_P(HttpReadContractTest, FrontMoovNonInterleavedMp4ReusesCachedTrackOffset
     ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, NON_INTERLEAVED_FIRST_VIDEO));
     ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, NON_INTERLEAVED_FIRST_AUDIO));
     ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, NON_INTERLEAVED_NEXT_VIDEO));
+    EXPECT_EQ(RequestOffsets(MEDIA_PATH), offsetsBeforeSeek);
+}
+
+HWTEST_P(HttpReadContractTest, FrontMoovInterleavedMp4ReusesCachedTrackOffsets, TestSize.Level1)
+{
+    const auto bytes = LoadFixture(FRONT_MOOV_INTERLEAVED_FIXTURE);
+    ASSERT_EQ(bytes.size(), FRONT_MOOV_INTERLEAVED_FILE_SIZE);
+    const auto moovType = INTERLEAVED_FRONT_MOOV.offset + BOX_TYPE_OFFSET;
+    ASSERT_EQ(std::string_view(bytes).substr(moovType, MOOV_BOX_TYPE.size()), MOOV_BOX_TYPE);
+    ASSERT_NO_FATAL_FAILURE(OpenResource(bytes));
+
+    ASSERT_TRUE(SnifferTest::WaitFor([this] {
+        PlaybackInfo info {};
+        return plugin_->GetPlaybackInfo(info) == Status::OK && !info.isDownloading;
+    }));
+    const auto offsetsBeforeSeek = RequestOffsets(MEDIA_PATH);
+    ASSERT_FALSE(offsetsBeforeSeek.empty());
+
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, INTERLEAVED_FRONT_MOOV));
+    // Visit the actual video and audio sample positions in a different order from storage.
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, VIDEO_BEFORE_AUDIO_CHUNK));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, VIDEO_AFTER_AUDIO_CHUNK));
+    ASSERT_NO_FATAL_FAILURE(SeekAndReadMp4Region(bytes, FIRST_AUDIO_IN_INTERLEAVED_CHUNK));
     EXPECT_EQ(RequestOffsets(MEDIA_PATH), offsetsBeforeSeek);
 }
 

@@ -85,9 +85,9 @@ public:
             return -1;
         }
         const auto& session = item->second;
-        auto& history = offsets_[session->path];
+        auto& history = ranges_[session->path];
         const bool firstRead = history.empty();
-        history.push_back(offset);
+        history.emplace_back(offset, length);
         jobs_.emplace_back(Serve, request_, session, resources_.at(session->path),
             ReadRequest {id, offset, length, firstRead});
         return 0;
@@ -104,11 +104,11 @@ public:
         return 0;
     }
 
-    std::vector<int64_t> Offsets(const std::string& path)
+    std::vector<std::pair<int64_t, int64_t>> Ranges(const std::string& path)
     {
         std::lock_guard lock(mutex_);
-        const auto item = offsets_.find(path);
-        return item == offsets_.end() ? std::vector<int64_t>{} : item->second;
+        const auto item = ranges_.find(path);
+        return item == ranges_.end() ? std::vector<std::pair<int64_t, int64_t>>{} : item->second;
     }
 
     void Shutdown()
@@ -188,7 +188,7 @@ private:
     std::shared_ptr<IMediaSourceLoadingRequest> request_;
     std::map<std::string, std::shared_ptr<const HttpServerDemo::Response>> resources_;
     std::map<int64_t, std::shared_ptr<Session>> sessions_;
-    std::map<std::string, std::vector<int64_t>> offsets_;
+    std::map<std::string, std::vector<std::pair<int64_t, int64_t>>> ranges_;
     std::vector<std::thread> jobs_;
 };
 
@@ -368,15 +368,29 @@ std::vector<std::string> ReadContractTest::HttpRequests(const std::string& path)
 
 size_t ReadContractTest::RequestCount(const std::string& path) const
 {
-    return loader_ == nullptr ? HttpRequests(path).size() : loader_->Offsets(path).size();
+    return loader_ == nullptr ? HttpRequests(path).size() : loader_->Ranges(path).size();
+}
+
+size_t ReadContractTest::RequestRangeCount(const std::string& path, int64_t start, int64_t length) const
+{
+    if (loader_ != nullptr) {
+        const auto ranges = loader_->Ranges(path);
+        return std::count(ranges.begin(), ranges.end(), std::make_pair(start, length));
+    }
+    const auto ranges = SnifferTest::RequestRanges(HttpRequests(path));
+    const auto expected = RANGE_PREFIX + std::to_string(start) + "-" + std::to_string(start + (length - 1));
+    return std::count(ranges.begin(), ranges.end(), expected);
 }
 
 std::vector<int64_t> ReadContractTest::RequestOffsets(const std::string& path) const
 {
-    if (loader_ != nullptr) {
-        return loader_->Offsets(path);
-    }
     std::vector<int64_t> offsets;
+    if (loader_ != nullptr) {
+        for (const auto& range : loader_->Ranges(path)) {
+            offsets.push_back(range.first);
+        }
+        return offsets;
+    }
     for (const auto& range : SnifferTest::RequestRanges(HttpRequests(path))) {
         int64_t start = 0;
         if (!range.empty()) {
