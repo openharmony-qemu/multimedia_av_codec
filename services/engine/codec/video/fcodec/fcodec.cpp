@@ -36,13 +36,9 @@ namespace OHOS {
 namespace MediaAVCodec {
 namespace Codec {
 namespace {
-#ifdef __cplusplus
 extern "C" {
-#endif
 void avcodec_set_force_drain(AVCodecContext *avctx, int enable);
-#ifdef __cplusplus
 }
-#endif
 
 constexpr uint32_t INDEX_INPUT = 0;
 constexpr uint32_t INDEX_OUTPUT = 1;
