@@ -16504,4 +16504,58 @@ HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_SttsConversion_Iteration
         Plugins::MPEG4::MPEG4DemuxerPlugin::IndexAndPTSConversionMode::GET_FIRST_SAMPLE_PTS, 0, 0, 3),
         Status::ERROR_INVALID_DATA);
 }
+
+namespace {
+// Points the DemuxerDataReader clock at the scripted clock shared with ScopedReadTimeoutClock, without
+// the start-time probe of the plugin tests.
+class ScopedDataReaderClock {
+public:
+    explicit ScopedDataReaderClock(std::vector<int64_t> offsetsMs) : saved_(Plugins::DataReaderClockHook())
+    {
+        g_readTimeoutClockScript.offsetsMs = std::move(offsetsMs);
+        g_readTimeoutClockScript.callCount.store(0);
+        // A previous test may have left a pointer to its own (since destroyed) plugin: never read it.
+        g_readTimeoutClockScript.readStartTimeMs = nullptr;
+        Plugins::DataReaderClockHook() = &FakeReadTimeoutClock;
+    }
+
+    ~ScopedDataReaderClock()
+    {
+        Plugins::DataReaderClockHook() = saved_;
+    }
+
+    ScopedDataReaderClock(const ScopedDataReaderClock&) = delete;
+    ScopedDataReaderClock& operator=(const ScopedDataReaderClock&) = delete;
+
+private:
+    Plugins::DataReaderClock saved_;
+};
+} // namespace
+
+/**
+ * @tc.name: Mpeg4DemuxerPlugin_DemuxerDataReader_TimeoutMonotonicClock_001
+ * @tc.desc: Verify the reader read timeout takes its start and elapsed time from the monotonic clock hook
+ * @tc.type: FUNC
+ */
+HWTEST_F(Mpeg4DemuxerPluginUnitTest, Mpeg4DemuxerPlugin_DemuxerDataReader_TimeoutMonotonicClock_001,
+    TestSize.Level1)
+{
+    // The source stalls; the late hard error keeps the case bounded should the timeout ever be bypassed.
+    using Step = ScriptedStatusDataSource::Step;
+    std::vector<Step> steps(40, Step {Status::ERROR_AGAIN, 0});
+    steps.push_back(Step {Status::ERROR_INVALID_DATA, 0});
+    auto dataSource = std::make_shared<ScriptedStatusDataSource>(
+        std::vector<uint8_t>(4096, 0), steps);
+    DemuxerDataReader reader;
+    ASSERT_EQ(reader.SetDataReader(dataSource), Status::OK);
+    ASSERT_EQ(reader.SetReadTimeoutForInitSeek(100), Status::OK);
+    uint8_t out[16] = {0};
+    {
+        ScopedDataReaderClock clock({0, 100, 101});
+        EXPECT_EQ(reader.ReadUintData(0, out, sizeof(out)), Status::ERROR_UNKNOWN);
+        // Exactly at the limit is not a timeout; one millisecond past it is: three clock reads in total.
+        EXPECT_EQ(g_readTimeoutClockScript.callCount.load(), 3);
+    }
+}
+
 } // namespace OHOS

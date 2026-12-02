@@ -35,6 +35,9 @@ namespace MPEG4 {
 
 class MPEG4DemuxerPlugin;
 
+// btrt payload read by ScanAv3aChildAtoms: maxBitrate(4) + avgBitrate(4).
+constexpr uint32_t AV3A_BTRT_MAX_AND_AVG_BITRATE_SIZE = 8;
+
 class MPEG4AtomParser {
 public:
     explicit MPEG4AtomParser();
@@ -372,7 +375,7 @@ private:
                                         std::unique_ptr<uint8_t[]>& dca3Data, uint64_t& dataSize);
     Status ScanAv3aChildAtoms(int64_t childOffset, int64_t dataEndOffset, int64_t& dataOffset,
         uint64_t& dataSize, bool& foundDca3);
-    void ApplyAv3aBtrtBitrate(const uint8_t* btrtInfo);
+    void ApplyAv3aBtrtBitrate(const uint8_t (&btrtInfo)[AV3A_BTRT_MAX_AND_AVG_BITRATE_SIZE]);
     Status ParseDca3ContentType(DemuxerBitReader& bitReader, uint8_t contentType, Av3aConfigParams& params);
     void SetMime(std::string mimeType);
 

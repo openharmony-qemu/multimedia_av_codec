@@ -132,7 +132,8 @@ private:
     std::shared_ptr<Meta> userformat_ = nullptr;
     // SetCacheLimit() updates these without readConfigMutex_ while sync and seek paths read them.
     std::atomic<uint32_t> cachelimitSize_ {0};
-    bool outOfLimit_ = false;
+    // Latched by the sync readers of different tracks at the same time; a duplicated log line is accepted.
+    std::atomic<bool> outOfLimit_ {false};
     std::atomic<bool> setLimitByUser_ {false};
     bool readToEnd_ = false;
     std::atomic<bool> isInterruptNeeded_{false};

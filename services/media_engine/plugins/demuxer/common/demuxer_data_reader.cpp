@@ -25,7 +25,25 @@
 
 namespace {
 constexpr OHOS::HiviewDFX::HiLogLabel LABEL = { LOG_CORE, LOG_DOMAIN_DEMUXER, "DemuxerDataReader" };
+
+int64_t SteadyClockMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+} // namespace
+
+namespace OHOS {
+namespace Media {
+namespace Plugins {
+DataReaderClock& DataReaderClockHook()
+{
+    static DataReaderClock clock = &SteadyClockMs;
+    return clock;
+}
+} // namespace Plugins
+} // namespace Media
+} // namespace OHOS
 
 namespace OHOS {
 namespace Media {
@@ -64,8 +82,8 @@ bool DemuxerDataReader::IsReadTimeoutExpired()
     if (!readTimeoutConfigured_ || readTimeoutMs_ <= 0) {
         return false;
     }
-    int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+    // Same monotonic domain as readStartTimeMs_: a wall-clock rollback must not postpone the timeout.
+    int64_t now = DataReaderClockHook()();
     if (readStartTimeMs_ <= 0) {
         readStartTimeMs_ = now;
         return false;
