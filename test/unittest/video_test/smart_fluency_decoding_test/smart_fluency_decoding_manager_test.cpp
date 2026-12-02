@@ -825,21 +825,44 @@ HWTEST_F(SFDManagerTest, CleanResources_DrainsReentrantCallback_042, TestSize.Le
 }
 
 /**
- * @tc.name: EnableMVOutput_IframeOnly_043
- * @tc.desc: MV upload must not be requested in I-frame-only mode.
+ * @tc.name: Configure_IframeOnly_NoInstance_043
+ * @tc.desc: I-frame-only takes precedence over SFD config; no SFD instance is created.
  * @tc.type: FUNC
  */
-HWTEST_F(SFDManagerTest, EnableMVOutput_IframeOnly_043, TestSize.Level1)
+HWTEST_F(SFDManagerTest, Configure_IframeOnly_NoInstance_043, TestSize.Level1)
 {
     SmartFluencyDecodingManager manager("video/avc", AVCODEC_TYPE_VIDEO_DECODER);
     Format format;
     format.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
     format.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    format.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, 0);
     format.PutIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, 1);
     manager.Configure(format);
+    EXPECT_EQ(manager.sfd_, nullptr);
+    EXPECT_EQ(manager.subFeature_, SfdSubFeature::IFRAME_ONLY);
+}
 
-    Format mvFormat;
-    manager.EnableMVOutput(mvFormat);
-    int32_t val = 0;
-    EXPECT_FALSE(mvFormat.GetIntValue(Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, val));
+/**
+ * @tc.name: Configure_IframeOnly_RejectRuntimeSwitch_044
+ * @tc.desc: In I-frame-only mode, a runtime SFD switch is silently ignored and no instance is created.
+ * @tc.type: FUNC
+ */
+HWTEST_F(SFDManagerTest, Configure_IframeOnly_RejectRuntimeSwitch_044, TestSize.Level1)
+{
+    SmartFluencyDecodingManager manager("video/avc", AVCODEC_TYPE_VIDEO_DECODER);
+    Format iframeFormat;
+    iframeFormat.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
+    iframeFormat.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    iframeFormat.PutIntValue(Tag::VIDEO_DECODER_ONLY_I_FRAME, 1);
+    manager.Configure(iframeFormat);
+    ASSERT_EQ(manager.sfd_, nullptr);
+    ASSERT_EQ(manager.subFeature_, SfdSubFeature::IFRAME_ONLY);
+
+    Format ratioFormat;
+    ratioFormat.PutIntValue(Tag::VIDEO_WIDTH, WIDTH_1080P);
+    ratioFormat.PutIntValue(Tag::VIDEO_HEIGHT, HEIGHT_1080P);
+    ratioFormat.PutIntValue(Tag::VIDEO_DECODER_FRAME_RETENTION_MODE, 0);
+    manager.Configure(ratioFormat, false);
+    EXPECT_EQ(manager.sfd_, nullptr);
+    EXPECT_EQ(manager.subFeature_, SfdSubFeature::IFRAME_ONLY);
 }

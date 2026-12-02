@@ -18,14 +18,12 @@
 
 #include <cstdint>
 #include <memory>
-#ifdef __cplusplus
 extern "C" {
-#endif
+#include "libavutil/common.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/pixdesc.h"
 #include "libswscale/swscale.h"
-#ifdef __cplusplus
 }
-#endif
 
 namespace OHOS {
 namespace MediaAVCodec {

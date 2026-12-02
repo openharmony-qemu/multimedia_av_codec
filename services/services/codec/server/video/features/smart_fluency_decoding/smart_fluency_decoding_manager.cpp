@@ -104,9 +104,20 @@ void SmartFluencyDecodingManager::ConfigureLocked(const Media::Format& format, b
 {
     CHECK_AND_RETURN_LOG_WITH_TAG(IsCodecSupported(codecMime_, codecType_),
         "Skip SFD configuration (not supported)");
-    if (sfd_ != nullptr && sfd_->IsIframeOnly() && !isConfigureCall) {
+    int32_t onlyIFrame = 0;
+    if (format.GetIntValue(Media::Tag::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame) && onlyIFrame != 0) {
+        // I-frame-only takes precedence over any SFD config: no SFD instance is created.
+        subFeature_ = SfdSubFeature::IFRAME_ONLY;
+        sfd_.reset();
+        AVCODEC_LOGI_WITH_TAG("I-frame-only active, SFD instance not created");
         return;
     }
+    if (subFeature_ == SfdSubFeature::IFRAME_ONLY && !isConfigureCall) {
+        // I-frame-only is active; ignore runtime SFD configuration without returning an error.
+        AVCODEC_LOGW_WITH_TAG("I-frame-only active, refuse runtime switch to SFD");
+        return;
+    }
+    subFeature_ = SfdSubFeature::RATIO;
     Media::Format sfdFormat = format;
 #ifdef SFD_DEBUG
     ApplyDebugConfig(sfdFormat);
@@ -114,14 +125,10 @@ void SmartFluencyDecodingManager::ConfigureLocked(const Media::Format& format, b
     if (sfd_ != nullptr) {
         builder_->SetFromFormat(sfdFormat, isConfigureCall);
         sfd_->UpdateDynamicConfig(sfdFormat);
-        // In I-frame-only mode the analyzer receives CSD through ShouldDropFrame,
-        // so replaying the cached CSD would feed it twice.
-        if (!sfd_->IsIframeOnly()) {
-            std::lock_guard<std::mutex> csdLock(csdMutex_);
-            if (isCsdCached_ && !cachedCsdData_.empty()) {
-                sfd_->InjectCsdData(cachedCsdData_);
-                sfd_->ReplayCsdToAnalyzer();
-            }
+        std::lock_guard<std::mutex> csdLock(csdMutex_);
+        if (isCsdCached_ && !cachedCsdData_.empty()) {
+            sfd_->InjectCsdData(cachedCsdData_);
+            sfd_->ReplayCsdToAnalyzer();
         }
         AVCODEC_LOGI_WITH_TAG("SFD dynamically updated via Configure.");
         return;
@@ -134,12 +141,10 @@ void SmartFluencyDecodingManager::ConfigureLocked(const Media::Format& format, b
     builder_->SetFromFormat(sfdFormat, isConfigureCall);
     auto sfd = builder_->Build();
     if (sfd) {
-        if (!sfd->IsIframeOnly()) {
-            std::lock_guard<std::mutex> csdLock(csdMutex_);
-            if (isCsdCached_ && !cachedCsdData_.empty()) {
-                sfd->InjectCsdData(cachedCsdData_);
-                sfd->ReplayCsdToAnalyzer();
-            }
+        std::lock_guard<std::mutex> csdLock(csdMutex_);
+        if (isCsdCached_ && !cachedCsdData_.empty()) {
+            sfd->InjectCsdData(cachedCsdData_);
+            sfd->ReplayCsdToAnalyzer();
         }
         sfd->SetTag(this->GetTag());
         sfd->SetCallbacks(inputCb_, outputCb_);
@@ -196,9 +201,6 @@ bool SmartFluencyDecodingManager::MakePostDecodeDecision(uint32_t index,
         std::lock_guard<std::mutex> lock(surfaceBufMutex_);
         surfaceBufMap_[uniqueId] = buffer->memory_->GetSurfaceBuffer();
         buffer->memory_ = nullptr;
-    }
-    if (sfd_ && sfd_->IsIframeOnly()) {
-        return true;
     }
     if (sfd_ && (buffer->flag_ & AVCODEC_BUFFER_FLAG_EOS) == 0) {
         sptr<SurfaceBuffer> surfaceBuffer = nullptr;
@@ -299,11 +301,11 @@ bool SmartFluencyDecodingManager::ShouldReportDfx() const
 void SmartFluencyDecodingManager::EnableMVOutput(Media::Format& format)
 {
     std::shared_lock<std::shared_mutex> lock(sfdMutex_);
-    if (sfd_ == nullptr) {
+    if (subFeature_ == SfdSubFeature::IFRAME_ONLY) {
+        format.RemoveKey(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD);
         return;
     }
-    if (sfd_->IsIframeOnly()) {
-        format.RemoveKey(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD);
+    if (sfd_ == nullptr) {
         return;
     }
     format.PutIntValue(Media::Tag::VIDEO_DECODER_ENABLE_MV_UPLOAD, 1);

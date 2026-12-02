@@ -36,13 +36,9 @@ namespace OHOS {
 namespace MediaAVCodec {
 namespace Codec {
 namespace {
-#ifdef __cplusplus
 extern "C" {
-#endif
 void avcodec_set_force_drain(AVCodecContext *avctx, int enable);
-#ifdef __cplusplus
 }
-#endif
 
 constexpr uint32_t INDEX_INPUT = 0;
 constexpr uint32_t INDEX_OUTPUT = 1;
@@ -63,6 +59,9 @@ constexpr uint32_t DEFAULT_DECODE_WAIT_TIME = 200;
 constexpr uint32_t LOG_FREQUENCE = 2000;
 constexpr int32_t DEFAULT_THREAD_COUNT = 2;
 constexpr uint32_t DEFAULT_FRAME_INTERVAL = 16;
+#ifdef BUILD_ENG_VERSION
+constexpr int32_t MAX_PIXEL_PLANES = 4;
+#endif
 } // namespace
 using namespace OHOS::Media;
 using FMTKey = Media::Tag;
@@ -74,8 +73,10 @@ FCodec::FCodec(const std::string &name) : codecName_(name), state_(State::UNINIT
 #endif
 
 #ifdef BUILD_ENG_VERSION
-    av_log_set_level(AV_LOG_DEBUG);
-    av_log_set_callback(FfmpegLogCallback);
+    if (OHOS::system::GetParameter("fcodec.ffmpeglog", "0") == "1") {
+        av_log_set_level(AV_LOG_DEBUG);
+        av_log_set_callback(FfmpegLogCallback);
+    }
 #endif // BUILD_ENG_VERSION
 }
 
@@ -146,20 +147,31 @@ void FCodec::OpenDumpFile()
 
 void FCodec::DumpOutputBuffer()
 {
-    if (!dumpOutFile_ || !dumpOutFile_->is_open()) {
+    if (!dumpOutFile_ || !dumpOutFile_->is_open() || cachedFrame_ == nullptr) {
         return;
     }
-    for (int32_t i = 0; i < cachedFrame_->height; i++) {
-        dumpOutFile_->write(reinterpret_cast<char *>(cachedFrame_->data[0] + i * cachedFrame_->linesize[0]),
-                            static_cast<int32_t>(cachedFrame_->width));
+    const AVPixelFormat pixFmt = static_cast<AVPixelFormat>(cachedFrame_->format);
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pixFmt);
+    if (desc == nullptr) {
+        return;
     }
-    for (int32_t i = 0; i < cachedFrame_->height / 2; i++) { // 2
-        dumpOutFile_->write(reinterpret_cast<char *>(cachedFrame_->data[1] + i * cachedFrame_->linesize[1]),
-                            static_cast<int32_t>(cachedFrame_->width / 2)); // 2
+    int lineSizes[MAX_PIXEL_PLANES] = {0};
+    if (av_image_fill_linesizes(lineSizes, pixFmt, cachedFrame_->width) < 0) {
+        return;
     }
-    for (int32_t i = 0; i < cachedFrame_->height / 2; i++) { // 2
-        dumpOutFile_->write(reinterpret_cast<char *>(cachedFrame_->data[2] + i * cachedFrame_->linesize[2]),
-                            static_cast<int32_t>(cachedFrame_->width / 2)); // 2
+    const int32_t planeCount = av_pix_fmt_count_planes(pixFmt);
+    for (int32_t plane = 0; plane < planeCount && plane < MAX_PIXEL_PLANES; plane++) {
+        if (cachedFrame_->data[plane] == nullptr || cachedFrame_->linesize[plane] <= 0 ||
+            lineSizes[plane] <= 0) {
+            continue;
+        }
+        int32_t planeHeight = (plane == 0) ? cachedFrame_->height :
+            AV_CEIL_RSHIFT(cachedFrame_->height, desc->log2_chroma_h);
+        for (int32_t i = 0; i < planeHeight; i++) {
+            dumpOutFile_->write(
+                reinterpret_cast<char *>(cachedFrame_->data[plane] + i * cachedFrame_->linesize[plane]),
+                lineSizes[plane]);
+        }
     }
 }
 
@@ -345,6 +357,13 @@ void FCodec::ConfigureThread(const Format &format)
     int32_t onlyIFrame = 0;
     format.GetIntValue(FMTKey::VIDEO_DECODER_ONLY_I_FRAME, onlyIFrame);
     if (codecName_ == AVCodecCodecName::VIDEO_DECODER_AVC_NAME && onlyIFrame != 0) {
+        /* Only-I skip feedback relies on the synchronous decode_simple_receive_frame()
+         * path, taken only when active_thread_type excludes FF_THREAD_FRAME. Keep
+         * slice threading for intra-frame parallelism but drop frame threading,
+         * whose async pipeline and cross-thread context sync break one-in-one-out
+         * feedback. Setting thread_count alone is NOT enough: thread_type defaults
+         * to FF_THREAD_SLICE|FF_THREAD_FRAME, so FRAME must be removed explicitly. */
+        avCodecContext_->thread_type = FF_THREAD_SLICE;
         avCodecContext_->skip_frame = AVDISCARD_NONINTRA;
         CHECK_AND_RETURN_LOG(av_opt_set(avCodecContext_.get(), "output_decode_order", "1", AV_OPT_SEARCH_CHILDREN) == 0,
                              "H264 output decode order enable failed");
@@ -1473,7 +1492,9 @@ int32_t FCodec::FillFrameBuffer(const std::shared_ptr<FBuffer> &frameBuffer)
         ret = WriteSurfaceData(bufferMemory, surfaceInfo, format_);
     }
 #ifdef BUILD_ENG_VERSION
-    DumpOutputBuffer(bufferMemory);
+    if (dumpOutFile_) {
+        DumpOutputBuffer(bufferMemory);
+    }
 #endif // BUILD_ENG_VERSION
     frameBuffer->avBuffer_->pts_ = cachedFrame_->pts;
     AVCODEC_LOGD("Fill frame buffer successful");
@@ -1581,7 +1602,9 @@ int32_t FCodec::DecodedFrameProcess(uint32_t index)
 {
     AVCODEC_LOGD("cur decNum: %{public}u", decNum_);
 #ifdef BUILD_ENG_VERSION
-    DumpOutputBuffer();
+    if (dumpOutFile_) {
+        DumpOutputBuffer();
+    }
 #endif // BUILD_ENG_VERSION
     bool isChanged = false;
     int32_t ret = CheckFormatChange(index, isChanged);
@@ -1604,8 +1627,10 @@ int32_t FCodec::DecodedFrameProcess(uint32_t index)
     return AVCS_ERR_OK;
 }
 
-void FCodec::HandleReceiveEOF(const std::shared_ptr<FBuffer> &frameBuffer)
+void FCodec::HandleReceiveEOF(std::shared_ptr<FBuffer> &frameBuffer, uint32_t &index)
 {
+    index = codecAvailQue_->Front();
+    frameBuffer = buffers_[INDEX_OUTPUT][index];
     frameBuffer->avBuffer_->flag_ = AVCODEC_BUFFER_FLAG_EOS;
     frameBuffer->avBuffer_->memory_->SetSize(0);
     state_ = State::EOS;
@@ -1623,7 +1648,7 @@ void FCodec::HandleReceiveEAGAIN()
     recvCv_.wait_for(recvLock, std::chrono::milliseconds(DEFAULT_DECODE_WAIT_TIME));
 }
 
-void FCodec::HandleReceiveError(int ret)
+void FCodec::HandleReceiveError()
 {
     callback_->OnError(AVCodecErrorType::AVCODEC_ERROR_INTERNAL, AVCodecServiceErrCode::AVCS_ERR_UNKNOWN);
     state_ = State::ERROR;
@@ -1639,11 +1664,20 @@ void FCodec::ReceiveFrame()
     std::unique_lock<std::mutex> sLock(syncMutex_);
     int ret = avcodec_receive_frame(avCodecContext_.get(), cachedFrame_.get());
     sLock.unlock();
-    int32_t status = AVCS_ERR_OK;
-    auto index = codecAvailQue_->Front();
-    std::shared_ptr<FBuffer> frameBuffer = buffers_[INDEX_OUTPUT][index];
     CHECK_AND_RETURN_LOG(ret != AVERROR_INVALIDDATA, "ffmpeg ret = %{public}s", AVStrError(ret).c_str());
-    if (ret >= 0) {
+    int32_t status = AVCS_ERR_OK;
+    uint32_t index = 0u;
+    std::shared_ptr<FBuffer> frameBuffer;
+    if (ret == 0) {
+#ifdef OHOS_ONLY_I_FRAME_DECODER
+        if (cachedFrame_->flags & AV_FRAME_FLAG_SKIPPED) {
+            AVCODEC_LOGD("frame skipped by decoder: pts=%{public}" PRId64 ", pict_type=%{public}d",
+                cachedFrame_->pts, static_cast<int32_t>(cachedFrame_->pict_type));
+            callback_->OnFrameDropped(cachedFrame_->pts);
+            return;
+        }
+#endif
+        index = codecAvailQue_->Front();
         if (DecodedFrameProcess(index) == AVCS_ERR_OK) {
             CHECK_AND_RETURN_LOG(state_ == State::RUNNING, "Not in running state");
             frameBuffer = buffers_[INDEX_OUTPUT][index];
@@ -1657,13 +1691,13 @@ void FCodec::ReceiveFrame()
         frameBuffer->avBuffer_->flag_ = AVCODEC_BUFFER_FLAG_NONE;
     } else if (ret == AVERROR_EOF) {
         AVCODEC_LOGI("Receive eos");
-        HandleReceiveEOF(frameBuffer);
+        HandleReceiveEOF(frameBuffer, index);
     } else if (ret == AVERROR(EAGAIN)) {
         HandleReceiveEAGAIN();
         return;
     } else {
         AVCODEC_LOGE("Cannot recv frame from codec: ffmpeg ret = %{public}s", AVStrError(ret).c_str());
-        HandleReceiveError(ret);
+        HandleReceiveError();
         return;
     }
     FramePostProcess(frameBuffer, index, status, ret);

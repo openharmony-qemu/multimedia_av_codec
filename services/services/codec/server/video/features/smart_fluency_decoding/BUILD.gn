@@ -73,7 +73,6 @@ ohos_source_set("smart_fluency_decoding") {
     "strategies/auto_fallback_retention_strategy.cpp",
     "strategies/fixed_ratio_retention_strategy.cpp",
     "strategies/full_retention_strategy.cpp",
-    "strategies/iframe_only_strategy.cpp",
     "async_drop_dispatcher.cpp",
     "drop_sync_coordinator.cpp",
     "smart_fluency_decoding.cpp",
