@@ -234,6 +234,52 @@ HWTEST_P(DashReadContractTest, SegmentListReadsSequentially, TestSize.Level1)
     }
 }
 
+HWTEST_P(DashReadContractTest, SegmentListWithoutInitializationReadsMediaDirectly, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(LoadVideo());
+    Register(NUMBER_SEGMENT_PATHS[0], std::string(Media(0)));
+    Register(NUMBER_SEGMENT_PATHS[1], std::string(Media(1)));
+    const auto manifest = LoadFixture("http_source_read/dash/segment-list-without-init.mpd");
+    ASSERT_FALSE(manifest.empty());
+    ASSERT_EQ(OpenDash(manifest), Status::OK);
+    const int32_t id = VideoStreamId();
+    ASSERT_GE(id, 0);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Media(0)));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Media(0).size(), Media(1)));
+    ExpectEndOfStream(id, Media(0).size() + Media(1).size());
+    EXPECT_GT(RequestCount(NUMBER_SEGMENT_PATHS[0]), 0u);
+    EXPECT_GT(RequestCount(NUMBER_SEGMENT_PATHS[1]), 0u);
+    EXPECT_EQ(RequestCount(INIT_PATH), 0u);
+}
+
+HWTEST_P(DashReadContractTest, SegmentListRangesReadAndSeekWithinSharedResource, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(LoadVideo());
+    Register(SEGMENT_BASE_PATH, video_);
+    const auto manifest = LoadFixture("http_source_read/dash/segment-list-ranges.mpd");
+    ASSERT_FALSE(manifest.empty());
+    ASSERT_EQ(OpenDash(manifest), Status::OK);
+    const int32_t id = VideoStreamId();
+    ASSERT_GE(id, 0);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Init().size(), Media(0)));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Init().size() + Media(0).size(), Media(1)));
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(id, Init().size() + Media(0).size() + Media(1).size()));
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, 0, INIT_LENGTH), 0u);
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, SIDX_END, FIRST_SEGMENT_LENGTH), 0u);
+    constexpr int64_t targetStart = MEDIA_BOUNDARIES[1];
+    const auto targetRequests = RequestRangeCount(SEGMENT_BASE_PATH, targetStart, SECOND_SEGMENT_LENGTH);
+    ASSERT_GT(targetRequests, 0u);
+
+    ASSERT_EQ(plugin_->SeekToTime(SEEK_TO_SECOND_NS, SeekMode::SEEK_PREVIOUS_SYNC), Status::OK);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Init().size(), Media(1)));
+    ExpectEndOfStream(id, Init().size() + Media(1).size());
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, targetStart, SECOND_SEGMENT_LENGTH), targetRequests);
+}
+
 HWTEST_P(DashReadContractTest, SegmentListTimelineSeeksByExplicitDurations, TestSize.Level1)
 {
     ASSERT_NO_FATAL_FAILURE(LoadVideo());
@@ -382,6 +428,39 @@ HWTEST_P(DashReadContractTest, SegmentBaseReturnsInitAndIndexedMediaRanges, Test
     EXPECT_NE(std::find(offsets.begin(), offsets.end(), 0), offsets.end());
     EXPECT_NE(std::find(offsets.begin(), offsets.end(), static_cast<int64_t>(MEDIA_BOUNDARIES[0])), offsets.end());
     EXPECT_NE(std::find(offsets.begin(), offsets.end(), static_cast<int64_t>(MEDIA_BOUNDARIES[1])), offsets.end());
+}
+
+HWTEST_P(DashReadContractTest, SegmentBaseSeparateInitializationAndIndexReadAfterSeek, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(LoadVideo());
+    Register(SEGMENT_BASE_PATH, video_);
+    Register(INIT_PATH, std::string(Init()));
+    const auto manifest = LoadFixture("http_source_read/dash/segment-base-separate-init.mpd");
+    ASSERT_FALSE(manifest.empty());
+    ASSERT_EQ(OpenDash(manifest), Status::OK);
+    const int32_t id = VideoStreamId();
+    ASSERT_GE(id, 0);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    uint64_t offset = Init().size();
+    for (size_t i = 0; i + 1 < MEDIA_BOUNDARIES.size(); ++i) {
+        SCOPED_TRACE(i);
+        ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, offset, Media(i)));
+        offset += Media(i).size();
+    }
+    EXPECT_GT(RequestCount(INIT_PATH), 0u);
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, INIT_LENGTH, SIDX_END - INIT_LENGTH), 0u);
+    EXPECT_EQ(RequestRangeCount(SEGMENT_BASE_PATH, 0, SIDX_END), 0u);
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, SIDX_END, FIRST_SEGMENT_LENGTH), 0u);
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, MEDIA_BOUNDARIES[1], SECOND_SEGMENT_LENGTH), 0u);
+    constexpr int64_t targetStart = MEDIA_BOUNDARIES[2];
+    const auto targetRequests = RequestRangeCount(SEGMENT_BASE_PATH, targetStart, THIRD_SEGMENT_LENGTH);
+    ASSERT_GT(targetRequests, 0u);
+
+    ASSERT_EQ(plugin_->SeekToTime(SEEK_TO_THIRD_NS, SeekMode::SEEK_PREVIOUS_SYNC), Status::OK);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Init().size(), Media(2)));
+    EXPECT_GT(RequestRangeCount(SEGMENT_BASE_PATH, targetStart, THIRD_SEGMENT_LENGTH), targetRequests);
 }
 
 HWTEST_P(DashReadContractTest, PeriodEndSignalsNewStreamBeforeItsBytes, TestSize.Level1)

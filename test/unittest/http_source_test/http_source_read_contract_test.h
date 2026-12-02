@@ -59,6 +59,7 @@ protected:
     void ExpectBytes(int32_t streamId, uint64_t offset, std::string_view expected);
     void ExpectEndOfStream(int32_t streamId, uint64_t offset);
     size_t RequestCount(const std::string& path) const;
+    size_t RequestRangeCount(const std::string& path, int64_t start, int64_t length) const;
     std::vector<int64_t> RequestOffsets(const std::string& path) const;
     std::vector<std::string> HttpRequests(const std::string& path) const;
 

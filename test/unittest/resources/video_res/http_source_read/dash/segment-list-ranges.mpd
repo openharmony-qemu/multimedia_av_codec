@@ -1,0 +1,13 @@
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" minBufferTime="PT1S" mediaPresentationDuration="PT4S">
+  <Period duration="PT4S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="video" bandwidth="535988" codecs="hev1.1.6.L90.90" width="854" height="480">
+        <SegmentList timescale="1" duration="2">
+          <Initialization sourceURL="whole.mp4" range="0-3311"/>
+          <SegmentURL media="whole.mp4" mediaRange="3716-93683"/>
+          <SegmentURL media="whole.mp4" mediaRange="93684-226124"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

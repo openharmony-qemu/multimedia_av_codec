@@ -41,6 +41,14 @@ constexpr char FIRST_CMAF[] = "hls/video/one.cmfv";
 constexpr char SECOND_CMAF[] = "hls/video/two.cmfv";
 constexpr char FIRST_AUDIO_CMAF[] = "hls/audio/one.cmfa";
 constexpr char SECOND_AUDIO_CMAF[] = "hls/audio/two.cmfa";
+constexpr char VIDEO_PLAYLIST[] = "hls/video/index.m3u8";
+constexpr char AUDIO_PLAYLIST[] = "hls/audio/index.m3u8";
+constexpr char SEPARATED_VIDEO_TS[] = "hls/video/only.ts";
+constexpr char SEPARATED_AUDIO_TS[] = "hls/audio/only.ts";
+constexpr char SHARED_TS[] = "hls/shared.ts";
+constexpr char SHARED_FMP4[] = "hls/video/shared.mp4";
+constexpr char FIRST_MIXED_FMP4[] = "hls/video/one.m4s";
+constexpr char SECOND_MIXED_FMP4[] = "hls/video/two.m4s";
 constexpr char TS_VOD[] = "#EXTM3U\n"
     "#EXT-X-TARGETDURATION:7\n"
     "#EXT-X-MEDIA-SEQUENCE:0\n"
@@ -92,6 +100,16 @@ constexpr int32_t LIVE_REFRESH_WAIT_SECONDS = 8;
 constexpr int64_t NS_PER_SECOND = 1000000000;
 constexpr int64_t TS_SECOND_SEGMENT_TIME = 6 * NS_PER_SECOND;
 constexpr int64_t CMAF_SECOND_SEGMENT_TIME = 7 * NS_PER_SECOND;
+constexpr int64_t MIXED_SECOND_SEGMENT_TIME = 2500000000;
+// Packet-aligned PAT/PMT preceding the second video keyframe in video_1.ts.
+constexpr int64_t TS_RANGE_FIRST_SIZE = 213004;
+constexpr int64_t TS_RANGE_SECOND_SIZE = 632432;
+// double_sidx_at_top.mp4 consists of an init, two SIDX boxes, and media fragments.
+constexpr int64_t MIXED_INIT_SIZE = 1342;
+constexpr int64_t MIXED_FIRST_OFFSET = 1926;
+constexpr int64_t MIXED_FIRST_SIZE = 360517;
+constexpr int64_t MIXED_SECOND_OFFSET = MIXED_FIRST_OFFSET + MIXED_FIRST_SIZE;
+constexpr int64_t MIXED_SECOND_SIZE = 380936;
 constexpr uint32_t HIGH_BITRATE = 3000000;
 constexpr size_t LOW_FRAGMENT_COUNT = 2;
 
@@ -219,12 +237,51 @@ protected:
         Register(SECOND_AUDIO_CMAF, audio.second);
     }
 
+    void RegisterManifest(const std::string& path, const std::string& file)
+    {
+        auto manifest = LoadFixture(HLS_MANIFEST_FIXTURES + file);
+        ASSERT_FALSE(manifest.empty()) << file;
+        Register(path, std::move(manifest));
+    }
+
+    void RegisterMixedFmp4(bool ranged)
+    {
+        auto source = LoadFixture("double_sidx_at_top.mp4");
+        ASSERT_GE(source.size(), static_cast<size_t>(MIXED_SECOND_OFFSET + MIXED_SECOND_SIZE));
+        init_ = source.substr(0, MIXED_INIT_SIZE);
+        first_ = source.substr(MIXED_FIRST_OFFSET, MIXED_FIRST_SIZE);
+        second_ = source.substr(MIXED_SECOND_OFFSET, MIXED_SECOND_SIZE);
+        ASSERT_NE(Prefix(first_), Prefix(second_));
+        ASSERT_NO_FATAL_FAILURE(RegisterManifest(ENTRY, "mixed-fmp4-master.m3u8"));
+        if (ranged) {
+            ASSERT_NO_FATAL_FAILURE(RegisterManifest(VIDEO_PLAYLIST, "mixed-fmp4-ranged.m3u8"));
+            Register(SHARED_FMP4, std::move(source));
+            return;
+        }
+        ASSERT_NO_FATAL_FAILURE(RegisterManifest(VIDEO_PLAYLIST, "mixed-fmp4-media.m3u8"));
+        Register("hls/video/init.mp4", init_);
+        Register(FIRST_MIXED_FMP4, first_);
+        Register(SECOND_MIXED_FMP4, second_);
+    }
+
     void OpenHls(bool fmp4)
     {
         ASSERT_EQ(Open(ENTRY, {}, true), Status::OK);
         ASSERT_TRUE(plugin_->IsHls());
         ASSERT_GE(SelectedVideoId(), 0);
         ASSERT_TRUE(SnifferTest::WaitFor([&] { return plugin_->IsHlsFmp4() == fmp4; }));
+    }
+
+    void OpenRenditions(const std::shared_ptr<HlsRenditionCallback>& selection, bool fmp4)
+    {
+        ASSERT_EQ(plugin_->SetCallback(selection), Status::OK);
+        ASSERT_EQ(Open(std::make_shared<MediaSource>(Url(ENTRY))), Status::OK);
+        ASSERT_TRUE(selection->WaitSelected());
+        ASSERT_TRUE(plugin_->IsHls());
+        ASSERT_TRUE(SnifferTest::WaitFor([this, fmp4] { return plugin_->IsHlsFmp4() == fmp4; }));
+        ASSERT_GT(selection->VideoId(), 0);
+        ASSERT_GT(selection->AudioId(), 0);
+        ASSERT_NE(selection->VideoId(), selection->AudioId());
     }
 
     static std::string_view Prefix(std::string_view bytes)
@@ -271,6 +328,17 @@ protected:
         if (chunk.bytes.size() < expected.size()) {
             ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, offset + chunk.bytes.size(), expected.substr(chunk.bytes.size())));
         }
+    }
+
+    void ExpectMixedFmp4Fragments(int32_t id)
+    {
+        const auto next = init_.size() + first_.size();
+        ASSERT_NO_FATAL_FAILURE(ExpectExactRead(id, 0, init_));
+        ASSERT_NO_FATAL_FAILURE(ReadFirstFragment(id, init_.size()));
+        ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(id, next, init_));
+        ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, next + init_.size(), second_));
+        ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(id, next + init_.size() + second_.size()));
+        EXPECT_TRUE(plugin_->IsHlsEnd(id));
     }
 
     void WaitForLiveRequest(const std::string& path) const
@@ -425,16 +493,9 @@ HWTEST_P(HlsReadContractTest, CmafSeparatedTracksReadWithIndependentOffsets, Tes
     ASSERT_NO_FATAL_FAILURE(RegisterSeparatedCmaf(audio));
 
     auto selection = std::make_shared<HlsRenditionCallback>(plugin_);
-    ASSERT_EQ(plugin_->SetCallback(selection), Status::OK);
-    ASSERT_EQ(Open(std::make_shared<MediaSource>(Url(ENTRY))), Status::OK);
-    ASSERT_TRUE(selection->WaitSelected());
-    ASSERT_TRUE(plugin_->IsHls());
-    ASSERT_TRUE(SnifferTest::WaitFor([&] { return plugin_->IsHlsFmp4(); }));
+    ASSERT_NO_FATAL_FAILURE(OpenRenditions(selection, true));
     const auto videoId = selection->VideoId();
     const auto audioId = selection->AudioId();
-    ASSERT_GT(videoId, 0);
-    ASSERT_GT(audioId, 0);
-    ASSERT_NE(videoId, audioId);
 
     // Each manager starts media downloads after its own initialization segment is available.
     ASSERT_TRUE(SnifferTest::WaitFor([&] { return RequestCount(FIRST_CMAF) > 0; })) << FIRST_CMAF <<
@@ -516,6 +577,96 @@ HWTEST_P(HlsReadContractTest, TsLiveRollsWindowAndReadsEndList, TestSize.Level1)
     EXPECT_EQ(RequestCount(THIRD_TS), thirdRequests);
     ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(id, initialEnd + third.size() + fourth.size()));
     EXPECT_TRUE(plugin_->IsHlsEnd(id));
+}
+
+HWTEST_P(HlsReadContractTest, MixedFmp4ReadsAudioVideoBytesOnOneStream, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(RegisterMixedFmp4(false));
+    ASSERT_NO_FATAL_FAILURE(OpenHls(true));
+    std::vector<StreamInfo> streams;
+    ASSERT_EQ(plugin_->GetStreamInfo(streams, true), Status::OK);
+    ASSERT_EQ(streams.size(), 1U);
+    const auto id = SelectedVideoId();
+    ASSERT_EQ(streams.front().type, StreamType::VIDEO);
+    ASSERT_EQ(streams.front().streamId, id);
+    ASSERT_TRUE(SnifferTest::WaitFor([this] { return RequestCount(FIRST_MIXED_FMP4) > 0; }));
+
+    ASSERT_NO_FATAL_FAILURE(ExpectMixedFmp4Fragments(id));
+    EXPECT_GT(RequestCount("hls/video/init.mp4"), 0U);
+    EXPECT_GT(RequestCount(SECOND_MIXED_FMP4), 0U);
+}
+
+HWTEST_P(HlsReadContractTest, SeparatedTsReadsDistinctAudioAndVideo, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(RegisterManifest(ENTRY, "separated-ts-master.m3u8"));
+    ASSERT_NO_FATAL_FAILURE(RegisterManifest(VIDEO_PLAYLIST, "separated-ts-media.m3u8"));
+    ASSERT_NO_FATAL_FAILURE(RegisterManifest(AUDIO_PLAYLIST, "separated-ts-media.m3u8"));
+    const std::string fixtureDir = HLS_MANIFEST_FIXTURES;
+    first_ = LoadFixture(fixtureDir + "separated-ts-video.ts");
+    const auto audio = LoadFixture(fixtureDir + "separated-ts-audio.ts");
+    ASSERT_GT(first_.size(), PROBE_BYTES);
+    ASSERT_GT(audio.size(), PROBE_BYTES);
+    ASSERT_NE(Prefix(first_), Prefix(audio));
+    Register(SEPARATED_VIDEO_TS, first_);
+    Register(SEPARATED_AUDIO_TS, audio);
+
+    auto selection = std::make_shared<HlsRenditionCallback>(plugin_);
+    ASSERT_NO_FATAL_FAILURE(OpenRenditions(selection, false));
+    const auto videoId = selection->VideoId();
+    const auto audioId = selection->AudioId();
+    ASSERT_TRUE(SnifferTest::WaitFor([this] { return RequestCount(SEPARATED_VIDEO_TS) > 0; }));
+    ASSERT_TRUE(SnifferTest::WaitFor([this] { return RequestCount(SEPARATED_AUDIO_TS) > 0; }));
+    ASSERT_NO_FATAL_FAILURE(ExpectInitialRead(videoId, 0));
+    const std::string_view audioView = audio;
+    ASSERT_NO_FATAL_FAILURE(ExpectExactRead(audioId, 0, audioView.substr(0, AUDIO_PROBE_BYTES)));
+    plugin_->SetDemuxerState(videoId);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(audioId, AUDIO_PROBE_BYTES, audioView.substr(AUDIO_PROBE_BYTES)));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(videoId, PROBE_BYTES, std::string_view(first_).substr(PROBE_BYTES)));
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(audioId, audio.size()));
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(videoId, first_.size()));
+    EXPECT_TRUE(plugin_->IsHlsEnd(audioId));
+    EXPECT_TRUE(plugin_->IsHlsEnd(videoId));
+}
+
+HWTEST_P(HlsReadContractTest, TsByteRangesReadDistinctRegionsOfOneUrl, TestSize.Level1)
+{
+    auto source = LoadFixture("test_cbr/720_1M/video_1.ts");
+    ASSERT_EQ(source.size(), static_cast<size_t>(TS_RANGE_FIRST_SIZE + TS_RANGE_SECOND_SIZE));
+    first_ = source.substr(0, TS_RANGE_FIRST_SIZE);
+    second_ = source.substr(TS_RANGE_FIRST_SIZE, TS_RANGE_SECOND_SIZE);
+    ASSERT_NE(Prefix(first_), Prefix(second_));
+    ASSERT_NO_FATAL_FAILURE(RegisterManifest(ENTRY, "ranged-ts.m3u8"));
+    Register(SHARED_TS, std::move(source));
+    ASSERT_NO_FATAL_FAILURE(OpenHls(false));
+    const auto id = SelectedVideoId();
+
+    ASSERT_NO_FATAL_FAILURE(ReadFirstFragment(id, 0));
+    ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(id, first_.size(), second_));
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(id, first_.size() + second_.size()));
+    EXPECT_TRUE(plugin_->IsHlsEnd(id));
+    EXPECT_GT(RequestRangeCount(SHARED_TS, 0, TS_RANGE_FIRST_SIZE), 0U);
+    EXPECT_GT(RequestRangeCount(SHARED_TS, TS_RANGE_FIRST_SIZE, TS_RANGE_SECOND_SIZE), 0U);
+}
+
+HWTEST_P(HlsReadContractTest, Fmp4RangedInitAndMediaReadFromOneUrl, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(RegisterMixedFmp4(true));
+    ASSERT_NO_FATAL_FAILURE(OpenHls(true));
+    const auto id = SelectedVideoId();
+    ASSERT_TRUE(SnifferTest::WaitFor([this] {
+        return RequestRangeCount(SHARED_FMP4, MIXED_FIRST_OFFSET, MIXED_FIRST_SIZE) > 0;
+    }));
+    ASSERT_NO_FATAL_FAILURE(ExpectMixedFmp4Fragments(id));
+    EXPECT_GT(RequestRangeCount(SHARED_FMP4, 0, MIXED_INIT_SIZE), 0U);
+    EXPECT_GT(RequestRangeCount(SHARED_FMP4, MIXED_FIRST_OFFSET, MIXED_FIRST_SIZE), 0U);
+    const auto secondRequests = RequestRangeCount(SHARED_FMP4, MIXED_SECOND_OFFSET, MIXED_SECOND_SIZE);
+    ASSERT_GT(secondRequests, 0U);
+
+    const auto end = init_.size() + first_.size() + init_.size() + second_.size();
+    ASSERT_EQ(plugin_->SeekToTime(MIXED_SECOND_SEGMENT_TIME, SeekMode::SEEK_PREVIOUS_SYNC), Status::OK);
+    ASSERT_NO_FATAL_FAILURE(ExpectExactRead(id, end, init_));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, end + init_.size(), Prefix(second_)));
+    EXPECT_GT(RequestRangeCount(SHARED_FMP4, MIXED_SECOND_OFFSET, MIXED_SECOND_SIZE), secondRequests);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, HlsReadContractTest, testing::Values(Transport::CURL, Transport::LOADER),
