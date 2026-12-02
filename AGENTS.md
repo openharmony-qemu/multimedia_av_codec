@@ -214,14 +214,6 @@ hb build av_codec -t \
 
 ### 最小静态检查
 
-在仓库目录执行文档和范围检查：
-
-```bash
-git diff --check -- AGENTS.md docs
-find docs/knowledge -type f -name "*.md" -print | sort
-find . -type f \( -name "AGENTS.md" -o -name "CLAUDE.md" -o -name "GEMINI.md" -o -name "CODEX.md" \) -print | sort
-```
-
 Markdown 相对链接、引用路径和 instruction 作用域检查不能用“文件存在”替代：发现链接或命令无法执行时，按“验证无法执行时”的规则报告。
 
 ## 完成定义与最终报告
@@ -272,7 +264,7 @@ Markdown 相对链接、引用路径和 instruction 作用域检查不能用“�
 
 ## 局部指令与高风险操作
 
-进入或修改任意子目录前，必须从仓库根到目标目录逐级查找 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md` 及其他 agent instruction 文件。路径更深的文件只对其目录树生效，并优先于上层文件；不能假设只存在根目录指令。
+进入或修改任意子目录前，必须从仓库根到目标目录逐级查找 agent instruction 文件。路径更深的文件只对其目录树生效，并优先于上层文件；不能假设只存在根目录指令。
 
 当前仓库已发现的局部指令：
 
