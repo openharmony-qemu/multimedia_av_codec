@@ -26,6 +26,7 @@ namespace OHOS::Media::Plugins::HttpPlugin::ReadContract {
 namespace {
 constexpr char VIDEO_FIXTURE[] = "segment_base/media-video-1.mp4";
 constexpr char SECOND_VIDEO_FIXTURE[] = "segment_base/media-video-2.mp4";
+constexpr char AUDIO_FIXTURE[] = "segment_base/media-audio-und-mp4a.mp4";
 constexpr char DASH_MIME[] = "application/dash+xml";
 constexpr char MANIFEST[] = "dash/manifest.mpd";
 constexpr char INIT_PATH[] = "dash/init.mp4";
@@ -36,10 +37,14 @@ constexpr size_t SIDX_END = 3716;
 constexpr size_t FIRST_SEGMENT_LENGTH = 89968;
 constexpr size_t SECOND_SEGMENT_LENGTH = 132441;
 constexpr size_t THIRD_SEGMENT_LENGTH = 154974;
+constexpr size_t FOURTH_SEGMENT_LENGTH = 126395;
 constexpr size_t SECOND_VIDEO_INIT_LENGTH = 3273;
 constexpr size_t SECOND_VIDEO_SIDX_END = 3677;
 constexpr size_t SECOND_VIDEO_FIRST_SEGMENT_LENGTH = 149657;
 constexpr size_t SECOND_VIDEO_SECOND_SEGMENT_LENGTH = 212265;
+constexpr size_t AUDIO_INIT_LENGTH = 662;
+constexpr size_t AUDIO_SIDX_END = 1066;
+constexpr size_t AUDIO_SEGMENT_LENGTH = 72664;
 constexpr size_t SAMPLE_LENGTH = 1024;
 constexpr int64_t SEEK_TO_SECOND_NS = 2500000000;
 constexpr int64_t SEEK_TO_THIRD_NS = 4500000000;
@@ -163,9 +168,9 @@ protected:
         }
     }
 
-    Status OpenDash(const char* manifest)
+    Status OpenDash(std::string_view manifest)
     {
-        Register(MANIFEST, manifest);
+        Register(MANIFEST, std::string(manifest));
         const auto status = Open(MANIFEST, DASH_MIME, true);
         if (status != Status::OK) {
             return status;
@@ -227,6 +232,96 @@ HWTEST_P(DashReadContractTest, SegmentListReadsSequentially, TestSize.Level1)
     for (const auto* path : NUMBER_SEGMENT_PATHS) {
         EXPECT_GT(RequestCount(path), 0u) << path;
     }
+}
+
+HWTEST_P(DashReadContractTest, SegmentListTimelineSeeksByExplicitDurations, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(LoadVideo());
+    ASSERT_GE(video_.size(), MEDIA_BOUNDARIES.back() + FOURTH_SEGMENT_LENGTH);
+    const std::string_view video(video_);
+    // The second URL spans two consecutive 2-second fragments from the SIDX.
+    const std::array<std::string_view, 3> segments = {
+        Media(0),
+        video.substr(MEDIA_BOUNDARIES[1], SECOND_SEGMENT_LENGTH + THIRD_SEGMENT_LENGTH),
+        video.substr(MEDIA_BOUNDARIES.back(), FOURTH_SEGMENT_LENGTH),
+    };
+    Register(INIT_PATH, std::string(Init()));
+    for (size_t i = 0; i < segments.size(); ++i) {
+        Register(NUMBER_SEGMENT_PATHS[i], std::string(segments[i]));
+    }
+    const auto manifest = LoadFixture("http_source_read/dash/segment-list-timeline.mpd");
+    ASSERT_FALSE(manifest.empty());
+    ASSERT_EQ(OpenDash(manifest), Status::OK);
+    const int32_t id = VideoStreamId();
+    ASSERT_GE(id, 0);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    uint64_t offset = Init().size();
+    for (size_t i = 0; i < segments.size(); ++i) {
+        SCOPED_TRACE(NUMBER_SEGMENT_PATHS[i]);
+        ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, offset, segments[i]));
+        EXPECT_GT(RequestCount(NUMBER_SEGMENT_PATHS[i]), 0u);
+        offset += segments[i].size();
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(id, offset));
+
+    constexpr int64_t secondSeekNs = 4500000000;
+    constexpr int64_t thirdSeekNs = 6500000000;
+    ASSERT_EQ(plugin_->SeekToTime(secondSeekNs, SeekMode::SEEK_PREVIOUS_SYNC), Status::OK);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Init().size(), segments[1]));
+    ASSERT_EQ(plugin_->SeekToTime(thirdSeekNs, SeekMode::SEEK_PREVIOUS_SYNC), Status::OK);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, Init()));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, Init().size(), segments[2]));
+    ExpectEndOfStream(id, Init().size() + segments[2].size());
+}
+
+HWTEST_P(DashReadContractTest, BaseUrlWithoutInitializationReadsWholeResource, TestSize.Level1)
+{
+    ASSERT_NO_FATAL_FAILURE(LoadVideo());
+    Register(SEGMENT_BASE_PATH, video_);
+    const auto manifest = LoadFixture("http_source_read/dash/base-url-without-init.mpd");
+    ASSERT_FALSE(manifest.empty());
+    ASSERT_EQ(OpenDash(manifest), Status::OK);
+    const int32_t id = VideoStreamId();
+    ASSERT_GE(id, 0);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, video_));
+    ExpectEndOfStream(id, video_.size());
+    EXPECT_GT(RequestCount(SEGMENT_BASE_PATH), 0u);
+    EXPECT_EQ(RequestCount(INIT_PATH), 0u);
+}
+
+HWTEST_P(DashReadContractTest, AudioOnlyReadsAndSeeksWithoutVideo, TestSize.Level1)
+{
+    const auto audio = LoadFixture(AUDIO_FIXTURE);
+    ASSERT_GE(audio.size(), AUDIO_SIDX_END + NUMBER_SEGMENT_PATHS.size() * AUDIO_SEGMENT_LENGTH);
+    const auto init = std::string_view(audio).substr(0, AUDIO_INIT_LENGTH);
+    Register(INIT_PATH, std::string(init));
+    // The first three SIDX references have equal size and duration (96256 ticks at 48000 Hz).
+    for (size_t i = 0; i < NUMBER_SEGMENT_PATHS.size(); ++i) {
+        const auto segment = std::string_view(audio).substr(AUDIO_SIDX_END + i * AUDIO_SEGMENT_LENGTH,
+            AUDIO_SEGMENT_LENGTH);
+        Register(NUMBER_SEGMENT_PATHS[i], std::string(segment));
+    }
+    const auto manifest = LoadFixture("http_source_read/dash/audio-only.mpd");
+    ASSERT_FALSE(manifest.empty());
+    ASSERT_EQ(OpenDash(manifest), Status::OK);
+    std::vector<StreamInfo> streams;
+    ASSERT_EQ(plugin_->GetStreamInfo(streams, true), Status::OK);
+    ASSERT_EQ(streams.size(), 1u);
+    ASSERT_EQ(streams.front().type, StreamType::AUDIO);
+    const int32_t id = streams.front().streamId;
+    ASSERT_GE(id, 0);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, init));
+    const auto first = std::string_view(audio).substr(AUDIO_SIDX_END, AUDIO_SEGMENT_LENGTH);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, init.size(), first));
+    ASSERT_EQ(plugin_->SeekToTime(SEEK_TO_SECOND_NS, SeekMode::SEEK_PREVIOUS_SYNC), Status::OK);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, 0, init));
+    const auto second = std::string_view(audio).substr(AUDIO_SIDX_END + AUDIO_SEGMENT_LENGTH, AUDIO_SEGMENT_LENGTH);
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, init.size(), second));
+    EXPECT_GT(RequestCount(NUMBER_SEGMENT_PATHS[1]), 0u);
 }
 
 HWTEST_P(DashReadContractTest, DurationTemplateSeekReplaysBufferedSegment, TestSize.Level1)

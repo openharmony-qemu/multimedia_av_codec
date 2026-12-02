@@ -1,0 +1,9 @@
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" minBufferTime="PT1S" mediaPresentationDuration="PT61S">
+  <Period duration="PT61S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="video" bandwidth="535988" codecs="hev1.1.6.L90.90" width="854" height="480">
+        <BaseURL>whole.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

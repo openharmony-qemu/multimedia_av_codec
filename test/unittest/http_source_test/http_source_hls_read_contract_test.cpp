@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <string_view>
+#include <thread>
 
 #include "hls_source_callback.h"
 #include "sniffer_test_support.h"
@@ -28,6 +30,8 @@ namespace {
 constexpr char ENTRY[] = "hls/entry";
 constexpr char FIRST_TS[] = "hls/one.ts";
 constexpr char SECOND_TS[] = "hls/two.ts";
+constexpr char THIRD_TS[] = "hls/three.ts";
+constexpr char FOURTH_TS[] = "hls/four.ts";
 constexpr char LOW_TS_MANIFEST[] = "hls/low.m3u8";
 constexpr char HIGH_TS_MANIFEST[] = "hls/high/index.m3u8";
 constexpr char HIGH_FIRST_TS[] = "hls/high/one.ts";
@@ -35,6 +39,8 @@ constexpr char HIGH_SECOND_TS[] = "hls/high/two.ts";
 constexpr char HIGH_TARGET_TS[] = "hls/high/three.ts";
 constexpr char FIRST_CMAF[] = "hls/video/one.cmfv";
 constexpr char SECOND_CMAF[] = "hls/video/two.cmfv";
+constexpr char FIRST_AUDIO_CMAF[] = "hls/audio/one.cmfa";
+constexpr char SECOND_AUDIO_CMAF[] = "hls/audio/two.cmfa";
 constexpr char TS_VOD[] = "#EXTM3U\n"
     "#EXT-X-TARGETDURATION:7\n"
     "#EXT-X-MEDIA-SEQUENCE:0\n"
@@ -78,7 +84,11 @@ constexpr char CMAF_MEDIA[] = "#EXTM3U\n"
     "two.cmfv\n"
     "#EXT-X-ENDLIST\n";
 constexpr char CMAF_FIXTURES[] = "test_detach_hls/cmaf/avc/540p_2000/avc_540p_2000";
+constexpr char AUDIO_CMAF_FIXTURES[] = "test_detach_hls/cmaf/aac/lc_192/aac_lc_192";
+constexpr char HLS_MANIFEST_FIXTURES[] = "http_source_read/hls/";
 constexpr size_t PROBE_BYTES = 4096;
+constexpr size_t AUDIO_PROBE_BYTES = 2048;
+constexpr int32_t LIVE_REFRESH_WAIT_SECONDS = 8;
 constexpr int64_t NS_PER_SECOND = 1000000000;
 constexpr int64_t TS_SECOND_SEGMENT_TIME = 6 * NS_PER_SECOND;
 constexpr int64_t CMAF_SECOND_SEGMENT_TIME = 7 * NS_PER_SECOND;
@@ -99,15 +109,60 @@ public:
 
     bool WaitForCompletedDownloads(size_t count) const
     {
-        return SnifferTest::WaitFor([&] { return completedDownloads_.load() >= count; });
+        return SnifferTest::WaitFor([this, count] { return completedDownloads_.load() >= count; });
     }
 
 private:
     std::atomic<size_t> completedDownloads_ {0};
 };
 
+class HlsRenditionCallback final : public SourceCallback {
+public:
+    explicit HlsRenditionCallback(std::weak_ptr<HttpSourcePlugin> plugin) : plugin_(std::move(plugin)) {}
+
+    void OnEvent(const PluginEvent& event) override
+    {
+        if (event.type != PluginEventType::STREAM_UPDATE) {
+            return;
+        }
+        const auto plugin = plugin_.lock();
+        std::vector<StreamInfo> streams;
+        if (plugin != nullptr && plugin->GetStreamInfo(streams, true) == Status::OK) {
+            for (const auto& stream : streams) {
+                if (stream.type == StreamType::VIDEO) {
+                    videoId_ = stream.streamId;
+                } else if (stream.type == StreamType::AUDIO) {
+                    audioId_ = stream.streamId;
+                }
+            }
+            if (videoId_ >= 0 && audioId_ >= 0) {
+                // Rendition managers copy the original master before the playlist callback clears it.
+                int32_t subtitleId = -1;
+                plugin->SetDefaultStreamId(videoId_, audioId_, subtitleId);
+            }
+        }
+        selected_.Set();
+    }
+
+    bool WaitSelected() { return selected_.Wait() && videoId_ >= 0 && audioId_ >= 0; }
+    int32_t VideoId() const { return videoId_; }
+    int32_t AudioId() const { return audioId_; }
+
+private:
+    std::weak_ptr<HttpSourcePlugin> plugin_;
+    int32_t videoId_ {-1};
+    int32_t audioId_ {-1};
+    SnifferTest::Signal selected_;
+};
+
 class HlsReadContractTest : public ReadContractTest {
 protected:
+    struct AudioRendition {
+        std::string init;
+        std::string first;
+        std::string second;
+    };
+
     void RegisterTs(bool live = false, const std::string& manifestPath = ENTRY)
     {
         first_ = LoadFixture("test_cbr/720_1M/video_0.ts");
@@ -124,7 +179,7 @@ protected:
         Register(manifestPath, TS_VOD);
     }
 
-    void RegisterCmaf()
+    void RegisterCmaf(const std::string& master = CMAF_MASTER, const std::string& playlist = CMAF_MEDIA)
     {
         init_ = LoadFixture(std::string(CMAF_FIXTURES) + "init.cmfv");
         first_ = LoadFixture(std::string(CMAF_FIXTURES) + "_000000001.cmfv");
@@ -133,11 +188,35 @@ protected:
         ASSERT_GT(first_.size(), PROBE_BYTES);
         ASSERT_GT(second_.size(), PROBE_BYTES);
         ASSERT_NE(Prefix(first_), Prefix(second_));
-        Register(ENTRY, CMAF_MASTER);
-        Register("hls/video/index.m3u8", CMAF_MEDIA);
+        Register(ENTRY, master);
+        Register("hls/video/index.m3u8", playlist);
         Register("hls/video/init.cmfv", init_);
         Register(FIRST_CMAF, first_);
         Register(SECOND_CMAF, second_);
+    }
+
+    void RegisterSeparatedCmaf(AudioRendition& audio)
+    {
+        const std::string manifests = HLS_MANIFEST_FIXTURES;
+        const auto master = LoadFixture(manifests + "separated-cmaf-master.m3u8");
+        const auto videoPlaylist = LoadFixture(manifests + "separated-cmaf-video.m3u8");
+        const auto audioPlaylist = LoadFixture(manifests + "separated-cmaf-audio.m3u8");
+        const std::string audioFiles = AUDIO_CMAF_FIXTURES;
+        audio.init = LoadFixture(audioFiles + "init.cmfa");
+        audio.first = LoadFixture(audioFiles + "_000000001.cmfa");
+        audio.second = LoadFixture(audioFiles + "_000000002.cmfa");
+        ASSERT_FALSE(master.empty());
+        ASSERT_FALSE(videoPlaylist.empty());
+        ASSERT_FALSE(audioPlaylist.empty());
+        ASSERT_FALSE(audio.init.empty());
+        ASSERT_GT(audio.first.size(), AUDIO_PROBE_BYTES);
+        ASSERT_NE(Prefix(audio.first), Prefix(audio.second));
+        ASSERT_GT(audio.second.size(), AUDIO_PROBE_BYTES);
+        ASSERT_NO_FATAL_FAILURE(RegisterCmaf(master, videoPlaylist));
+        Register("hls/audio/index.m3u8", audioPlaylist);
+        Register("hls/audio/init.cmfa", audio.init);
+        Register(FIRST_AUDIO_CMAF, audio.first);
+        Register(SECOND_AUDIO_CMAF, audio.second);
     }
 
     void OpenHls(bool fmp4)
@@ -155,10 +234,15 @@ protected:
 
     void ExpectInitialRead(int32_t id, uint64_t offset)
     {
-        const auto chunk = ReadAvailable(id, offset, PROBE_BYTES);
+        ASSERT_NO_FATAL_FAILURE(ExpectExactRead(id, offset, Prefix(first_)));
+    }
+
+    void ExpectExactRead(int32_t id, uint64_t offset, std::string_view expected)
+    {
+        const auto chunk = ReadAvailable(id, offset, expected.size());
         ASSERT_EQ(chunk.status, Status::OK);
         ASSERT_EQ(chunk.streamId, id);
-        ASSERT_EQ(std::string_view(chunk.bytes), Prefix(first_));
+        ASSERT_EQ(std::string_view(chunk.bytes), expected);
     }
 
     void ReadFirstFragment(int32_t id, uint64_t offset)
@@ -187,6 +271,15 @@ protected:
         if (chunk.bytes.size() < expected.size()) {
             ASSERT_NO_FATAL_FAILURE(ExpectBytes(id, offset + chunk.bytes.size(), expected.substr(chunk.bytes.size())));
         }
+    }
+
+    void WaitForLiveRequest(const std::string& path) const
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(LIVE_REFRESH_WAIT_SECONDS);
+        while (RequestCount(path) == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(SnifferTest::POLL_MS));
+        }
+        ASSERT_GT(RequestCount(path), 0U) << path;
     }
 
     std::string init_;
@@ -324,6 +417,105 @@ HWTEST_P(HlsReadContractTest, TsExplicitBitrateSwitchReadsNewStreamAfterOldEnd, 
     ASSERT_TRUE(handoff.bytes.empty());
     ASSERT_NO_FATAL_FAILURE(ExpectBytes(target->streamId, end, first_));
     ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(target->streamId, end + first_.size()));
+}
+
+HWTEST_P(HlsReadContractTest, CmafSeparatedTracksReadWithIndependentOffsets, TestSize.Level1)
+{
+    AudioRendition audio;
+    ASSERT_NO_FATAL_FAILURE(RegisterSeparatedCmaf(audio));
+
+    auto selection = std::make_shared<HlsRenditionCallback>(plugin_);
+    ASSERT_EQ(plugin_->SetCallback(selection), Status::OK);
+    ASSERT_EQ(Open(std::make_shared<MediaSource>(Url(ENTRY))), Status::OK);
+    ASSERT_TRUE(selection->WaitSelected());
+    ASSERT_TRUE(plugin_->IsHls());
+    ASSERT_TRUE(SnifferTest::WaitFor([&] { return plugin_->IsHlsFmp4(); }));
+    const auto videoId = selection->VideoId();
+    const auto audioId = selection->AudioId();
+    ASSERT_GT(videoId, 0);
+    ASSERT_GT(audioId, 0);
+    ASSERT_NE(videoId, audioId);
+
+    // Each manager starts media downloads after its own initialization segment is available.
+    ASSERT_TRUE(SnifferTest::WaitFor([&] { return RequestCount(FIRST_CMAF) > 0; })) << FIRST_CMAF <<
+        " playlist requests " << RequestCount("hls/video/index.m3u8") <<
+        " init requests " << RequestCount("hls/video/init.cmfv");
+    ASSERT_TRUE(SnifferTest::WaitFor([&] { return RequestCount(FIRST_AUDIO_CMAF) > 0; })) << FIRST_AUDIO_CMAF <<
+        " playlist requests " << RequestCount("hls/audio/index.m3u8") <<
+        " init requests " << RequestCount("hls/audio/init.cmfa");
+    ASSERT_NO_FATAL_FAILURE(ExpectExactRead(videoId, 0, init_));
+    ASSERT_NO_FATAL_FAILURE(ExpectExactRead(audioId, 0, audio.init));
+    ASSERT_NO_FATAL_FAILURE(ExpectInitialRead(videoId, init_.size()));
+    const std::string_view audioFirstView = audio.first;
+    ASSERT_NO_FATAL_FAILURE(ExpectExactRead(audioId, audio.init.size(), audioFirstView.substr(0, AUDIO_PROBE_BYTES)));
+    plugin_->SetDemuxerState(videoId);
+
+    const auto nextAudio = audio.init.size() + audio.first.size();
+    const auto nextVideo = init_.size() + first_.size();
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(audioId, audio.init.size() + AUDIO_PROBE_BYTES,
+        audioFirstView.substr(AUDIO_PROBE_BYTES)));
+    ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(audioId, nextAudio, audio.init));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(videoId, init_.size() + PROBE_BYTES,
+        std::string_view(first_).substr(PROBE_BYTES)));
+    ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(videoId, nextVideo, init_));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(audioId, nextAudio + audio.init.size(), audio.second));
+    ASSERT_NO_FATAL_FAILURE(ExpectBytes(videoId, nextVideo + init_.size(), second_));
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(audioId, nextAudio + audio.init.size() + audio.second.size()));
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(videoId, nextVideo + init_.size() + second_.size()));
+    EXPECT_TRUE(plugin_->IsHlsEnd(audioId));
+    EXPECT_TRUE(plugin_->IsHlsEnd(videoId));
+    EXPECT_GT(RequestCount(FIRST_AUDIO_CMAF), 0U);
+    EXPECT_GT(RequestCount(SECOND_AUDIO_CMAF), 0U);
+    EXPECT_GT(RequestCount(FIRST_CMAF), 0U);
+    EXPECT_GT(RequestCount(SECOND_CMAF), 0U);
+}
+
+HWTEST_P(HlsReadContractTest, TsLiveRollsWindowAndReadsEndList, TestSize.Level1)
+{
+    const std::string manifests = HLS_MANIFEST_FIXTURES;
+    const auto initial = LoadFixture(manifests + "rolling-ts-a.m3u8");
+    const auto refreshed = LoadFixture(manifests + "rolling-ts-b.m3u8");
+    const auto ended = LoadFixture(manifests + "rolling-ts-end.m3u8");
+    const auto third = LoadFixture("test_cbr/720_1M/video_2.ts");
+    const auto fourth = LoadFixture("test_cbr/720_1M/video_3.ts");
+    ASSERT_FALSE(initial.empty());
+    ASSERT_FALSE(refreshed.empty());
+    ASSERT_FALSE(ended.empty());
+    ASSERT_GT(third.size(), PROBE_BYTES);
+    ASSERT_GT(fourth.size(), PROBE_BYTES);
+    ASSERT_NO_FATAL_FAILURE(RegisterTs());
+    ASSERT_NE(Prefix(second_), Prefix(third));
+    ASSERT_NE(Prefix(third), Prefix(fourth));
+    Register(ENTRY, initial);
+    Register(THIRD_TS, third);
+    Register(FOURTH_TS, fourth);
+    ASSERT_NO_FATAL_FAILURE(OpenHls(false));
+
+    const auto id = SelectedVideoId();
+    const auto initialEnd = first_.size() + second_.size();
+    ASSERT_NO_FATAL_FAILURE(ReadFirstFragment(id, 0));
+    ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(id, first_.size(), second_));
+    const auto empty = ReadOnce(id, initialEnd, PROBE_BYTES);
+    ASSERT_EQ(empty.status, Status::ERROR_AGAIN);
+    EXPECT_EQ(empty.streamId, id);
+    EXPECT_TRUE(empty.bytes.empty());
+    ASSERT_FALSE(plugin_->IsHlsEnd(id));
+    ASSERT_EQ(RequestCount(THIRD_TS), 0U);
+    const auto secondRequests = RequestCount(SECOND_TS);
+
+    Register(ENTRY, refreshed);
+    ASSERT_NO_FATAL_FAILURE(WaitForLiveRequest(THIRD_TS));
+    ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(id, initialEnd, third));
+    EXPECT_EQ(RequestCount(SECOND_TS), secondRequests);
+    ASSERT_EQ(RequestCount(FOURTH_TS), 0U);
+    const auto thirdRequests = RequestCount(THIRD_TS);
+
+    Register(ENTRY, ended);
+    ASSERT_NO_FATAL_FAILURE(WaitForLiveRequest(FOURTH_TS));
+    ASSERT_NO_FATAL_FAILURE(ExpectNextFragment(id, initialEnd + third.size(), fourth));
+    EXPECT_EQ(RequestCount(THIRD_TS), thirdRequests);
+    ASSERT_NO_FATAL_FAILURE(ExpectEndOfStream(id, initialEnd + third.size() + fourth.size()));
+    EXPECT_TRUE(plugin_->IsHlsEnd(id));
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, HlsReadContractTest, testing::Values(Transport::CURL, Transport::LOADER),
