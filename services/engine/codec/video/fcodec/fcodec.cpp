@@ -48,7 +48,6 @@ constexpr int32_t DEFAULT_OUT_BUFFER_CNT = 3;
 constexpr int32_t DEFAULT_MIN_BUFFER_CNT = 2;
 constexpr int32_t DEFAULT_MAX_BUFFER_CNT = 10;
 constexpr uint32_t VIDEO_PIX_DEPTH_YUV = 3;
-constexpr int32_t MAX_PIXEL_PLANES = 4;
 constexpr int32_t VIDEO_MIN_BUFFER_SIZE = 1474560;
 constexpr int32_t VIDEO_MIN_SIZE = 2;
 constexpr int32_t VIDEO_MAX_WIDTH_SIZE = 5120;
@@ -60,6 +59,9 @@ constexpr uint32_t DEFAULT_DECODE_WAIT_TIME = 200;
 constexpr uint32_t LOG_FREQUENCE = 2000;
 constexpr int32_t DEFAULT_THREAD_COUNT = 2;
 constexpr uint32_t DEFAULT_FRAME_INTERVAL = 16;
+#ifdef BUILD_ENG_VERSION
+constexpr int32_t MAX_PIXEL_PLANES = 4;
+#endif
 } // namespace
 using namespace OHOS::Media;
 using FMTKey = Media::Tag;
